@@ -10,9 +10,11 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("COMFY_NATIVE_LLM_API_CONFIG", str(BASE_DIR / "data" / "settings.json")))
 LOCK = threading.RLock()
 MTP = {"auto", "off", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"}
+CLIP_TYPES = {"auto", *"stable_diffusion stable_cascade sd3 stable_audio mochi ltxv pixart cosmos lumina2 wan hidream chroma ace omnigen2 qwen_image hunyuan_image flux2 ovis longcat_image cogvideox lens pixeldit ideogram4 boogu krea2 joyimage mage minimax yue2 flux3 moss_image fibo2 pan2".split()}
 
 DEFAULTS = {
     "model": "",
+    "clip_type": "auto",
     "temperature": 0.7,
     "top_p": 0.95,
     "top_k": 64,
@@ -76,6 +78,8 @@ def update(changes):
         for k in ("thinking", "use_default_template", "sampling"):
             if k in changes and not isinstance(changes[k], bool):
                 raise ValueError(f"{k} must be boolean")
+        if "clip_type" in changes and changes["clip_type"] not in CLIP_TYPES:
+            raise ValueError("Invalid ComfyUI CLIPLoader type")
         if "mtp" in changes and changes["mtp"] not in MTP:
             raise ValueError("Invalid MTP mode")
         if changes.get("rotate_api_key") is True:
