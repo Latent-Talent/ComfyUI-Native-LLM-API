@@ -180,9 +180,12 @@ used by both. When the checkpoint and effective loader configuration match:
   **Unload models** button clear this retained wrapper. CLIP objects still
   owned by active workflows are not forcibly destroyed.
 - **Cache identity:** canonical checkpoint path, file modification
-  metadata, list of checkpoints, embeddings directory, CLIP type,
-  and device configuration. Mismatched loader types, custom model ops,
-  or forced non-dynamic patchers never share.
+  metadata, list of checkpoints, embeddings directory, and device configuration.
+  CLIP type remains part of the key unless the actual safetensors tensor
+  metadata confirms a ComfyUI architecture with type-independent loading.
+  Qwen3.5/3.8 27B is verified as such and can share between `minimax` and
+  `stable_diffusion`. Different model families, custom model operations,
+  and forced non-dynamic patchers remain isolated.
 - **Scope:** standard ComfyUI loaders using `comfy.sd.load_clip`.
   Alternative GGUF or custom loaders that do not invoke that function
   cannot share through this cache. Different processes also cannot
@@ -214,6 +217,10 @@ a W3A8 checkpoint and a W4A8/MTP checkpoint are distinct models even when
 both are Qwen3.8. Device selection must match; ComfyUI CLIPLoader's
 `device=default` matches the API's default setting.
 
-ComfyUI's model type is part of cache identity. A `minimax` CLIPLoader and
-a `stable_diffusion` CLIPLoader will never be treated as interchangeable.
+For Qwen3.8 27B, ComfyUI's checkpoint detector selects the same
+`qwen35_27b` model class and tokenizer regardless of `minimax` versus
+`stable_diffusion`. The shared cache now checks the actual safetensors header
+for the defining model tensor keys and dimensions, then allows these two loader
+types to reuse the exact same underlying weights. Other architectures keep
+strict type separation unless separately verified.
 
