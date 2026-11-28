@@ -108,6 +108,22 @@ class TestSharedCLIPCache(unittest.TestCase):
         # dropping the API's private cache reference.
         self.assertIsNotNone(clip.cond_stage_model)
 
+    def test_auto_type_detects_matching_comfyui_clip_by_checkpoint(self):
+        loaded = self.clip(clip_type="minimax")
+        found = self.cache.find_live_type_for(str(self.ckpt), [str(self.emb)])
+        self.assertEqual(found, "minimax")
+        self.assertIsNone(self.cache.find_live_type_for(
+            str(pathlib.Path(self.tempdir.name, "other.safetensors")), [str(self.emb)],
+        ))
+        self.assertIsNotNone(loaded)
+
+    def test_auto_type_refuses_different_embedding_directory(self):
+        loaded = self.clip(clip_type="minimax")
+        other = pathlib.Path(self.tempdir.name, "other_embeddings")
+        other.mkdir()
+        self.assertIsNone(self.cache.find_live_type_for(str(self.ckpt), [str(other)]))
+        self.assertIsNotNone(loaded)
+
     def test_loader_type_must_match(self):
         first = self.clip()
         second = self.clip(clip_type="qwen_image")
