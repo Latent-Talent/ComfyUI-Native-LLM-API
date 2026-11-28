@@ -1,0 +1,148 @@
+"""Stock CLIPLoader and Native LLM API share model weights in either order."""
+import gc
+import importlib.util
+import pathlib
+import tempfile
+import types
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("native_test_clip_cache", ROOT / "shared_clip_cache.py")
+cache_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cache_module)
+
+
+class FakeClip:
+    def __init__(self, model):
+        self.cond_stage_model = model
+        self.tokenizer = object()
+        self.tokenizer_options = {}
+        self.patcher = types.SimpleNamespace(model=model)
+
+    def clone(self):
+        result = FakeClip(self.cond_stage_model)
+        result.tokenizer = self.tokenizer
+        result.tokenizer_options = self.tokenizer_options.copy()
+        return result
+
+
+class TestSharedCLIPCache(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.ckpt = pathlib.Path(self.tempdir.name, "qwen.safetensors")
+        self.ckpt.write_bytes(b"stub")
+        self.emb = pathlib.Path(self.tempdir.name, "embeddings")
+        self.emb.mkdir()
+        self.cache = cache_module.SharedClipCache()
+        self.load_count = 0
+
+        def load_clip(ckpt_paths, embedding_directory=None, clip_type="stable_diffusion",
+                      model_options={}, disable_dynamic=False):
+            self.load_count += 1
+            return FakeClip(model=object())
+
+        self.sd_module = types.SimpleNamespace(load_clip=load_clip)
+        self.assertTrue(self.cache.install(self.sd_module))
+
+    def clip(self, *, path=None, clip_type="stable_diffusion", model_options=None,
+             disable_dynamic=False):
+        return self.sd_module.load_clip(
+            ckpt_paths=[str(path or self.ckpt)],
+            embedding_directory=[str(self.emb)],
+            clip_type=clip_type,
+            model_options=model_options or {},
+            disable_dynamic=disable_dynamic,
+        )
+
+    def test_regular_clip_first_then_api_uses_same_model_weights(self):
+        ordinary_workflow_clip = self.clip()
+        api_clip = self.clip()
+        self.assertEqual(self.load_count, 1)
+        self.assertIsNot(ordinary_workflow_clip, api_clip)
+        self.assertIs(ordinary_workflow_clip.cond_stage_model, api_clip.cond_stage_model)
+        self.assertIs(ordinary_workflow_clip.patcher.model, api_clip.patcher.model)
+        api_clip.tokenizer_options["api_only"] = True
+        self.assertNotIn("api_only", ordinary_workflow_clip.tokenizer_options)
+
+    def test_api_first_then_regular_clip_reuses(self):
+        api_clip = self.clip()
+        regular_workflow_clip = self.clip()
+        self.assertEqual(self.load_count, 1)
+        self.assertIs(api_clip.cond_stage_model, regular_workflow_clip.cond_stage_model)
+
+    def test_comfyui_prunes_previous_workflow_but_model_still_reused(self):
+        first = self.clip()
+        model = first.cond_stage_model
+        del first
+        gc.collect()
+        second = self.clip()
+        self.assertEqual(self.load_count, 1)
+        self.assertIs(second.cond_stage_model, model)
+        self.assertTrue(self.cache.stats()["hot_clip_retained"])
+
+    def test_explicit_clear_releases_retained_model(self):
+        first = self.clip()
+        del first
+        gc.collect()
+        self.cache.clear()
+        self.assertFalse(self.cache.stats()["hot_clip_retained"])
+        new_model = self.clip()
+        self.assertEqual(self.load_count, 2)
+        self.assertIsNotNone(new_model)
+
+    def test_loader_type_must_match(self):
+        first = self.clip()
+        second = self.clip(clip_type="qwen_image")
+        self.assertEqual(self.load_count, 2)
+        self.assertIsNot(first.cond_stage_model, second.cond_stage_model)
+
+    def test_cpu_and_default_device_not_shared(self):
+        a = self.clip()
+        b = self.clip(model_options={"load_device": "cpu", "offload_device": "cpu"})
+        self.assertIsNot(a.cond_stage_model, b.cond_stage_model)
+        self.assertEqual(self.load_count, 2)
+
+    def test_unrecognized_model_options_bypass_cache(self):
+        first = self.clip(model_options={"custom_operations": object()})
+        second = self.clip(model_options={"custom_operations": object()})
+        self.assertEqual(self.load_count, 2)
+        self.assertIsNot(first.cond_stage_model, second.cond_stage_model)
+
+    def test_nondynamic_models_bypass_cache(self):
+        self.clip(disable_dynamic=True)
+        self.clip(disable_dynamic=True)
+        self.assertEqual(self.load_count, 2)
+
+    def test_file_changes_invalidate_cache(self):
+        first = self.clip()
+        self.ckpt.write_bytes(b"modified checkpoint")
+        second = self.clip()
+        self.assertEqual(self.load_count, 2)
+        self.assertIsNot(first.cond_stage_model, second.cond_stage_model)
+
+    def test_idempotent_install(self):
+        self.assertFalse(self.cache.install(self.sd_module))
+        a = self.clip()
+        b = self.clip()
+        self.assertEqual(self.load_count, 1)
+        self.assertIs(a.cond_stage_model, b.cond_stage_model)
+
+    def test_stats_expose_no_paths_or_model_content(self):
+        self.clip()
+        status = self.cache.stats()
+        self.assertEqual(status["loaded"], 1)
+        self.assertEqual(status["reused"], 0)
+        self.assertTrue(status["installed"])
+        self.assertNotIn(str(self.ckpt), str(status))
+
+    def test_comfyui_api_uses_standard_loader_for_sharing(self):
+        source = (ROOT / "api.py").read_text()
+        startup = (ROOT / "__init__.py").read_text()
+        self.assertIn('"class_type": "CLIPLoader"', source)
+        self.assertIn('shared_clip_cache.install()', startup)
+        self.assertIn('shared_clip_cache.clear()', source)
+
+
+if __name__ == "__main__":
+    unittest.main()
