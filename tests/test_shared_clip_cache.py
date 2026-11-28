@@ -2,6 +2,8 @@
 import gc
 import importlib.util
 import pathlib
+import json
+import struct
 import tempfile
 import types
 import unittest
@@ -123,6 +125,32 @@ class TestSharedCLIPCache(unittest.TestCase):
         other.mkdir()
         self.assertIsNone(self.cache.find_live_type_for(str(self.ckpt), [str(other)]))
         self.assertIsNotNone(loaded)
+
+    def test_qwen38_27b_shares_across_minimax_and_stable_diffusion(self):
+        header = {
+            "model.language_model.layers.0.linear_attn.A_log": {
+                "dtype": "F32", "shape": [32, 5120], "data_offsets": [0, 655360],
+            },
+            "model.language_model.layers.0.input_layernorm.weight": {
+                "dtype": "BF16", "shape": [5120], "data_offsets": [655360, 665600],
+            },
+        }
+        raw = json.dumps(header).encode("utf-8")
+        self.ckpt.write_bytes(struct.pack("<Q", len(raw)) + raw)
+        # The regular CLIPLoader and the API load the same detected Qwen
+        # architecture even when their visible type selectors differ.
+        node_clip = self.clip(clip_type="minimax")
+        api_clip = self.clip(clip_type="stable_diffusion")
+        self.assertEqual(self.load_count, 1)
+        self.assertIs(node_clip.cond_stage_model, api_clip.cond_stage_model)
+        self.assertEqual(self.cache.find_live_type_for(
+            str(self.ckpt), [str(self.emb)]), "minimax")
+
+    def test_other_architectures_keep_strict_type_separation(self):
+        first = self.clip(clip_type="minimax")
+        second = self.clip(clip_type="stable_diffusion")
+        self.assertEqual(self.load_count, 2)
+        self.assertIsNot(first.cond_stage_model, second.cond_stage_model)
 
     def test_loader_type_must_match(self):
         first = self.clip()
