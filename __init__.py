@@ -8,6 +8,7 @@ from comfy_extras.nodes_textgen import TextGenerateV2
 from .streaming import native_capture, lookup, StopAtSequence, GenerationCancelled, count_bound_images, set_vision_status, _prompt_token_count
 from . import kernel_fallback
 from . import image_context as ic
+from . import shared_clip_cache
 
 
 class NativeLLMAPITextGenerate(TextGenerateV2):
@@ -152,6 +153,13 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "NativeLLMAPITextGenerate": "Native LLM API Generate Text",
     "NativeLLMAPIOutput": "Native LLM API Output",
 }
+
+try:
+    # Install before any standard workflow or API CLIPLoader runs, so both
+    # directions see the same shared weight cache.
+    shared_clip_cache.install()
+except Exception:
+    logging.exception("[Native LLM API] Could not install shared ComfyUI CLIP cache")
 
 try:
     from .api import register_routes
