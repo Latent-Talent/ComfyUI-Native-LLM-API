@@ -195,3 +195,25 @@ This prevents repeated deserialization of the same `Qwen3.8` quantized
 safetensors checkpoint when it is used both for text generation and for
 regular ComfyUI CLIP operations. It does not change sampling, quantization,
 model contents, MTP, or the OpenAI wire protocol.
+
+### Match a Qwen3.8 CLIPLoader configured as `minimax`
+
+In **Native LLM API → Settings**, select the identical full checkpoint filename
+used by ComfyUI's **Load CLIP** node. Keep **ComfyUI CLIPLoader type** set to
+**Auto**, or explicitly select **minimax**.
+
+With `Auto`, the API first looks for the **same checkpoint with the same
+embedding-directory and default device settings** already present in the
+shared ComfyUI CLIP cache, and chooses its loader type. If nothing is cached,
+Qwen3.8 filenames (including `Qwen3.8-27B-...`) default to `minimax`.
+Other model filenames retain the old `stable_diffusion` fallback unless
+a matching CLIP is cached or a type is explicitly selected.
+
+The model filename must be **exactly the same** on both sides: for example,
+a W3A8 checkpoint and a W4A8/MTP checkpoint are distinct models even when
+both are Qwen3.8. Device selection must match; ComfyUI CLIPLoader's
+`device=default` matches the API's default setting.
+
+ComfyUI's model type is part of cache identity. A `minimax` CLIPLoader and
+a `stable_diffusion` CLIPLoader will never be treated as interchangeable.
+
