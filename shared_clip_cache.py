@@ -103,6 +103,27 @@ class SharedClipCache:
             return None
         return (file_ids, embeddings, clip_type, device_key, disable_dynamic)
 
+    def find_live_type_for(self, checkpoint, embedding_directory):
+        """Find a stock CLIPLoader type already cached for this exact file."""
+        checkpoint_id = self._file_identity(checkpoint)
+        embedding_id = self._embedding_identity(embedding_directory)
+        if checkpoint_id is None or embedding_id is None:
+            return None
+        with self._lock:
+            entries = []
+            if self._hot_clip is not None and self._hot_key is not None:
+                entries.append((self._hot_key, self._hot_clip))
+            entries.extend(self._clips.items())
+            for key, clip in entries:
+                if clip is None:
+                    continue
+                file_ids, embeddings, clip_type, device_key, disable_dynamic = key
+                if (file_ids == (checkpoint_id,) and embeddings == embedding_id
+                        and device_key == () and not disable_dynamic):
+                    return getattr(clip_type, "name", "").lower() or (
+                        clip_type if isinstance(clip_type, str) else None)
+        return None
+
     def install(self, sd_module):
         """Wrap the original ComfyUI load_clip API only once per installation."""
         with self._lock:
@@ -227,6 +248,10 @@ def install():
 
 def stats():
     return shared_clip_cache.stats()
+
+
+def find_live_type_for(checkpoint, embedding_directory):
+    return shared_clip_cache.find_live_type_for(checkpoint, embedding_directory)
 
 
 def clear():
