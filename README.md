@@ -156,3 +156,42 @@ SillyTavern's top-level `prompt: undefined` debug value does not indicate
 whether `messages` contains an image.
 
 Avoid copying complete base64 data URLs or private chat text into bug reports.
+
+
+## Shared ComfyUI CLIP/LLM loading
+
+**Native LLM API and regular ComfyUI `CLIPLoader` now reuse the same weights.**
+At startup the extension wraps the stock `comfy.sd.load_clip` entry point
+used by both. When the checkpoint and effective loader configuration match:
+
+- **ComfyUI CLIP first → LLM API second:** the API receives a distinct
+  `CLIP.clone()` backed by the already-loaded underlying model.
+- **LLM API first → ComfyUI CLIP second:** the normal node gets a clone
+  backed by the exact same model weights.
+- **No duplicate checkpoint deserialization or second model allocation**
+  occurs for a cache hit. Separate CLIP wrappers protect per-workflow
+  tokenizer settings and model-patcher options while ComfyUI continues
+  managing shared VRAM residency and dynamic offloading.
+- **Across separate workflow runs:** ComfyUI's classic output cache prunes
+  previous results at the beginning of another prompt, so the extension
+  retains **one** clean CLIP wrapper to bridge runs; other cached wrappers
+  are weak references.
+- **Unloading:** both ComfyUI's normal unload operation and the API's
+  **Unload models** button clear this retained wrapper. CLIP objects still
+  owned by active workflows are not forcibly destroyed.
+- **Cache identity:** canonical checkpoint path, file modification
+  metadata, list of checkpoints, embeddings directory, CLIP type,
+  and device configuration. Mismatched loader types, custom model ops,
+  or forced non-dynamic patchers never share.
+- **Scope:** standard ComfyUI loaders using `comfy.sd.load_clip`.
+  Alternative GGUF or custom loaders that do not invoke that function
+  cannot share through this cache. Different processes also cannot
+  directly share Python model weights.
+- **Verification:** Native LLM API → Settings shows `Shared ComfyUI CLIP`
+  along with `New loads`, `Reused` and `Cached`. The counts are
+  also available at `GET /native_llm_api/status` in `shared_clip_cache`.
+
+This prevents repeated deserialization of the same `Qwen3.8` quantized
+safetensors checkpoint when it is used both for text generation and for
+regular ComfyUI CLIP operations. It does not change sampling, quantization,
+model contents, MTP, or the OpenAI wire protocol.
