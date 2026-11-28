@@ -175,6 +175,8 @@ app.registerExtension({
             const settings = data.settings;
             const modelOptions = ["", ...data.models];
             select(form, "model", "Native text-encoder model", modelOptions, settings.model);
+            select(form, "clip_type", "ComfyUI CLIPLoader type", data.clip_types || ["auto", "minimax", "stable_diffusion"], settings.clip_type || "auto");
+            element("div", form, "Auto reuses the type of an already-loaded matching ComfyUI CLIP. For Qwen3.8 it defaults to minimax, matching the standard Load CLIP node. Select an exact type to override.", "hint");
             element("div", form, "Models come from models/text_encoders. Use native ComfyUI-compatible checkpoints.", "hint");
             for (const [title, fields] of FIELD_GROUPS) {
               element("h3", form, title);
