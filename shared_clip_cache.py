@@ -7,9 +7,10 @@ wrappers returned via clip.clone().
 
 This does NOT create an additional model loader or bypass ModelPatcher:
 ComfyUI's original loader still creates each cache miss and handles VRAM
-management. Weak references respect the lifetime of CLIP outputs retained
-by ComfyUI's normal node cache; unloading does not leave a strong reference
-to model weights in this cache.
+management. Weak references track other live CLIP outputs. One clean CLIP wrapper is
+retained for cross-workflow reuse because ComfyUI's classic execution cache
+prunes previous workflow outputs before loading the next workflow. The
+explicit API model-free operation releases this retained wrapper.
 """
 import functools
 import inspect
@@ -27,6 +28,8 @@ class SharedClipCache:
     def __init__(self):
         self._lock = threading.RLock()
         self._clips = weakref.WeakValueDictionary()
+        self._hot_key = None
+        self._hot_clip = None
         self._installed_module = None
         self._wrapper = None
         self._original = None
@@ -124,20 +127,32 @@ class SharedClipCache:
                     return original(*args, **kwargs)
 
                 with self._lock:
-                    cached = self._clips.get(key)
+                    cached = self._hot_clip if self._hot_key == key else self._clips.get(key)
                     if cached is not None:
                         # Clone isolates per-workflow tokenizer options, patcher
                         # patches and CLIP fields, but keeps the same underlying
                         # cond_stage_model and thus the same resident weights.
                         clone = cached.clone()
                         self._clips[key] = clone
+                        # Keep only one clean wrapper alive between workflows.
+                        # Without this the old UI/API node is pruned at prompt
+                        # start, and the weak entry can disappear before reuse.
+                        if self._hot_key != key:
+                            self._hot_clip = clone.clone()
+                            self._hot_key = key
                         self._reused += 1
                         LOG.info("Native LLM API: sharing existing ComfyUI CLIP weights")
                         return clone
                     clip = original(*args, **kwargs)
                     try:
                         self._clips[key] = clip
-                    except TypeError:  # custom CLIP object not weak-referenceable
+                        self._hot_clip = clip.clone()
+                        self._hot_key = key
+                    except (TypeError, AttributeError):
+                        # Custom output lacks weakref/clone; do not cache it.
+                        self._clips.pop(key, None)
+                        self._hot_clip = None
+                        self._hot_key = None
                         return clip
                     self._loaded += 1
                     return clip
@@ -149,6 +164,17 @@ class SharedClipCache:
             LOG.info("Native LLM API: shared CLIP weight reuse installed for standard ComfyUI loaders")
             return True
 
+    def clear(self):
+        """Release the retained wrapper without unloading another user's CLIP.
+
+        ComfyUI keeps ownership of any CLIP it still has in node outputs or
+        loaded ModelPatchers. Clearing only releases our cache references.
+        """
+        with self._lock:
+            self._clips.clear()
+            self._hot_clip = None
+            self._hot_key = None
+
     def stats(self):
         """Only counts, no model names or private paths."""
         with self._lock:
@@ -156,6 +182,7 @@ class SharedClipCache:
                 "installed": self._installed_module is not None
                              and self._installed_module.load_clip is self._wrapper,
                 "cache_entries_alive": len(self._clips),
+                "hot_clip_retained": self._hot_clip is not None,
                 "loaded": self._loaded,
                 "reused": self._reused,
             }
@@ -171,3 +198,7 @@ def install():
 
 def stats():
     return shared_clip_cache.stats()
+
+
+def clear():
+    return shared_clip_cache.clear()
