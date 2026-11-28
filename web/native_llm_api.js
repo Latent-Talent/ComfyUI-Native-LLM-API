@@ -213,6 +213,7 @@ app.registerExtension({
             const free = element("button", actions, "Unload models");
             const status = element("div", form, "", "hint");
             const visionStatus = element("div", form, "", "hint");
+            const sharedClipStatus = element("div", form, "", "hint");
             const refreshVision = element("button", actions, "Check image status");
             element("div", form, "Requests use ComfyUI's queue and native memory management. Accepted native tokens stream incrementally via SSE; MTP commits may arrive in batches. Function calls are buffered for JSON validation.", "hint");
             element("div", form, "Security: keep ComfyUI behind a trusted LAN or VPN. The API key does not secure ComfyUI's other endpoints.", "hint");
@@ -249,6 +250,9 @@ app.registerExtension({
                 const v = s.last_vision_request || {};
                 visionStatus.textContent =
                   `Last API request: ${v.stage || "unknown"} · Images received: ${v.image_parts ?? 0} · Decoded: ${v.decoded_images ?? 0} · Native embeddings: ${v.embedded_images ?? 0} · Vision weights: ${v.checkpoint_vision || "not_checked"}`;
+                const c = s.shared_clip_cache || {};
+                sharedClipStatus.textContent =
+                  `Shared ComfyUI CLIP: ${c.installed ? "enabled" : "unavailable"} · Reused: ${c.reused ?? 0} · New loads: ${c.loaded ?? 0} · Cached: ${c.hot_clip_retained ? "yes" : "no"}`;
               } catch { status.textContent = "Status unavailable"; }
             };
             refreshVision.onclick = check;
