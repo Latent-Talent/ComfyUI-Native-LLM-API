@@ -18,6 +18,7 @@ from . import image_context as ic
 from . import vision_support as vs
 from . import http_json
 from . import shared_clip_cache
+from . import clip_loader_type as clt
 
 LOG = logging.getLogger("native_llm_api")
 PREFIX = "/native_llm_api"
@@ -51,7 +52,7 @@ def models():
                   if name.lower().endswith((".safetensors", ".sft", ".ckpt", ".pt", ".pth")))
 
 async def get_settings(request):
-    return web.json_response({"settings": config.read(), "models": models(), "base_url": f"{request.scheme}://{request.host}/v1"})
+    return web.json_response({"settings": config.read(), "models": models(), "clip_types": clt.OPTIONS, "base_url": f"{request.scheme}://{request.host}/v1"})
 
 async def save_settings(request):
     try:
@@ -264,8 +265,17 @@ def make_prompt(model, prompt, options, request_id):
         generation_inputs["sampling_mode.seed"] = (
             options["seed"] if options.get("seed") is not None else secrets.randbits(32)
         )
+    clip_type = options.get("clip_type", "auto")
+    live_type = None
+    if clip_type == "auto":
+        checkpoint_path = folder_paths.get_full_path("text_encoders", model)
+        if checkpoint_path:
+            live_type = shared_clip_cache.find_live_type_for(
+                checkpoint_path, folder_paths.get_folder_paths("embeddings"),
+            )
+    clip_type = clt.select_clip_type(model, clip_type, live_type)
     return {
-        "1": {"class_type": "CLIPLoader", "inputs": {"clip_name": model, "type": "stable_diffusion"}},
+        "1": {"class_type": "CLIPLoader", "inputs": {"clip_name": model, "type": clip_type}},
         "2": {"class_type": "NativeLLMAPITextGenerate", "inputs": generation_inputs},
         "3": {"class_type": "NativeLLMAPIOutput", "inputs": {
             "text": ["2", 0], "reasoning": ["2", 1], "request_id": request_id}},
