@@ -91,6 +91,23 @@ class TestSharedCLIPCache(unittest.TestCase):
         self.assertEqual(self.load_count, 2)
         self.assertIsNotNone(new_model)
 
+    def test_comfyui_unload_releases_cached_clips(self):
+        events = []
+        model_management = types.SimpleNamespace(
+            unload_all_models=lambda: events.append("unloaded"),
+        )
+        self.assertTrue(self.cache.install_unload_hook(model_management))
+        self.assertFalse(self.cache.install_unload_hook(model_management))
+        clip = self.clip()
+        self.assertTrue(self.cache.stats()["hot_clip_retained"])
+        model_management.unload_all_models()
+        self.assertEqual(events, ["unloaded"])
+        self.assertFalse(self.cache.stats()["hot_clip_retained"])
+        self.assertTrue(self.cache.stats()["unload_hook_installed"])
+        # The UI workflow still owns its CLIP and is never invalidated by
+        # dropping the API's private cache reference.
+        self.assertIsNotNone(clip.cond_stage_model)
+
     def test_loader_type_must_match(self):
         first = self.clip()
         second = self.clip(clip_type="qwen_image")
