@@ -1,0 +1,173 @@
+"""Opt-in-at-extension-load shared CLIP weight reuse for stock ComfyUI loaders.
+
+Both the Native LLM API graph and normal ComfyUI CLIPLoader call
+comfy.sd.load_clip(). Intercept that function early in ComfyUI startup so
+identical loads can reuse the same model and tokenizer, with independent CLIP
+wrappers returned via clip.clone().
+
+This does NOT create an additional model loader or bypass ModelPatcher:
+ComfyUI's original loader still creates each cache miss and handles VRAM
+management. Weak references respect the lifetime of CLIP outputs retained
+by ComfyUI's normal node cache; unloading does not leave a strong reference
+to model weights in this cache.
+"""
+import functools
+import inspect
+import logging
+import os
+import threading
+import weakref
+
+LOG = logging.getLogger("native_llm_api.clip_reuse")
+
+
+class SharedClipCache:
+    """Weak, per-checkpoint CLIP cache shared by stock loader calls."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._clips = weakref.WeakValueDictionary()
+        self._installed_module = None
+        self._wrapper = None
+        self._original = None
+        self._loaded = 0
+        self._reused = 0
+
+    @staticmethod
+    def _file_identity(filename):
+        if not isinstance(filename, (str, os.PathLike)):
+            return None
+        try:
+            path = os.path.realpath(os.fspath(filename))
+            st = os.stat(path)
+            if not os.path.isfile(path):
+                return None
+            return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        except (OSError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _embedding_identity(directory):
+        if directory is None:
+            return ()
+        if isinstance(directory, (str, os.PathLike)):
+            directory = [directory]
+        if not isinstance(directory, (tuple, list)):
+            return None
+        try:
+            return tuple(os.path.realpath(os.fspath(p)) for p in directory)
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def _key(self, bound):
+        values = bound.arguments
+        paths = values.get("ckpt_paths")
+        if not isinstance(paths, (tuple, list)) or not paths:
+            return None
+        file_ids = tuple(self._file_identity(p) for p in paths)
+        if any(identity is None for identity in file_ids):
+            return None
+
+        embeddings = self._embedding_identity(values.get("embedding_directory"))
+        if embeddings is None:
+            return None
+
+        # No cross-configuration sharing. The native CLIPLoader uses {} for
+        # default device and {"load_device": cpu, "offload_device": cpu} for
+        # explicit CPU loading. Arbitrary custom ops/patching must not share.
+        options = values.get("model_options", {})
+        if not isinstance(options, dict):
+            return None
+        if not options:
+            device_key = ()
+        elif (set(options) == {"load_device", "offload_device"}
+              and all(str(options[key]) == "cpu" for key in options)):
+            device_key = (("load_device", "cpu"), ("offload_device", "cpu"))
+        else:
+            return None
+
+        clip_type = values.get("clip_type")
+        try:
+            hash(clip_type)
+        except TypeError:
+            return None
+        disable_dynamic = values.get("disable_dynamic", False)
+        if type(disable_dynamic) is not bool or disable_dynamic:
+            # Non-dynamic patcher creation may require freshly initialized
+            # weights; never return an existing dynamic patcher's clone.
+            return None
+        return (file_ids, embeddings, clip_type, device_key, disable_dynamic)
+
+    def install(self, sd_module):
+        """Wrap the original ComfyUI load_clip API only once per installation."""
+        with self._lock:
+            if self._installed_module is sd_module and sd_module.load_clip is self._wrapper:
+                return False
+
+            if self._installed_module is not None:
+                LOG.warning("Shared CLIP cache already installed on another module; leaving it intact")
+                return False
+
+            original = sd_module.load_clip
+            signature = inspect.signature(original)
+
+            @functools.wraps(original)
+            def shared_load_clip(*args, **kwargs):
+                try:
+                    bound = signature.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    key = self._key(bound)
+                except (TypeError, ValueError, OSError):
+                    key = None
+
+                if key is None:
+                    return original(*args, **kwargs)
+
+                with self._lock:
+                    cached = self._clips.get(key)
+                    if cached is not None:
+                        # Clone isolates per-workflow tokenizer options, patcher
+                        # patches and CLIP fields, but keeps the same underlying
+                        # cond_stage_model and thus the same resident weights.
+                        clone = cached.clone()
+                        self._clips[key] = clone
+                        self._reused += 1
+                        LOG.info("Native LLM API: sharing existing ComfyUI CLIP weights")
+                        return clone
+                    clip = original(*args, **kwargs)
+                    try:
+                        self._clips[key] = clip
+                    except TypeError:  # custom CLIP object not weak-referenceable
+                        return clip
+                    self._loaded += 1
+                    return clip
+
+            self._installed_module = sd_module
+            self._original = original
+            self._wrapper = shared_load_clip
+            sd_module.load_clip = shared_load_clip
+            LOG.info("Native LLM API: shared CLIP weight reuse installed for standard ComfyUI loaders")
+            return True
+
+    def stats(self):
+        """Only counts, no model names or private paths."""
+        with self._lock:
+            return {
+                "installed": self._installed_module is not None
+                             and self._installed_module.load_clip is self._wrapper,
+                "cache_entries_alive": len(self._clips),
+                "loaded": self._loaded,
+                "reused": self._reused,
+            }
+
+
+shared_clip_cache = SharedClipCache()
+
+
+def install():
+    import comfy.sd
+    return shared_clip_cache.install(comfy.sd)
+
+
+def stats():
+    return shared_clip_cache.stats()
