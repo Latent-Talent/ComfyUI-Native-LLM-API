@@ -17,6 +17,7 @@ from . import sillytavern as st
 from . import image_context as ic
 from . import vision_support as vs
 from . import http_json
+from . import shared_clip_cache
 
 LOG = logging.getLogger("native_llm_api")
 PREFIX = "/native_llm_api"
@@ -66,9 +67,13 @@ async def status(request):
     running, queued = instance.prompt_queue.get_current_queue_volatile()
     return web.json_response({"active_api_requests": len(_PENDING), "comfy_running": len(running),
                               "comfy_pending": len(queued), "model": config.read()["model"],
-                              "last_vision_request": streaming.latest_vision_status()})
+                              "last_vision_request": streaming.latest_vision_status(),
+                              "shared_clip_cache": shared_clip_cache.stats()})
 
 async def free(request):
+    # Drop our single retained CLIP wrapper. ComfyUI keeps any copies still in
+    # active workflow outputs; it performs actual GPU unload on its worker.
+    shared_clip_cache.clear()
     # Asynchronous flag observed by ComfyUI's worker; avoid unloading an active model directly.
     PromptServer.instance.prompt_queue.set_flag("unload_models", True)
     return web.json_response({"queued": True, "message": "ComfyUI will release loaded models when its worker handles the flag"})
