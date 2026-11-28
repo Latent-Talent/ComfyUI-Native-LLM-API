@@ -10,7 +10,7 @@ ComfyUI's original loader still creates each cache miss and handles VRAM
 management. Weak references track other live CLIP outputs. One clean CLIP wrapper is
 retained for cross-workflow reuse because ComfyUI's classic execution cache
 prunes previous workflow outputs before loading the next workflow. The
-explicit API model-free operation releases this retained wrapper.
+explicit API model-free operation or ComfyUI model unload releases this retained wrapper.
 """
 import functools
 import inspect
@@ -33,6 +33,8 @@ class SharedClipCache:
         self._installed_module = None
         self._wrapper = None
         self._original = None
+        self._unload_module = None
+        self._unload_wrapper = None
         self._loaded = 0
         self._reused = 0
 
@@ -164,6 +166,28 @@ class SharedClipCache:
             LOG.info("Native LLM API: shared CLIP weight reuse installed for standard ComfyUI loaders")
             return True
 
+    def install_unload_hook(self, model_management_module):
+        """Release retained CLIP weights when ComfyUI itself unloads models."""
+        with self._lock:
+            if (self._unload_module is model_management_module
+                    and model_management_module.unload_all_models is self._unload_wrapper):
+                return False
+            if self._unload_module is not None:
+                return False
+            original = model_management_module.unload_all_models
+
+            @functools.wraps(original)
+            def unloading(*args, **kwargs):
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    self.clear()
+
+            model_management_module.unload_all_models = unloading
+            self._unload_module = model_management_module
+            self._unload_wrapper = unloading
+            return True
+
     def clear(self):
         """Release the retained wrapper without unloading another user's CLIP.
 
@@ -183,6 +207,8 @@ class SharedClipCache:
                              and self._installed_module.load_clip is self._wrapper,
                 "cache_entries_alive": len(self._clips),
                 "hot_clip_retained": self._hot_clip is not None,
+                "unload_hook_installed": self._unload_module is not None
+                                          and self._unload_module.unload_all_models is self._unload_wrapper,
                 "loaded": self._loaded,
                 "reused": self._reused,
             }
@@ -193,7 +219,10 @@ shared_clip_cache = SharedClipCache()
 
 def install():
     import comfy.sd
-    return shared_clip_cache.install(comfy.sd)
+    import comfy.model_management
+    installed = shared_clip_cache.install(comfy.sd)
+    shared_clip_cache.install_unload_hook(comfy.model_management)
+    return installed
 
 
 def stats():
