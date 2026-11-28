@@ -25,8 +25,20 @@ def load(name, file):
 compat = load("native_contract_compat", "sillytavern.py")
 vision = load("native_contract_images", "image_context.py")
 config = load("native_contract_config", "native_llm_config.py")
+clt = load("native_contract_clip_types", "clip_loader_type.py")
+clip_cache = types.SimpleNamespace(
+    live_type=None,
+    find_live_type_for=lambda filename, embeddings: clip_cache.live_type,
+)
+fake_folder_paths = types.SimpleNamespace(
+    get_full_path=lambda kind, filename: f"/models/{filename}",
+    get_folder_paths=lambda kind: ["/embeddings"],
+)
 scope = {"json": json, "secrets": secrets, "st": compat,
-         "config": config, "ic": vision, "models": lambda: ["Qwen3.5-9B.safetensors", "gemma4.safetensors", "other-model.safetensors"]}
+         "config": config, "ic": vision, "clt": clt, "folder_paths": fake_folder_paths,
+         "shared_clip_cache": clip_cache,
+         "models": lambda: ["Qwen3.5-9B.safetensors", "gemma4.safetensors", "other-model.safetensors",
+                             "Qwen3.8-27B-Ultimate-Heretic-Uncensored-w3a8_convrot.safetensors"]}
 exec(compile(subset, str(ROOT / "api.py"), "exec"), scope)
 validate = scope["_validate_body"]
 workflow = scope["make_prompt"]
@@ -61,6 +73,29 @@ class APITests(unittest.TestCase):
         self.assertEqual(graph["3"]["inputs"]["reasoning"], ["2", 1])
         self.assertEqual(stops, ["<END>"])
 
+
+    def test_qwen38_automatic_minimax_loader_matches_standard_clip_node(self):
+        name = "Qwen3.8-27B-Ultimate-Heretic-Uncensored-w3a8_convrot.safetensors"
+        graph = workflow(name, "Private text", {**self.settings, "clip_type": "auto"}, "request")
+        self.assertEqual(graph["1"]["inputs"], {"clip_name": name, "type": "minimax"})
+
+    def test_auto_prefers_existing_comfyui_clip_loader_type(self):
+        try:
+            clip_cache.live_type = "minimax"
+            graph = workflow("other-model.safetensors", "Private text",
+                             {**self.settings, "clip_type": "auto"}, "request")
+            self.assertEqual(graph["1"]["inputs"]["type"], "minimax")
+            # Explicit settings override any cached model type.
+            graph = workflow("other-model.safetensors", "Private text",
+                             {**self.settings, "clip_type": "stable_diffusion"}, "request")
+            self.assertEqual(graph["1"]["inputs"]["type"], "stable_diffusion")
+        finally:
+            clip_cache.live_type = None
+
+    def test_default_clip_type_remains_compatible_with_old_settings(self):
+        graph = workflow("other-model.safetensors", "Private text",
+                         {**self.settings, "clip_type": "auto"}, "request")
+        self.assertEqual(graph["1"]["inputs"]["type"], "stable_diffusion")
 
     def test_dynamic_sampling_combo_comfy_v3_contract(self):
         # V3's get_finalized_class_inputs() uses the root value to select
