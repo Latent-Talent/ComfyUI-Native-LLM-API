@@ -13,6 +13,8 @@ prunes previous workflow outputs before loading the next workflow. The
 explicit API model-free operation or ComfyUI model unload releases this retained wrapper.
 """
 import functools
+import json
+import struct
 import inspect
 import logging
 import os
@@ -20,6 +22,41 @@ import threading
 import weakref
 
 LOG = logging.getLogger("native_llm_api.clip_reuse")
+
+# ComfyUI's detect_te_model() recognizes Qwen3.5/3.8 27B from these
+# actual tensor names/shapes. All CLIPType values enter the exact same
+# qwen35_27b model/tokenizer branch for this architecture.
+_QWEN35_27B = "__qwen35_27b_architecture__"
+
+
+@functools.lru_cache(maxsize=32)
+def _type_independent_architecture(file_identity):
+    """Inspect only a bounded safetensors header; no weights are loaded.
+
+    Return a canonical model family ONLY when ComfyUI's detected architecture
+    is known to be independent of its CLIPType. On any ambiguity, keep strict
+    type matching. The file identity includes modification time and size.
+    """
+    path = file_identity[0]
+    if not path.lower().endswith((".safetensors", ".sft")):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            prefix = handle.read(8)
+            if len(prefix) != 8:
+                return None
+            (header_len,) = struct.unpack("<Q", prefix)
+            if not 0 < header_len <= 64 * 1024 * 1024:
+                return None
+            header = json.loads(handle.read(header_len))
+        a_log = header.get("model.language_model.layers.0.linear_attn.A_log")
+        norm = header.get("model.language_model.layers.0.input_layernorm.weight")
+        if (isinstance(a_log, dict) and isinstance(norm, dict)
+                and norm.get("shape") == [5120]):
+            return _QWEN35_27B
+    except (OSError, ValueError, MemoryError, OverflowError, UnicodeDecodeError):
+        return None
+    return None
 
 
 class SharedClipCache:
@@ -96,6 +133,12 @@ class SharedClipCache:
             hash(clip_type)
         except TypeError:
             return None
+        # Qwen3.5/3.8 27B always takes the qwen35_27b implementation in
+        # comfy.sd.load_text_encoder_state_dicts(), independent of CLIPType.
+        # Normalizing only this proven family avoids duplicate VRAM allocations
+        # when a workflow uses minimax and the API uses stable_diffusion.
+        if len(file_ids) == 1:
+            clip_type = _type_independent_architecture(file_ids[0]) or clip_type
         disable_dynamic = values.get("disable_dynamic", False)
         if type(disable_dynamic) is not bool or disable_dynamic:
             # Non-dynamic patcher creation may require freshly initialized
@@ -120,6 +163,10 @@ class SharedClipCache:
                 file_ids, embeddings, clip_type, device_key, disable_dynamic = key
                 if (file_ids == (checkpoint_id,) and embeddings == embedding_id
                         and device_key == () and not disable_dynamic):
+                    if clip_type == _QWEN35_27B:
+                        # Both options build the same Qwen model, so the
+                        # ordinary API auto fallback (minimax) is sufficient.
+                        return "minimax"
                     return getattr(clip_type, "name", "").lower() or (
                         clip_type if isinstance(clip_type, str) else None)
         return None
