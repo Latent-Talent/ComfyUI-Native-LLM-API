@@ -26,7 +26,7 @@ let renderedKey = "";
 let nodes = new Map();
 let toastTimer;
 
-const uid = () => crypto.randomUUID ? crypto.randomUUID() :
+const uid = () => (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") ? globalThis.crypto.randomUUID() :
   Date.now().toString(36) + Math.random().toString(36).slice(2);
 function el(tag, parent, className, label) {
   const element = document.createElement(tag);
