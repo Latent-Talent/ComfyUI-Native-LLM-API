@@ -1,7 +1,8 @@
 import { consumeChatSSE } from "./native_llm_sse.mjs";
 import {
   makeConversation, contextMessages, titleFromFirstMessage,
-  serializeConversations, deserializeConversation, countContextImages
+  serializeConversations, deserializeConversation, countContextImages,
+  visibleMessageText
 } from "./state.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -188,9 +189,10 @@ function drawMessages() {
   }
   for (const message of current.messages) {
     const entry = nodes.get(message.id); if (!entry) continue;
-    const content = message.content || (message.status === "pending" ?
-      "Generating…" : message.status === "error" ? "Generation failed" : "");
-    if (entry.content.textContent !== content) entry.content.textContent = content;
+    // Failure details belong with the assistant message, not only in the
+    // bottom status bar (which may be off-screen in a large modal).
+    const shown = visibleMessageText(message);
+    if (entry.content.textContent !== shown) entry.content.textContent = shown;
     entry.details.hidden = !message.reasoning;
     if (message.reasoning && entry.reasoning.textContent !== message.reasoning) {
       entry.reasoning.textContent = message.reasoning;
@@ -409,7 +411,8 @@ function generateReply() {
         reply.status = "stopped"; setStatus("Stopped");
       } else {
         reply.status = "error";
-        setStatus(error?.message || "Generation failed",true);
+        reply.error = String(error?.message || "Unknown server error");
+        setStatus(reply.error, true);
       }
     } finally {
       state.busy = false; state.controller = null; state.activeReply = null;
