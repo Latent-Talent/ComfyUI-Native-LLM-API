@@ -4,15 +4,13 @@ All routes run on ComfyUI's existing aiohttp server (no second listener).
 The UI is shown in a same-origin iframe inside a modal managed by the
 ComfyUI sidebar extension; it uses the same ComfyUI prompt queue/API.
 
-The internal chat proxy never returns the configured API credential to the
-browser, never takes a user-supplied upstream URL, and does not retain chats.
+The modal dispatches requests directly to the same authenticated
+/v1/chat/completions handler using a server-side injected credential. It never
+returns the credential to the browser, opens another socket, or retains chats.
 """
-import asyncio
-import json
 import logging
 from pathlib import Path
 
-import aiohttp
 from aiohttp import web
 
 from . import native_llm_config as config
@@ -22,7 +20,6 @@ LOG = logging.getLogger("native_llm_api.modal")
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "web_chat"
 PREFIX = "/native_llm_api/modal"
-MAX_BODY_BYTES = 48 * 1024 * 1024
 _REGISTERED = False
 ALLOWED_FILES = {
     "index.html": ("text/html", ASSETS / "index.html"),
@@ -31,15 +28,6 @@ ALLOWED_FILES = {
     "state.mjs": ("application/javascript", ASSETS / "state.mjs"),
     "native_llm_sse.mjs": ("application/javascript", ROOT / "web" / "native_llm_sse.mjs"),
 }
-
-
-def backend_url():
-    """Fixed loopback target: ComfyUI's existing HTTP port, not a remote proxy."""
-    from comfy.cli_args import args
-    port = int(args.port)
-    if not (1 <= port <= 65535):
-        raise RuntimeError("Invalid ComfyUI HTTP port")
-    return f"http://127.0.0.1:{port}"
 
 
 def security_headers(response):
@@ -119,75 +107,23 @@ async def status(request):
 
 
 async def chat(request):
-    """Forward only chat completions, with the existing API key server-side."""
-    validate_browser_request(request, mutable=True)
-    if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=MAX_BODY_BYTES, actual_size=request.content_length
-        )
-    try:
-        # aiohttp request.read() accumulates the full request, respecting
-        # ComfyUI's client_max_size as well as our explicit cap.
-        raw = await request.read()
-        if len(raw) > MAX_BODY_BYTES:
-            raise web.HTTPRequestEntityTooLarge(
-                max_size=MAX_BODY_BYTES, actual_size=len(raw)
-            )
-        payload = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
-        return security_headers(web.json_response(
-            {"error": "Invalid JSON request"}, status=400
-        ))
-    if (not isinstance(payload, dict)
-            or not isinstance(payload.get("messages"), list)
-            or not isinstance(payload.get("model"), str)):
-        return security_headers(web.json_response(
-            {"error": "model and messages are required"}, status=400
-        ))
+    """Run the existing native API on the current request and event loop.
 
-    # The full modal always streams; native /v1 validates the other options.
-    payload["stream"] = True
-    payload["stream_options"] = {"include_usage": True}
-    headers = {
-        "Authorization": "Bearer " + config.read()["api_key"],
-        "Content-Type": "application/json",
-    }
-    timeout = aiohttp.ClientTimeout(total=None, connect=12, sock_connect=12)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as client:
-            async with client.post(
-                backend_url() + "/v1/chat/completions",
-                data=json.dumps(payload), headers=headers
-            ) as upstream:
-                if upstream.status != 200:
-                    message = (await upstream.content.read(16384)).decode(
-                        "utf-8", "replace"
-                    )
-                    # Return standard OpenAI error structure untouched.
-                    return security_headers(web.Response(
-                        status=upstream.status, text=message,
-                        content_type="application/json"
-                    ))
-                response = security_headers(web.StreamResponse(
-                    status=200, headers={
-                        "Content-Type": "text/event-stream; charset=utf-8",
-                        "X-Accel-Buffering": "no",
-                    }
-                ))
-                await response.prepare(request)
-                try:
-                    async for chunk in upstream.content.iter_chunked(16384):
-                        await response.write(chunk)
-                    await response.write_eof()
-                except (ConnectionResetError, asyncio.CancelledError):
-                    # Closing the upstream connection signals cancellation to
-                    # the existing ComfyUI native generation task.
-                    pass
-                return response
-    except (aiohttp.ClientError, TimeoutError, ConnectionError):
-        return security_headers(web.json_response(
-            {"error": "Native ComfyUI API unavailable"}, status=503
-        ))
+    The API handler already validates JSON, image limits and model options,
+    streams SSE, queues native ComfyUI inference and handles cancellation.
+    Avoid an HTTP loopback connection to our own server, which can fail on
+    non-loopback listeners and unnecessarily duplicates large image requests.
+    """
+    validate_browser_request(request, mutable=True)
+    from . import api
+    # Clone BEFORE reading the body. Both requests share the same payload
+    # stream but the cloned request has the internal API authorization.
+    # The browser never sees the API key.
+    headers = request.headers.copy()
+    headers["Authorization"] = "Bearer " + config.read()["api_key"]
+    native_request = request.clone(headers=headers)
+    response = await api.error_wrapper(api.chat_handler)(native_request)
+    return security_headers(response)
 
 
 def add_routes(routes):
