@@ -1,4 +1,5 @@
 import { consumeChatSSE, buildChatMessages } from "./native_llm_sse.mjs";
+import { openNativeLLMModal } from "./native_llm_modal.js";
 
 const CHAT_STYLE = [
   ".native-chat { flex:1 1 0; height:100%; min-height:0; min-width:0; max-height:100%; overflow:hidden; box-sizing:border-box; display:flex; flex-direction:column; gap:8px; padding:10px 12px; color:var(--fg-color, #ddd); font:13px/1.4 system-ui, sans-serif; }",
@@ -194,12 +195,9 @@ function mountChat(host, api) {
 
   const heading = el("div", root, undefined, "chat-title");
   el("h2", heading, "Native LLM Chat");
-  const fullPage = el("button", heading, "Full page");
-  fullPage.title = "Open standalone web chat on port 8189";
-  fullPage.onclick = () => {
-    const url = "http://" + window.location.hostname + ":8189/";
-    window.open(url, "_blank", "noopener,noreferrer");
-  };
+  const fullChat = el("button", heading, "Full chat");
+  fullChat.title = "Open the full chat dialog inside ComfyUI";
+  fullChat.onclick = () => openNativeLLMModal();
   const clear = el("button", heading, "Clear");
   clear.title = "Clear this in-memory conversation";
 
