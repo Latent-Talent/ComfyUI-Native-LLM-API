@@ -85,3 +85,15 @@ export function countContextImages(messages) {
     sum + (Array.isArray(message.content) ?
       message.content.filter((part) => part?.type === "image_url").length : 0), 0);
 }
+
+/** Show the backend's real failure in the chat bubble, not a generic label. */
+export function visibleMessageText(message) {
+  const content = message.content || "";
+  if (message.status === "error") {
+    const detail = (typeof message.error === "string" && message.error.trim())
+      ? message.error.trim() : "No additional error details were returned. Check the ComfyUI console.";
+    return (content ? content + "\n\n" : "") + "Generation failed: " + detail;
+  }
+  if (message.status === "pending" && !content) return "Generating…";
+  return content;
+}
