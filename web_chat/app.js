@@ -1,8 +1,8 @@
-import { consumeChatSSE } from "/native_llm_sse.mjs";
+import { consumeChatSSE } from "./native_llm_sse.mjs";
 import {
   makeConversation, contextMessages, titleFromFirstMessage,
   serializeConversations, deserializeConversation, countContextImages
-} from "/state.mjs";
+} from "./state.mjs";
 
 const $ = (id) => document.getElementById(id);
 const KEY_SAVE = "native_llm_web_chat_save_v1";
@@ -316,7 +316,10 @@ async function request(path,options={}) {
   if (state.authRequired && state.apiKey) {
     headers.set("X-Native-LLM-Key",state.apiKey);
   }
-  return fetch(path,{...options,headers,credentials:"same-origin",cache:"no-store"});
+  if (options.method?.toUpperCase() === "POST") headers.set("X-Native-LLM-Modal", "1");
+  return fetch("/native_llm_api/modal" + path,{
+    ...options,headers,credentials:"same-origin",cache:"no-store"
+  });
 }
 async function jsonRequest(path) {
   const response = await request(path);
@@ -570,6 +573,15 @@ function wireEvents() {
     }
   };
   window.addEventListener("resize",() => setPanel("settings",state.settingsOpen));
+  window.addEventListener("keydown",(event) => {
+    // Escape closes the parent ComfyUI modal, including when focus is in
+    // this iframe. Preserve the draft and any in-flight generation.
+    if (event.key === "Escape" && !state.settingsOpen && !state.historyOpen) {
+      window.parent.postMessage({type:"native-llm-close-modal"},window.location.origin);
+    } else if (event.key === "Escape") {
+      closePanels();
+    }
+  });
 }
 async function init() {
   readStorage(); ensureChat(); wireEvents(); render();
