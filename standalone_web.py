@@ -100,13 +100,14 @@ async def web_security(request, handler):
 
 async def static_file(request):
     name = request.match_info.get("name", "index.html")
-    if name not in ("index.html", "app.js", "style.css", "native_llm_sse.mjs"):
+    if name not in ("index.html", "app.js", "style.css", "state.mjs", "native_llm_sse.mjs"):
         raise web.HTTPNotFound()
     path = (ROOT / "web" / name) if name == "native_llm_sse.mjs" else (ASSETS / name)
     content_type = {
         "index.html": "text/html",
         "app.js": "application/javascript",
         "style.css": "text/css",
+        "state.mjs": "application/javascript",
         "native_llm_sse.mjs": "application/javascript",
     }[name]
     return web.FileResponse(path, headers={"Content-Type": content_type + "; charset=utf-8"})
@@ -206,7 +207,7 @@ async def chat_proxy(request):
 def create_app():
     app = web.Application(middlewares=[web_security], client_max_size=_MAX_BODY)
     app.router.add_get("/", static_file, name="index")
-    for name in ("app.js", "style.css", "native_llm_sse.mjs"):
+    for name in ("app.js", "style.css", "state.mjs", "native_llm_sse.mjs"):
         app.router.add_get("/" + name, static_file)
     app.router.add_get("/api/ping", ping)
     app.router.add_get("/api/bootstrap", bootstrap)
