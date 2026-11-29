@@ -34,6 +34,16 @@ sys.modules[cache.__name__] = cache
 
 native_api = types.ModuleType(PACKAGE + ".api")
 native_api.models = lambda: ["test-qwen.safetensors"]
+
+async def default_native_chat_handler(request):
+    body = await request.json()
+    if not isinstance(body.get("messages"), list):
+        return web.json_response({"error": {"message": "Invalid messages"}}, status=400)
+    return web.json_response({"error": {"message": "Native LLM unavailable"}}, status=503)
+
+native_api.chat_handler = default_native_chat_handler
+native_api.error_wrapper = lambda handler: handler
+
 sys.modules[native_api.__name__] = native_api
 
 spec = importlib.util.spec_from_file_location(PACKAGE + ".modal_web", ROOT / "modal_web.py")
@@ -108,8 +118,9 @@ class ModalWebHTTP(unittest.IsolatedAsyncioTestCase):
 
     async def test_modal_proxy_preserves_image_chat_and_streams(self):
         seen = {}
-
-        async def reply(request):
+        async def native_handler(request):
+            # The API receives the original body stream, not a re-encoded HTTP
+            # round trip, and the actual API key is injected server-side.
             seen["authorization"] = request.headers.get("Authorization")
             seen["body"] = await request.json()
             return web.Response(
@@ -117,12 +128,8 @@ class ModalWebHTTP(unittest.IsolatedAsyncioTestCase):
                 content_type="text/event-stream",
             )
 
-        upstream = web.Application()
-        upstream.router.add_post("/v1/chat/completions", reply)
-        fake_server = TestServer(upstream)
-        await fake_server.start_server()
-        original = modal.backend_url
-        modal.backend_url = lambda: str(fake_server.make_url("/")).rstrip("/")
+        original = native_api.chat_handler
+        native_api.chat_handler = native_handler
         try:
             body = {
                 "model": "test-qwen.safetensors",
@@ -133,6 +140,8 @@ class ModalWebHTTP(unittest.IsolatedAsyncioTestCase):
                         "detail": "high",
                     }},
                 ]}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
             }
             response = await self.client.post(
                 modal.PREFIX + "/api/chat", json=body,
@@ -143,12 +152,30 @@ class ModalWebHTTP(unittest.IsolatedAsyncioTestCase):
             self.assertIn("data: [DONE]", raw)
             self.assertIn("yes", raw)
             self.assertEqual(seen["authorization"], "Bearer TEST_SECRET_KEY")
-            self.assertEqual(seen["body"]["messages"], body["messages"])
-            self.assertTrue(seen["body"]["stream"])
-            self.assertTrue(seen["body"]["stream_options"]["include_usage"])
+            self.assertEqual(seen["body"], body)
+            self.assertEqual(response.headers["X-Frame-Options"], "SAMEORIGIN")
         finally:
-            modal.backend_url = original
-            await fake_server.close()
+            native_api.chat_handler = original
+
+    async def test_native_error_response_reaches_modal_unchanged(self):
+        async def error_handler(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer TEST_SECRET_KEY")
+            return web.json_response(
+                {"error": {"message": "Selected model CLIP failed validation"}},
+                status=422,
+            )
+        original = native_api.chat_handler
+        native_api.chat_handler = error_handler
+        try:
+            response = await self.client.post(
+                modal.PREFIX + "/api/chat", json={"model": "test", "messages": [
+                    {"role": "user", "content": "hello"}]},
+                headers={"X-Native-LLM-Modal": "1"},
+            )
+            self.assertEqual(response.status, 422)
+            self.assertIn("Selected model CLIP failed validation", await response.text())
+        finally:
+            native_api.chat_handler = original
 
     async def test_invalid_request_is_400(self):
         r = await self.client.post(
