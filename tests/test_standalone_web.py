@@ -20,6 +20,7 @@ sys.modules[PACKAGE] = package
 
 settings = types.ModuleType(PACKAGE + ".native_llm_config")
 settings.read = lambda: {"api_key": "TEST_SECRET_KEY"}
+settings.MTP = {"auto", "off", "2", "3"}
 sys.modules[settings.__name__] = settings
 metrics = types.ModuleType(PACKAGE + ".streaming")
 metrics.latest_vision_status = lambda: {"stage": "text_only"}
