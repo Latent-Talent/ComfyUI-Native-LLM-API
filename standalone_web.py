@@ -99,7 +99,7 @@ async def web_security(request, handler):
 
 
 async def static_file(request):
-    name = request.match_info.get("name", "index.html")
+    name = request.path.lstrip("/") or "index.html"
     if name not in ("index.html", "app.js", "style.css", "state.mjs", "native_llm_sse.mjs"):
         raise web.HTTPNotFound()
     path = (ROOT / "web" / name) if name == "native_llm_sse.mjs" else (ASSETS / name)
