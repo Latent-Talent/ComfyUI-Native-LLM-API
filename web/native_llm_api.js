@@ -1,6 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { mountChat } from "./native_llm_chat.js";
+import { openNativeLLMModal } from "./native_llm_modal.js";
 
 const FIELD_GROUPS = [
   ["Sampling", [
@@ -213,6 +214,8 @@ app.registerExtension({
             const refresh = element("button", actions, "Refresh");
             const rotate = element("button", actions, "Rotate API key");
             const free = element("button", actions, "Unload models");
+            const fullChat = element("button", actions, "Open full chat");
+            fullChat.onclick = () => openNativeLLMModal();
             const status = element("div", form, "", "hint");
             const visionStatus = element("div", form, "", "hint");
             const sharedClipStatus = element("div", form, "", "hint");
