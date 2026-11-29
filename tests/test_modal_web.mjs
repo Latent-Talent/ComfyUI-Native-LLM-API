@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   makeConversation, contextMessages, titleFromFirstMessage,
   serializeConversations, deserializeConversation, countContextImages,
+  visibleMessageText,
 } from "../web_chat/state.mjs";
 
 test("Full chat opens as a ComfyUI modal without removing simple sidebar Chat", () => {
@@ -114,4 +115,22 @@ test("Modal chat has an anchored composer and no theme selector", () => {
   assert.match(client, /X-Native-LLM-Modal/);
   assert.match(client, /native-llm-close-modal/);
   assert.doesNotMatch(client, /8189/);
+});
+
+test("Modal displays real generation failure details inside assistant message", () => {
+  const client = readFileSync(new URL("../web_chat/app.js", import.meta.url), "utf8");
+  const direct = readFileSync(new URL("../modal_web.py", import.meta.url), "utf8");
+  assert.equal(visibleMessageText({
+    status:"error", content:"", error:"Native ComfyUI workflow validation failed"
+  }), "Generation failed: Native ComfyUI workflow validation failed");
+  assert.equal(visibleMessageText({
+    status:"error", content:"Partial output", error:"GPU out of memory"
+  }), "Partial output\n\nGeneration failed: GPU out of memory");
+  assert.equal(visibleMessageText({
+    status:"pending", content:""
+  }), "Generating…");
+  assert.match(client, /reply\.error = String\(error\?\.message/);
+  assert.match(client, /visibleMessageText\(message\)/);
+  assert.match(direct, /api\.error_wrapper\(api\.chat_handler\)\(native_request\)/);
+  assert.doesNotMatch(direct, /ClientSession|backend_url|client\.post/);
 });
