@@ -263,10 +263,14 @@ The sidebar Chat is a separate lightweight conversation.
 
 ### Privacy and networking
 
-The iframe uses the normal ComfyUI origin. Its fixed internal request proxy
-supplies the existing API key on the **server side**; the browser does not need
-to receive the credential. The proxy never accepts a client-provided target
-URL and has same-origin and cross-site request protections.
+The iframe uses the normal ComfyUI origin. Its internal chat endpoint
+dispatches directly to the existing native chat-completions handler **within
+the same ComfyUI process and event loop**. The API key is injected server-side,
+not passed to the browser, and the handler maintains the same validation,
+streaming, native prompt queue, model reuse, and cancellation. There is no
+second HTTP connection back to ComfyUI or second copy of an image payload.
+The modal endpoint checks same-origin requests and requires a dedicated
+header on generation requests.
 
 Text chat history remains in memory unless **Save text conversations in this
 browser** is explicitly enabled. Exported and locally saved history contains
@@ -278,3 +282,13 @@ normally and use the sidebar control. There is no independent chat port, and
 `NATIVE_LLM_WEB_HOST` / `NATIVE_LLM_WEB_PORT` settings are no longer used.
 As before, do not expose an unauthenticated ComfyUI instance directly to the
 public internet.
+
+### Troubleshooting generation failures
+
+A green **Connected** indicator confirms only that the chat can list models
+through the ComfyUI API. It does not prove that the selected checkpoint
+loaded or successfully generated tokens. A failed assistant turn now displays
+the actual native API/ComfyUI error in the message bubble, while keeping
+partial output if any. You can use **Regenerate** after correcting the model,
+VRAM or workflow settings. If the server only returns a generic internal
+error, inspect the ComfyUI console for its stack trace.
