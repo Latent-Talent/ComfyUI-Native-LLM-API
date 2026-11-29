@@ -71,7 +71,9 @@ def validate_browser_request(request, *, mutable=False):
 
 async def asset(request):
     validate_browser_request(request)
-    name = request.match_info.get("filename", "index.html") or "index.html"
+    name = request.path.rsplit("/", 1)[-1] or "index.html"
+    if name == "modal":
+        name = "index.html"
     if name not in ALLOWED_FILES:
         raise web.HTTPNotFound()
     mime, filename = ALLOWED_FILES[name]
