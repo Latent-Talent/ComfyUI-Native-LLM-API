@@ -71,6 +71,8 @@ def validate_browser_request(request, *, mutable=False):
 
 async def asset(request):
     validate_browser_request(request)
+    if request.path == PREFIX:
+        raise web.HTTPFound(PREFIX + "/")
     name = request.path.rsplit("/", 1)[-1] or "index.html"
     if name == "modal":
         name = "index.html"
@@ -81,6 +83,14 @@ async def asset(request):
         filename, headers={"Content-Type": mime + "; charset=utf-8"}
     )
     return security_headers(response)
+
+
+async def ping(request):
+    validate_browser_request(request)
+    return security_headers(web.json_response({
+        "auth_required": False,
+        "transport": "comfyui-modal",
+    }))
 
 
 async def bootstrap(request):
@@ -186,6 +196,7 @@ def add_routes(routes):
     routes.get(PREFIX + "/")(asset)
     for filename in ALLOWED_FILES:
         routes.get(PREFIX + "/" + filename)(asset)
+    routes.get(PREFIX + "/api/ping")(ping)
     routes.get(PREFIX + "/api/bootstrap")(bootstrap)
     routes.get(PREFIX + "/api/status")(status)
     routes.post(PREFIX + "/api/chat")(chat)
