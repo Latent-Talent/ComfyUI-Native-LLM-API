@@ -8,7 +8,7 @@ An OpenAI-compatible API gateway implemented as a ComfyUI custom node. Inference
 
 Clone into `ComfyUI/custom_nodes/ComfyUI-Native-LLM-API` and restart ComfyUI. Requires a version of ComfyUI with the native `TextGenerateV2` node (v0.45.0 recommended).
 
-Open **Native LLM API** from the left sidebar. This single sidebar item contains **Settings** and **Chat** tabs. Settings selects a text-encoder checkpoint from `ComfyUI/models/text_encoders`, sampling, and MTP options, and displays the generated API key. Chat is a lightweight diagnostic view that uses the same `/v1/chat/completions` API (streaming output, conversation history, Stop and Clear). It does not register a separate ComfyUI sidebar icon. Chat messages remain in browser memory only and are not written to ComfyUI workflow history.
+Open **Native LLM API** from the left sidebar. This single sidebar item retains **Settings** and **Chat** tabs. Settings selects a text-encoder checkpoint from `ComfyUI/models/text_encoders`, sampling, and MTP options, and displays the generated API key. Chat remains the lightweight diagnostic view (streaming output, in-memory conversation history, Stop and Clear). Its **Full page** button opens the separate chat webpage. Both interfaces use the same `/v1/chat/completions` API. Neither creates a second model engine, and the existing Chat tab remains inside the ComfyUI sidebar.
 
 SillyTavern: **Chat Completion** > **Custom (OpenAI-compatible)**, URL `http://127.0.0.1:8188/v1` (or `http://COMFY-LAN-IP:8188/v1`), API key from sidebar, model from `/v1/models`.
 
@@ -224,3 +224,66 @@ for the defining model tensor keys and dimensions, then allows these two loader
 types to reuse the exact same underlying weights. Other architectures keep
 strict type separation unless separately verified.
 
+
+## Standalone web chat
+
+The plugin also starts a dedicated **full-page chat interface** on port
+**8189** when ComfyUI starts. Open:
+
+- **Local browser:** `http://127.0.0.1:8189/` (or `http://localhost:8189/`)
+- **ComfyUI sidebar:** **Native LLM API → Chat → Full page**
+
+This is an additional HTTP listener and browser UI, **not a second model
+inference engine**. It forwards same-origin requests to the existing
+`/v1/chat/completions` endpoint on ComfyUI and uses ComfyUI's normal
+CLIPLoader, model cache, execution queue, streaming, and VRAM management.
+ComfyUI API requests and SillyTavern integrations continue working unchanged.
+
+### Standalone features
+
+- Conversation list with New, Rename, Delete and switching between chats
+- Streaming replies, Stop, Regenerate and edit any user message to regenerate
+  from that point (discarding subsequent turns)
+- Model picker/refresh, optional per-conversation system prompt, collapsible
+  generation controls (temperature, top P/K, min P, repetition penalty,
+  maximum tokens, thinking and MTP)
+- Inline PNG/JPEG/WebP images for vision-capable text-encoder checkpoints;
+  the model must actually have visual-encoder weights
+- Copy messages, optional browser-local **text-only** history, JSON export/import,
+  and prompt/completion token counts when reported by the API
+- A single fixed dark interface. No themes, no external UI dependencies,
+  and no model settings duplicated in the ComfyUI sidebar
+
+### Privacy and LAN access
+
+By default the standalone page binds **only to `127.0.0.1`**. On the
+same computer it automatically uses the server's API key internally;
+the browser does not receive or store the API key. Conversations
+are in memory unless the user explicitly enables **Save text conversations
+in this browser**. That setting stores text locally via browser localStorage.
+Image data URLs and credentials are never saved in history or JSON export.
+Refreshing the page removes image attachments; the UI shows an image-omitted
+notice on any previously saved image-bearing turn.
+
+To make the standalone webpage available on your trusted LAN, set these
+environment variables **before starting ComfyUI**:
+
+```bash
+export NATIVE_LLM_WEB_HOST=0.0.0.0
+export NATIVE_LLM_WEB_PORT=8189
+```
+
+Use `http://<COMFY-HOST-LAN-IP>:8189/` from another device. When the
+standalone server is bound to a non-loopback address, the browser
+must supply the existing Native LLM API key in its **Settings → Connection**
+field. The key is held in page memory only. The server refuses cross-origin
+browser calls and does not provide an arbitrary backend URL proxy.
+
+To use a different port, set `NATIVE_LLM_WEB_PORT` before starting ComfyUI.
+If ComfyUI itself is running on a non-default port, the standalone proxy reads
+ComfyUI's active `--port` option. `NATIVE_LLM_WEB_BACKEND_PORT` can explicitly
+override that backend port for unusual setups. The sidebar's **Full page**
+shortcut uses the default port 8189; with a custom port open the URL manually.
+
+**Security:** HTTP on a LAN does not encrypt traffic; use a trusted network
+or a VPN rather than exposing either ComfyUI port to the public internet.
