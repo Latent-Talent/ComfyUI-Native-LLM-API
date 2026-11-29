@@ -194,6 +194,12 @@ function mountChat(host, api) {
 
   const heading = el("div", root, undefined, "chat-title");
   el("h2", heading, "Native LLM Chat");
+  const fullPage = el("button", heading, "Full page");
+  fullPage.title = "Open standalone web chat on port 8189";
+  fullPage.onclick = () => {
+    const url = "http://" + window.location.hostname + ":8189/";
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
   const clear = el("button", heading, "Clear");
   clear.title = "Clear this in-memory conversation";
 
