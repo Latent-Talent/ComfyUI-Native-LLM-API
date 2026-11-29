@@ -167,4 +167,12 @@ try:
 except Exception:
     logging.exception("[Native LLM API] Could not register API routes")
 
+try:
+    from . import standalone_web
+    standalone_web.install()
+except Exception:
+    # The standalone chat is an optional UI. Existing API and ComfyUI sidebar
+    # must remain operational if port 8189 is unavailable or startup fails.
+    logging.exception("[Native LLM API] Could not initialize standalone web chat")
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
