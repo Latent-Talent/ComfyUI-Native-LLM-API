@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Native LLM Chat — standalone OpenAI-compatible interface for ComfyUI">
+  <title>Native LLM Chat</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="history" id="history-panel" aria-label="Conversations">
+      <div class="history-head">
+        <div class="brand"><span class="brand-symbol" aria-hidden="true">N</span><span>Native LLM <small>Chat</small></span></div>
+        <button class="icon-button mobile-close" id="close-history" aria-label="Close conversations">×</button>
+      </div>
+      <button class="new-chat" id="new-chat"><span aria-hidden="true">＋</span> New conversation</button>
+      <div class="history-section">CONVERSATIONS</div>
+      <nav id="conversation-list" class="conversation-list" aria-label="Saved and open conversations"></nav>
+      <div class="history-bottom">
+        <div class="privacy-note">Conversations stay in this browser. Turn on local saving in Settings to retain text chats after closing the page.</div>
+        <div class="history-actions">
+          <button class="quiet-button" id="export-chat" title="Export this conversation as JSON">Export</button>
+          <button class="quiet-button" id="import-chat" title="Import a conversation from JSON">Import</button>
+          <input type="file" id="import-file" accept=".json,application/json" hidden>
+        </div>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-button mobile-menu" id="open-history" aria-label="Open conversations">☰</button>
+        <div class="model-selector">
+          <label for="model">Model</label>
+          <select id="model" aria-label="Select model"><option value="">Loading models…</option></select>
+          <button class="icon-button" id="refresh-models" title="Refresh model list" aria-label="Refresh models">↻</button>
+        </div>
+        <div class="topbar-actions">
+          <span class="connection" id="connection"><span class="dot"></span><span id="connection-text">Connecting</span></span>
+          <button class="quiet-button" id="settings-toggle" aria-controls="settings-panel" aria-expanded="false">Settings</button>
+        </div>
+      </header>
+      <div class="chat-frame">
+        <div id="messages" class="messages" role="log" aria-label="Conversation messages" aria-live="off">
+          <div class="welcome">
+            <div class="welcome-symbol">N</div>
+            <h1>Start a conversation</h1>
+            <p>Chat with your local ComfyUI model through the OpenAI-compatible API.</p>
+          </div>
+        </div>
+        <div class="composer-area">
+          <div id="attachments" class="attachments" aria-label="Attached images" hidden></div>
+          <div class="composer">
+            <button id="attach" class="icon-button attach-button" aria-label="Attach images" title="Attach image (PNG, JPEG or WebP)">＋</button>
+            <input type="file" id="image-file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+            <textarea id="draft" rows="2" placeholder="Message your model…" aria-label="Message" spellcheck="true"></textarea>
+            <button id="send" class="send-button" aria-label="Send message" title="Send message">↑</button>
+            <button id="stop" class="stop-button" aria-label="Stop generation" title="Stop generation" hidden>■</button>
+          </div>
+          <div class="composer-footer">
+            <span id="status" role="status" aria-live="polite">Ready</span>
+            <span id="usage" aria-label="Tokens used"></span>
+            <span class="keyboard-hint">Enter to send · Shift+Enter for newline</span>
+          </div>
+        </div>
+      </div>
+    </main>
+    <aside class="settings" id="settings-panel" aria-label="Chat generation settings" hidden>
+      <div class="settings-head"><h2>Generation settings</h2><button class="icon-button" id="close-settings" aria-label="Close settings">×</button></div>
+      <div class="settings-scroll">
+        <label for="system-prompt">System prompt</label>
+        <textarea id="system-prompt" rows="5" placeholder="Optional instructions for the assistant…"></textarea>
+        <p class="field-help">Applied to this conversation only.</p>
+        <div class="settings-two">
+          <label>Temperature<input id="temperature" type="number" min="0" max="2" step=".05"></label>
+          <label>Max tokens<input id="max-tokens" type="number" min="1" max="32768" step="1"></label>
+          <label>Top P<input id="top-p" type="number" min="0" max="1" step=".05"></label>
+          <label>Top K<input id="top-k" type="number" min="0" max="1000" step="1"></label>
+          <label>Min P<input id="min-p" type="number" min="0" max="1" step=".01"></label>
+          <label>Repetition penalty<input id="repetition-penalty" type="number" min="0" max="5" step=".05"></label>
+        </div>
+        <label for="mtp">MTP speculative decoding</label>
+        <select id="mtp"><option value="auto">Auto</option><option value="off">Off</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select>
+        <label class="check"><input type="checkbox" id="thinking"> Thinking / reasoning</label>
+        <hr>
+        <label class="check"><input type="checkbox" id="save-locally"> Save text conversations in this browser</label>
+        <p class="field-help">Off by default. Images and API credentials are never stored with conversation history.</p>
+        <button class="quiet-button full" id="clear-all">Clear all conversations</button>
+        <button class="quiet-button full" id="reset-sampling">Reset generation settings</button>
+        <div class="settings-section">Connection</div>
+        <p class="field-help" id="connection-help">This standalone UI uses your ComfyUI Native LLM API on the same machine.</p>
+        <label for="connection-key" id="connection-key-label" hidden>API key (for LAN access)</label>
+        <input type="password" id="connection-key" placeholder="Paste existing Native LLM API key" autocomplete="off" hidden>
+        <button class="quiet-button full" id="connect" hidden>Connect</button>
+      </div>
+    </aside>
+  </div>
+  <div class="overlay" id="overlay" hidden></div>
+  <div class="toast" id="toast" role="alert" hidden></div>
+</body>
+</html>
