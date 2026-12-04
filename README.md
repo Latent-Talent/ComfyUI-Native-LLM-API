@@ -49,6 +49,8 @@ curl -N http://127.0.0.1:8188/v1/chat/completions \
 
 Supported options include max_tokens, max_completion_tokens, temperature, top_p, top_k, min_p, repetition_penalty (or rep_pen), presence_penalty, seed, stop, thinking, mtp and stream. Unsupported sampling features such as nonzero frequency_penalty are rejected rather than silently ignored.
 
+**Seed contract:** omit `seed` (or set it to `null`) for a fresh random 32-bit seed on each sampled request. Supply a nonnegative integer, including `0`, for a fixed seed. `-1` is a client UI convention, not an OpenAI random-seed sentinel, and is rejected. If sampling is disabled or temperature is zero, a random seed does not make greedy decoding stochastic. These rules apply to both chat completions and text completions.
+
 When reasoning is enabled, thought tokens are emitted as reasoning_content and ordinary reply tokens as content. Native stop sequences are processed against assistant content, not reasoning.
 
 When OpenAI tools are supplied, the model is instructed to respond with a JSON tool-call object. This is prompt-based tool calling, not a native constrained tool decoder. Client tool execution and tool-result messages remain client responsibilities. In that mode streaming output is held until a complete function call can be parsed.

@@ -214,6 +214,25 @@ class APITests(unittest.TestCase):
                       ]}]},
                      {**self.settings, "model": "other-model.safetensors"}, True)
 
+    def test_seed_is_request_scoped_and_random_when_omitted_or_null(self):
+        from unittest.mock import patch
+        legacy_settings = {**self.settings, "seed": 1234}
+        for chat in (True, False):
+            body = {"messages": self.messages} if chat else {"prompt": "Hello"}
+            with self.subTest(chat=chat), patch.object(secrets, "randbits", side_effect=[17, 29]) as rng:
+                for extra, expected in (({}, 17), ({"seed": None}, 29)):
+                    model, prompt, options, _, _ = validate(
+                        {**body, **extra}, legacy_settings, chat)
+                    self.assertNotIn("seed", options)
+                    self.assertEqual(workflow(model, prompt, options, "request")["2"]["inputs"]["sampling_mode.seed"], expected)
+                self.assertEqual(rng.call_count, 2)
+            for seed in (0, 42, 0xffffffffffffffff):
+                with self.subTest(chat=chat, seed=seed), patch.object(secrets, "randbits") as rng:
+                    model, prompt, options, _, _ = validate(
+                        {**body, "seed": seed}, legacy_settings, chat)
+                    self.assertEqual(workflow(model, prompt, options, "request")["2"]["inputs"]["sampling_mode.seed"], seed)
+                    rng.assert_not_called()
+
     def test_invalid_inputs_fail(self):
         cases = [
             {"n": 2}, {"temperature": 3}, {"top_k": 1.1}, {"mtp": "invalid"},

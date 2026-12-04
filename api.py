@@ -105,6 +105,9 @@ def _validate_body(body, settings, chat):
     except st.CompatibilityError as exc:
         raise APIError(400, str(exc)) from exc
     effective = dict(settings)
+    # OpenAI-compatible seeds are request-scoped. Missing or null means a
+    # fresh random seed when sampling is enabled, even with legacy config data.
+    effective.pop("seed", None)
     mapping = {"max_tokens": "max_tokens", "max_completion_tokens": "max_tokens",
                "temperature": "temperature", "top_p": "top_p", "top_k": "top_k",
                "min_p": "min_p", "repetition_penalty": "repetition_penalty",
