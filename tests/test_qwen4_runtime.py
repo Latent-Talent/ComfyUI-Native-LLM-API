@@ -34,3 +34,101 @@ class RuntimeTests(unittest.TestCase):
         scores = torch.tensor([0., 2., 1.])
         self.assertEqual(sample_token(scores, [], gen, False, 1., 0, 1., 0., 1., 0.), 1)
         self.assertEqual(sample_token(scores, [], gen, True, 1., 1, 1., 0., 1., 0.), 1)
+
+
+    def test_routed_experts_matches_dense_reference(self):
+        from qwen4.runtime import PackedBank, RoutedExperts
+        from torch import nn
+        from torch.nn import functional as F
+        class DenseBank(nn.Module):
+            def __init__(self, weights):
+                super().__init__()
+                self.register_buffer("weights", weights)
+            def expert_linear(self, x, i):
+                return F.linear(x, self.weights[i])
+        torch.manual_seed(1)
+        gate = torch.randn(3, 8, 4)
+        down = torch.randn(3, 4, 4)
+        # Different fallback group assignments for the two projections.
+        g = PackedBank([DenseBank(gate[[0, 2]]), DenseBank(gate[[1]])], [(0, 0), (1, 0), (0, 1)])
+        d = PackedBank([DenseBank(down[[1, 2]]), DenseBank(down[[0]])], [(1, 0), (0, 0), (0, 1)])
+        routed = RoutedExperts(g, d, F.silu, 3)
+        x = torch.randn(4, 4)
+        ids = torch.tensor([[0, 1], [2, 0], [1, 2], [0, 2]])
+        scores = torch.rand(4, 2)
+        expected = torch.zeros_like(x)
+        for token in range(4):
+            for j in range(2):
+                e = ids[token, j]
+                a, b = F.linear(x[token], gate[e]).chunk(2)
+                expected[token] += F.linear(F.silu(a) * b, down[e]) * scores[token, j]
+        torch.testing.assert_close(routed(x, ids, scores), expected)
+
+
+    def test_reference_model_meta_loading_and_cache(self):
+        import os
+        from qwen4.runtime import reference_classes, WeightReader
+        from torch import nn
+        from torch.nn import functional as F
+        from types import SimpleNamespace
+        try:
+            refs = reference_classes()
+        except RuntimeError:
+            if os.environ.get("QWEN4_REQUIRE_REFERENCE") == "1":
+                raise
+            self.skipTest("Official Qwen4 reference package unavailable")
+        cfg = refs.config(
+            vocab_size=64, hidden_size=32, num_hidden_layers=2,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+            linear_key_head_dim=16, linear_value_head_dim=16,
+            linear_num_key_heads=2, linear_num_value_heads=2,
+            moe_intermediate_size=16, shared_expert_intermediate_size=16,
+            num_experts=4, num_experts_per_tok=2, hc_count=2, hc_lowrank=8,
+            layer_types=["linear_attention", "indexed_attention"],
+            ple_layer_ids=[1], ple_embed_dim=16, heads_per_ngram=2,
+            ngram_size=3, ngram_vocab_size_base=17, make_ngram_vocab_size_divisible_by=8,
+            split_ngram_parts=2, indexer_n_heads=2, indexer_kv_heads=1,
+            indexer_head_dim=16, indexer_budget=8, indexer_compress_ratio=4,
+            max_position_embeddings=128, eos_token_id=2,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.,
+                             "partial_rotary_factor": 1., "mrope_section": [3, 3, 2]})
+        cfg._attn_implementation = "eager"
+        torch.manual_seed(5)
+        dense = refs.model(cfg).eval()
+        weights = {}
+        prefix = "model.language_model"
+        for name, tensor in dense.state_dict().items():
+            key = prefix + "." + name
+            if name.endswith("ngram_embedding.weight"):
+                base = key[:-7]
+                for i, shard in enumerate(tensor.chunk(2)):
+                    weights[f"{base}.shard_{i}.weight"] = shard.contiguous()
+            else:
+                weights[key] = tensor
+        class Reader:
+            def keys(self):
+                return weights.keys()
+            def get_tensor(self, name):
+                return weights[name]
+        class DenseBank(nn.Module):
+            def __init__(self, e, k, n, bias=False, device="cpu"):
+                super().__init__()
+                self.weight = nn.Parameter(torch.empty(e, n, k, device=device))
+            def expert_linear(self, x, i):
+                return F.linear(x, self.weight[i])
+        with torch.device("meta"):
+            model = refs.model(cfg)
+        reader = WeightReader(Reader(), {"expert_banks": {}, "quantized": {}},
+                              SimpleNamespace(Linear=nn.Linear, MoEExperts=DenseBank), torch.float32)
+        reader.populate(model, prefix, refs)
+        self.assertEqual(set(weights), reader.used)
+        self.assertFalse(any(x.is_meta for x in model.parameters()))
+        model.eval()
+        # Test both prefix and recurrent one-token decode, not just model construction.
+        with torch.no_grad():
+            a, b = refs.cache(config=cfg), refs.cache(config=cfg)
+            for ids in (torch.tensor([[3, 4, 5, 6, 7]]), torch.tensor([[8]])):
+                ra = dense(input_ids=ids, cache=a, use_cache=True)
+                rb = model(input_ids=ids, cache=b, use_cache=True)
+                a, b = ra.cache, rb.cache
+                torch.testing.assert_close(ra.last_hidden_state, rb.last_hidden_state, rtol=1e-4, atol=1e-5)

@@ -369,18 +369,18 @@ class TextRuntime(nn.Module):
         import comfy.model_management as mm
         from comfy.text_encoders.token_stream import report_generated_tokens
         device = torch.device(self.options["execution_device"])
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         if any(p.device != device for p in self.parameters()):
             raise RuntimeError("Qwen4 text weights must be fully resident for this initial runtime; free VRAM or use CPU mode")
         if mtp not in (False, None, "off"):
             LOG.info("Qwen4: MTP execution is not implemented; using ordinary autoregressive generation")
         ids = token_ids(tokens)
         state = self.options.get("model_state")
-        # First milestone stores token history, not persistent GPU cache snapshots.
+        # Fail closed on continuation: concatenating complete chat templates is incorrect.
         prior = []
         if state is not None and state.metadata:
-            if state.metadata.get("qwen4_checkpoint") != self.identity:
-                raise ValueError("Model state belongs to a different checkpoint or architecture")
-            prior = list(state.metadata.get("qwen4_ids", []))
+            raise NotImplementedError("Qwen4 ModelState continuation is not implemented; use a complete prompt")
         history = prior + ids
         if len(history) + max_length > self.config.max_position_embeddings:
             raise ValueError("Requested context exceeds Qwen4 maximum position embeddings")
