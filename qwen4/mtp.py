@@ -17,7 +17,7 @@ from torch import nn
 LOG = logging.getLogger("native_llm_api.qwen4.mtp")
 
 
-class DraftHead(nn.Module):
+class Qwen4MTPTextEncoder(nn.Module):
     def __init__(self, config, refs):
         super().__init__()
         from transformers.models.qwen4_moe.modeling_qwen4_moe import (
@@ -31,6 +31,9 @@ class DraftHead(nn.Module):
         self.layers = nn.ModuleList([Qwen4MoeTextDecoderLayer(config, 0)])
         self.hyper_connection_mixer = Qwen4MoeTextGatedResidual(config, use_combine=False)
         self.rotary_emb = refs.rotary(config)
+
+    def get_dynamic_vram__units(self):
+        return [self.fc_embedding, self.fc_hidden, *self.layers, self.hyper_connection_mixer], []
 
     def forward(self, wide, embeddings, cache, readout=False):
         from transformers.masking_utils import create_compression_mask
@@ -51,15 +54,19 @@ class DraftHead(nn.Module):
         return self.hyper_connection_mixer(x[:, -1:, :]) if readout else None
 
 
+DraftHead = Qwen4MTPTextEncoder
+
+
 class MTPSource:
     def __init__(self, path, config, refs, dtype):
         self.path, self.config, self.refs, self.dtype = path, config, refs, dtype
 
-    def build(self, device):
+    def build(self, device, dynamic=False):
         from safetensors import safe_open
         import comfy.ops
         from .bundle import read_manifest
         from .runtime import WeightReader
+        from .residency import expert_chunk_size, adapt_text_direct_modules
         cfg = copy.deepcopy(self.config)
         if cfg.num_mtp_layers != 1 or cfg.mtp_layer_types != ["indexed_attention"]:
             raise ValueError("Only the single indexed-attention Qwen4 MTP head is supported")
@@ -77,22 +84,28 @@ class MTPSource:
             # Conservative storage estimate: all tensor payloads, with extra
             # room for temporary casts, draft KV and target rollback states.
             size = sum(math.prod(reader.get_slice(k).get_shape()) * 2 for k in keys)
-            if device.type == "cuda" and torch.cuda.mem_get_info(device)[0] < size + (1 << 30):
-                raise RuntimeError("Insufficient free VRAM for Qwen4 MTP head and rollback workspace")
+            if (not dynamic and device.type == "cuda"
+                    and torch.cuda.mem_get_info(device)[0] < size + (1 << 30)):
+                raise RuntimeError("Insufficient free VRAM for full-residency Qwen4 MTP head; "
+                                   "use dynamic mode or disable MTP")
             manifest = read_manifest(reader)
             ops = comfy.ops.mixed_precision_ops(compute_dtype=self.dtype)
             with torch.device("meta"):
                 draft = DraftHead(cfg, self.refs)
             # Rotary buffers are derived, not checkpoint weights. WeightReader
             # recreates them outside meta while loading every actual weight.
-            weights = WeightReader(reader, manifest, ops, self.dtype)
+            weights = WeightReader(reader, manifest, ops, self.dtype,
+                                   bank_chunk=expert_chunk_size('dynamic' if dynamic else 'full'))
             weights.populate(draft, "mtp", self.refs)
             extra = set(keys) - weights.used
             if extra:
                 raise ValueError(f"Unexpected Qwen4 MTP weights: {sorted(extra)[:8]}")
             if any(x.is_meta for x in list(draft.parameters()) + list(draft.buffers())):
                 raise RuntimeError("Qwen4 MTP contains uninitialized tensors")
-        return draft.eval().to(device)
+        if dynamic:
+            adapt_text_direct_modules(draft)
+        # ModelPatcher owns all subsequent placement; no untracked .to(cuda).
+        return draft.eval()
 
 
 @contextmanager
@@ -129,6 +142,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     first token; on acceptance advance it with the true target residual.
     """
     from comfy.ops import use_quantized_matmul
+    from .residency import log_cache_storage
     cache = runtime.refs.cache(config=runtime.config)
     draft_cache = runtime.refs.cache(config=draft.config)
     if not callable(getattr(cache, "activate_past_recording", None)):
@@ -166,6 +180,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             last = wide[:, -1:].clone()
         logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
         decode_started = clock()
+        log_cache_storage("MTP target prefill", cache)
+        log_cache_storage("MTP draft prefill", draft_cache)
         LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs", len(history), decode_started - started)
         pending = sample(logits, history)
         while len(generated) < max_length:
@@ -205,6 +221,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                          100 * accepted_count / proposed_count,
                          len(generated) / max(perf_counter() - decode_started, 1e-9))
     elapsed = clock() - decode_started
+    log_cache_storage('MTP target final', cache)
+    log_cache_storage('MTP draft final', draft_cache)
     LOG.info("Qwen4 MTP complete: %d tokens in %.3fs (%.2f tokens/s), accepted=%d/%d",
              len(generated), elapsed, len(generated) / max(elapsed, 1e-9),
              accepted_count, proposed_count)
