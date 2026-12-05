@@ -7,6 +7,8 @@ quantization format. The original checkpoint is never modified.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.metadata
 from collections import Counter
 import json
 import math
@@ -19,6 +21,7 @@ import tempfile
 
 from .checkpoint import probe
 from .bundle import PREFIX, asset_files, write_bundle, read_manifest, read_asset
+from .resume import destination_lock, stage_path, save_journal, load_journal, fingerprint, sync_directory
 
 FORMAT = "qwen4-comfy-w3a8-v2"
 MTP_CORE = re.compile(r"^(?:(?:model\.)?(?:language_model\.)?)mtp\.layers\.\d+\.")
@@ -128,7 +131,7 @@ class StreamWriter:
     Avoids holding the complete checkpoint in RAM or creating a second payload.
     The caller publishes the temporary directory only after verification.
     """
-    def __init__(self, path, original_count):
+    def __init__(self, path, original_count, state=None):
         self.path = path
         self.reserve = max(1 << 20, original_count * 4096)
         self.reserve = (self.reserve + 7) // 8 * 8
@@ -136,8 +139,36 @@ class StreamWriter:
             raise ValueError("Output header reservation exceeds limit")
         self.header = {"__metadata__": {"format": "pt", "qwen4_quantization": FORMAT}}
         self.offset = 0
-        self.f = path.open("wb+")
-        self.f.seek(8 + self.reserve)
+        self.checksums = {}
+        if state is None:
+            self.f = path.open("xb+")
+            self.f.truncate(8 + self.reserve)
+        else:
+            if state["reserve"] != self.reserve or type(state["offset"]) is not int or state["offset"] < 0:
+                raise ValueError("Invalid resumed writer offset or header reservation")
+            self.header = state["header"]
+            self.offset = state["offset"]
+            self.checksums = state["checksums"]
+            self._validate_ranges()
+            self.f = path.open("rb+")
+            if path.stat().st_size < 8 + self.reserve + self.offset:
+                self.f.close()
+                raise ValueError("Partial payload shorter than committed journal")
+            self.f.truncate(8 + self.reserve + self.offset)
+        self.f.seek(8 + self.reserve + self.offset)
+
+    def _validate_ranges(self):
+        entries = {k: v for k, v in self.header.items() if k != "__metadata__"}
+        if set(entries) != set(self.checksums):
+            raise ValueError("Journal checksum coverage mismatch")
+        cursor = 0
+        for name, meta in sorted(entries.items(), key=lambda item: item[1]["data_offsets"]):
+            start, end = meta["data_offsets"]
+            if start != cursor or end - start != math.prod(meta["shape"]) * DTYPE_BYTES[meta["dtype"]]:
+                raise ValueError(f"Invalid resumed tensor range: {name}")
+            cursor = end
+        if cursor != self.offset:
+            raise ValueError("Journal payload offset mismatch")
 
     def _record(self, name, shape, dtype, nbytes):
         if name in self.header:
@@ -151,10 +182,12 @@ class StreamWriter:
     def bytes(self, name, data):
         self._record(name, [len(data)], "U8", len(data))
         self.f.write(data)
+        self.checksums[name] = hashlib.sha256(data).hexdigest()
 
     def copy(self, path, base, name, meta, interrupt=None):
         start, end = meta["data_offsets"]
         self._record(name, meta["shape"], meta["dtype"], end - start)
+        digest = hashlib.sha256()
         with path.open("rb") as source:
             source.seek(base + start)
             remaining = end - start
@@ -165,7 +198,9 @@ class StreamWriter:
                 if not data:
                     raise IOError(f"Truncated source tensor: {name}")
                 self.f.write(data)
+                digest.update(data)
                 remaining -= len(data)
+        self.checksums[name] = digest.hexdigest()
 
     def tensor(self, name, tensor):
         import torch
@@ -178,6 +213,29 @@ class StreamWriter:
         raw = t.reshape(-1).view(torch.uint8).numpy()
         self._record(name, t.shape, codes[t.dtype], raw.nbytes)
         self.f.write(memoryview(raw))
+        self.checksums[name] = hashlib.sha256(memoryview(raw)).hexdigest()
+
+    def verify_payload(self, interrupt=None):
+        """Read back every stored byte before publication, bounded to 16 MiB."""
+        self._validate_ranges()
+        with self.path.open("rb") as f:
+            for name, meta in self.header.items():
+                if name == "__metadata__":
+                    continue
+                start, end = meta["data_offsets"]
+                f.seek(8 + self.reserve + start)
+                digest = hashlib.sha256()
+                remaining = end - start
+                while remaining:
+                    if interrupt:
+                        interrupt()
+                    data = f.read(min(16 << 20, remaining))
+                    if not data:
+                        raise IOError(f"Truncated output tensor: {name}")
+                    digest.update(data)
+                    remaining -= len(data)
+                if digest.hexdigest() != self.checksums[name]:
+                    raise IOError(f"Output checksum mismatch: {name}; restart partial conversion")
 
     def finish(self):
         data = json.dumps(self.header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -188,6 +246,7 @@ class StreamWriter:
         self.f.write(data)
         self.f.write(b" " * (self.reserve - len(data)))
         self.f.flush()
+        os.fsync(self.f.fileno())
         self.f.close()
 
     def close(self):
@@ -508,7 +567,13 @@ def native_preflight(device):
         print(f"Native MoEExperts preflight passed: {label}", flush=True)
 
 
-def convert(src, dst, records, device, max_error, progress=None, interrupt=None, require_native=False):
+def convert(src, dst, records, device, max_error, progress=None, interrupt=None, require_native=False, restart_partial=False):
+    with destination_lock(dst):
+        return _convert_locked(src, dst, records, device, max_error, progress, interrupt,
+                               require_native, restart_partial)
+
+
+def _convert_locked(src, dst, records, device, max_error, progress, interrupt, require_native, restart_partial):
     import torch
     from safetensors import safe_open
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -533,22 +598,49 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None,
         except Exception as exc:
             raise RuntimeError(f"Native ComfyUI MoE preflight failed; no output was written: {exc}") from exc
     plan = estimate_plan(records)
+    import comfy_kitchen
+    try:
+        kitchen_version = importlib.metadata.version("comfy-kitchen")
+    except importlib.metadata.PackageNotFoundError:
+        kitchen_version = str(getattr(comfy_kitchen, "__version__", "unknown"))
+    settings = {"format": FORMAT, "max_error": max_error, "device": device,
+                "torch": str(torch.__version__), "kitchen": kitchen_version,
+                "cuda": torch.version.cuda,
+                "gpu": torch.cuda.get_device_name(device) if device.startswith("cuda") else None}
+    assets_at_start = asset_files(src)
+    identity = fingerprint(src, records, settings, assets_at_start)
+    stage = stage_path(dst)
+    if restart_partial and stage.exists():
+        if stage.is_symlink() or not stage.is_dir():
+            raise ValueError(f"Unexpected partial path: {stage}")
+        shutil.rmtree(stage)
+    if stage.is_symlink():
+        raise ValueError(f"Unexpected partial symlink: {stage}")
+    state = load_journal(stage, identity, len(records)) if stage.exists() else None
+    already_written = state["offset"] if state else 0
     free = shutil.disk_usage(dst.parent).free
-    if free < plan["estimated_bytes"] + (256 << 20):
+    if free < max(0, plan["estimated_bytes"] - already_written) + (256 << 20):
         raise OSError(f"Insufficient disk space for estimated output: {plan['estimated_bytes'] / 1e9:.2f} GB")
     print(f"Estimated payload {plan['estimated_bytes'] / 1e9:.2f} GB; original {plan['original_bytes'] / 1e9:.2f} GB; free {free / 1e9:.2f} GB", flush=True)
-    stage = Path(tempfile.mkdtemp(prefix=".qwen4-partial-", dir=dst.parent))
+    if state is None:
+        stage.mkdir(mode=0o700)
+        sync_directory(stage.parent)
     temporary_file = stage / dst.name
     writer = None
     try:
-        writer = StreamWriter(temporary_file, len(records))
-        manifest = {"format": FORMAT, "source": src.name, "device": device,
+        writer = StreamWriter(temporary_file, len(records), state)
+        manifest = state["manifest"] if state else {"format": FORMAT, "source": src.name, "device": device,
                     "quantized": {}, "expert_banks": {}, "fallback_bf16": {}, "copied_count": 0,
-                    "estimated_payload_bytes": plan["estimated_bytes"]}
+                    "estimated_payload_bytes": plan["estimated_bytes"], "conversion_settings": settings}
+        completed = state["completed"] if state else 0
+        if state is None:
+            save_journal(stage, writer, manifest, 0, identity)
+        else:
+            print(f"Resuming after {completed}/{len(records)} tensors", flush=True)
         last = None
         from contextlib import ExitStack
         with ExitStack() as stack:
-            for i, (path, base, name, meta, mode) in enumerate(records, 1):
+            for i, (path, base, name, meta, mode) in enumerate(records[completed:], completed + 1):
                 if interrupt:
                     interrupt()
                 if progress:
@@ -561,6 +653,8 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None,
                 if mode == "copy":
                     writer.copy(path, base, name, meta, interrupt)
                     manifest["copied_count"] += 1
+                    if i % 16 == 0 or i == len(records):
+                        save_journal(stage, writer, manifest, i, identity)
                     continue
                 if mode.startswith("expert-"):
                     groups = quantize_bank(reader, name, meta, mode, device, max_error, interrupt)
@@ -570,6 +664,7 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None,
                     summary = ", ".join(f"{g['precision']}={len(g['expert_indices'])}" for g in entry["groups"])
                     print(f"  {i}/{len(records)} {name}: {summary}", flush=True)
                     del groups
+                    save_journal(stage, writer, manifest, i, identity)
                     continue
                 parts, cfg, err = quantize_record(reader, name, meta, mode, device, interrupt)
                 # Error threshold is a reconstruction check, not a quality claim.
@@ -587,6 +682,13 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None,
                         "config": cfg, "tensors": names, "relative_error_pct": err}
                     print(f"  {i}/{len(records)} {mode} {name}: error={err:.3f}%", flush=True)
                 del parts
+                if mode == "embedding-int8" or i % 16 == 0 or i == len(records):
+                    save_journal(stage, writer, manifest, i, identity)
+        # Last committed state precedes bundling; interruption during final validation
+        # redoes bundling only, never the completed quantization.
+        save_journal(stage, writer, manifest, len(records), identity)
+        if fingerprint(src, records, settings, asset_files(src)) != identity:
+            raise RuntimeError("Source changed during conversion; refusing to publish")
         if not any(g["precision"] == "w3a8" for b in manifest["expert_banks"].values() for g in b["groups"]):
             raise RuntimeError("No routed experts passed W3A8 validation; refusing a mislabeled checkpoint")
         totals = Counter(g["precision"] for b in manifest["expert_banks"].values() for g in b["groups"] for _ in g["expert_indices"])
@@ -596,6 +698,8 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None,
         writer.finish()
         if progress:
             progress(len(records), len(records) + 1)
+        print("Verifying output payload checksums", flush=True)
+        writer.verify_payload(interrupt)
         with safe_open(str(temporary_file), framework="pt", device="cpu") as check:
             if read_manifest(check) != manifest:
                 raise RuntimeError("Embedded manifest failed validation")
@@ -624,13 +728,14 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None,
             interrupt()
         # Atomic no-overwrite publication, on the same filesystem.
         os.link(temporary_file, dst)
+        sync_directory(dst.parent)
         shutil.rmtree(stage, ignore_errors=True)
         if progress:
             progress(len(records) + 1, len(records) + 1)
     except BaseException:
         if writer is not None:
             writer.close()
-        shutil.rmtree(stage, ignore_errors=True)
+        print(f"Partial conversion retained at {stage}; queue again with unchanged settings to resume.", flush=True)
         raise
     print(f"Complete: {dst}")
     print("Native Qwen4 inference and MTP runtime are still under development.")
@@ -645,6 +750,7 @@ def main(argv=None):
     parser.add_argument("--int8-embeddings", action="store_true",
                         help="opt-in rowwise INT8 PLE/token embeddings; requires future runtime support")
     parser.add_argument("--mtp-w4a8", action="store_true", help="opt-in W4A8 for MTP experts only")
+    parser.add_argument("--restart-partial", action="store_true", help="discard any partial conversion for this destination")
     parser.add_argument("--require-native", action="store_true", help="exercise installed ComfyUI native MoE loader first (ComfyUI must be on PYTHONPATH)")
     parser.add_argument("--max-error", type=float, default=20.0,
                         help="maximum W3A8 reconstruction error; W4A8 and INT8 have tighter caps")
@@ -667,7 +773,7 @@ def main(argv=None):
     print(f"Estimated weight payload: {estimate['estimated_bytes'] / 1e9:.2f} GB (fallbacks may increase it)")
     print(f"Destination: {dst}")
     if not args.dry_run:
-        convert(src, dst, records, args.device, args.max_error, require_native=args.require_native)
+        convert(src, dst, records, args.device, args.max_error, require_native=args.require_native, restart_partial=args.restart_partial)
     return 0
 
 

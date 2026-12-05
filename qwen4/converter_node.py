@@ -33,6 +33,7 @@ class Qwen4W3A8Converter:
             "mtp_w4a8": ("BOOLEAN", {"default": False}),
             "max_error_pct": ("FLOAT", {"default": 20.0, "min": 0.1, "max": 100.0, "step": 0.5}),
             "dry_run": ("BOOLEAN", {"default": False}),
+            "restart_partial": ("BOOLEAN", {"default": False}),
         }}
 
     RETURN_TYPES = ("STRING",)
@@ -46,7 +47,7 @@ class Qwen4W3A8Converter:
         # File-producing operation: never silently reuse a cached result.
         return float("nan")
 
-    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run, mtp_w4a8=False):
+    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run, mtp_w4a8=False, restart_partial=False):
         import folder_paths
         import comfy.model_management as mm
         from comfy.utils import ProgressBar
@@ -84,7 +85,7 @@ class Qwen4W3A8Converter:
             convert(source, destination, records, device, max_error_pct,
                     progress=progress.update_absolute,
                     interrupt=mm.throw_exception_if_processing_interrupted,
-                    require_native=True)
+                    require_native=True, restart_partial=restart_partial)
         finally:
             gc.collect()
             mm.soft_empty_cache(force=True)

@@ -131,8 +131,8 @@ The configuration, tokenizer, processor assets and quantization manifest
 are embedded as raw uint8 tensors; config.json is also stored in header
 metadata for header-only detection. No external sidecar is needed. The
 original HF directory is untouched. The output is streamed into a temporary
-sibling directory and published only after validation; failed conversions
-must be restarted. Ensure sufficient disk
+sibling directory and published only after validation; interrupted conversions
+resume from the last committed journal. Ensure sufficient disk
 space for the output (potentially large because embeddings, vision and MTP
 are preserved). No additional complete payload is written.
 
@@ -155,7 +155,20 @@ PYTHONPATH. This tests local kernel/loader compatibility, not model quality.
 
 The dry run estimates the weight payload before fallback. The converter
 checks free disk space against that estimate. Actual size also includes
-higher-precision outliers, assets and headers. Conversion cannot resume yet.
+higher-precision outliers, assets and headers. Resume is automatic on the same
+output filename with unchanged settings. The hidden .<filename>.partial folder
+stores the streamed payload and durable JSON journal. Completed expert banks
+and embedding tables are committed individually; other tensors every 16 records.
+The current unfinished tensor/batch is redone. A changed source, settings,
+backend version or converter code requires explicit restart_partial (CLI
+--restart-partial). The final file is checksum-verified byte by byte before
+publication; this adds a sequential disk read. A tiny hidden destination lock
+file remains to prevent concurrent writers. Original model files are untouched.
+
+The source tokenizer may use tiktoken.model rather than tokenizer.json; both
+are accepted. Python tokenizer/processor source is preserved as inert bytes,
+never imported or executed by conversion. The source model index is authoritative;
+unindexed auxiliary safetensors (such as edit.safetensors) are not model weights.
 
 ### Native loader contract
 

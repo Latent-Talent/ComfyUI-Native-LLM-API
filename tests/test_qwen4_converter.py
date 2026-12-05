@@ -9,6 +9,7 @@ from qwen4.convert_w3a8 import (classify, read_header, StreamWriter, fallback_mo
                                 native_bank_prefix, estimate_plan, validate_bank)
 from qwen4.converter_node import model_paths
 from qwen4.bundle import write_bundle, PREFIX as BUNDLE_PREFIX, MANIFEST
+from qwen4.resume import save_journal, load_journal, destination_lock, stage_path
 
 PREFIX = "model.language_model.layers.0."
 
@@ -127,6 +128,54 @@ class ConverterTests(unittest.TestCase):
                 a, b = header[MANIFEST]["data_offsets"]
                 f.seek(offset + a)
                 self.assertEqual(json.loads(f.read(b - a)), manifest)
+
+    def test_resume_discards_uncommitted_tail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage = Path(folder)
+            path = stage / "payload"
+            writer = StreamWriter(path, 3)
+            writer.bytes("first", b"123")
+            save_journal(stage, writer, {"copied_count": 1}, 1, "source")
+            writer.bytes("unfinished", b"bad")
+            writer.close()
+            state = load_journal(stage, "source", 3)
+            writer = StreamWriter(path, 3, state)
+            self.assertEqual(set(writer.checksums), {"first"})
+            writer.bytes("second", b"456")
+            writer.finish()
+            writer.verify_payload()
+            _, header = read_header(path)
+            self.assertEqual(set(header), {"first", "second"})
+            with self.assertRaises(RuntimeError):
+                load_journal(stage, "different", 3)
+            with path.open("rb+") as f:
+                f.seek(8 + writer.reserve)
+                f.write(b"x")
+            with self.assertRaisesRegex(IOError, "checksum mismatch"):
+                writer.verify_payload()
+
+    def test_destination_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dst = Path(folder) / "model.safetensors"
+            self.assertEqual(stage_path(dst).name, ".model.safetensors.partial")
+            with destination_lock(dst):
+                with self.assertRaises(RuntimeError):
+                    with destination_lock(dst):
+                        pass
+            with destination_lock(dst):
+                pass
+
+    def test_tiktoken_and_inert_source_assets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "source"
+            src.mkdir()
+            (src / "config.json").write_text("{}")
+            (src / "tiktoken.model").write_bytes(b"vocab")
+            (src / "processor_config.json").write_text("{}")
+            (src / "tokenization_qwen4.py").write_text("raise Exception('never execute')")
+            from qwen4.bundle import asset_files
+            self.assertIn("tiktoken.model", asset_files(src))
+            self.assertIn("tokenization_qwen4.py", asset_files(src))
 
     def test_invalid_range_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

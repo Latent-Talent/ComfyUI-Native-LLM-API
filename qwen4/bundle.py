@@ -10,7 +10,8 @@ import json
 PREFIX = "__qwen4_bundle__."
 MANIFEST = PREFIX + "manifest.json"
 CONFIG_META = "qwen4_config_json"
-ASSET_SUFFIXES = {".json", ".jinja", ".txt", ".model", ".tiktoken", ".vocab", ".spm", ".bpe", ".yaml", ".yml"}
+ASSET_SUFFIXES = {".json", ".jinja", ".txt", ".model", ".tiktoken", ".vocab", ".spm", ".bpe", ".yaml", ".yml", ".py", ".md"}
+ASSET_NAMES = {"LICENSE", "NOTICE"}
 MAX_ASSET = 128 * 1024 * 1024
 
 
@@ -22,14 +23,14 @@ def asset_files(src):
         if any(part.startswith(".") for part in relative.parts):
             continue
         if (not path.is_file() or path.name == "model.safetensors.index.json"
-                or path.suffix.lower() not in ASSET_SUFFIXES):
+                or (path.suffix.lower() not in ASSET_SUFFIXES and path.name not in ASSET_NAMES)):
             continue
         if path.stat().st_size > MAX_ASSET:
             raise ValueError(f"Asset exceeds supported size: {relative}")
         assets[relative.as_posix()] = path
     if "config.json" not in assets:
         raise ValueError("Missing model configuration")
-    if not any(Path(k).name in {"tokenizer.json", "tokenizer.model", "vocab.json", "spiece.model", "tokenizer.tiktoken"} for k in assets):
+    if not any(Path(k).name in {"tokenizer.json", "tokenizer.model", "vocab.json", "spiece.model", "tokenizer.tiktoken", "tiktoken.model"} for k in assets):
         raise ValueError("Missing supported tokenizer vocabulary/model assets")
     if not any(Path(k).name in {"processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json", "image_processor_config.json"} for k in assets):
         raise ValueError("Missing multimodal processor configuration")
