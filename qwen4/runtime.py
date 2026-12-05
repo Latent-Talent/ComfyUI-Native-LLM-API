@@ -631,6 +631,10 @@ class Qwen4TextEncoder(nn.Module):
         self.ple_convolution = settings.get("ple_convolution", "auto")
         self.qsa_attention = settings.get("qsa_attention", "eager")
         self.layer_prefetch = settings.get("layer_prefetch", False)
+        self.hyper_fusion = settings.get("hyper_fusion", False)
+        if self.hyper_fusion:
+            from .hyper import install_hyper
+            install_hyper(model)
         for module in model.modules():
             if isinstance(module, RoutedExperts):
                 module.execution = self.expert_execution
@@ -711,8 +715,9 @@ class Qwen4TextEncoder(nn.Module):
         dynamic = patcher.is_dynamic()
         assert_execution_ready(self, device, dynamic)
         report_quantization(self)
-        LOG.info("Qwen4 execution: experts=%s PLE=%s QSA=%s prefetch=%s",
-                 self.expert_execution, self.ple_convolution, self.qsa_attention, self.layer_prefetch)
+        LOG.info("Qwen4 execution: experts=%s PLE=%s QSA=%s prefetch=%s hyper_fusion=%s",
+                 self.expert_execution, self.ple_convolution, self.qsa_attention,
+                 self.layer_prefetch, self.hyper_fusion)
         ids = token_ids(tokens)
         state = self.options.get("model_state")
         # Fail closed on continuation: concatenating complete chat templates is incorrect.
@@ -765,7 +770,8 @@ class Qwen4TextEncoder(nn.Module):
                                                           page_size=self.expert_page_size,
                                                           execution=self.expert_execution,
                                                           attention=self.qsa_attention,
-                                                          layer_prefetch=self.layer_prefetch)
+                                                          layer_prefetch=self.layer_prefetch,
+                                                          hyper_fusion=self.hyper_fusion)
                         draft = auxiliary.enter_context(managed_auxiliary(candidate, patcher, scratch,
                                                                            joint=True))
                     except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
