@@ -49,7 +49,12 @@ def collect_media(kwargs):
 def load_processor(path, tokenizer):
     import json
     from safetensors import safe_open
-    from transformers import Qwen3VLProcessor, Qwen3VLImageProcessor, Qwen3VLVideoProcessor
+    # Qwen3VL shares the Qwen2VL image processor; only its video processor
+    # and combined processor have Qwen3VL-specific classes. See upstream
+    # AutoImageProcessor's qwen3_vl mapping.
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+    from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
     from .bundle import read_manifest, read_asset
     with safe_open(str(path), framework="pt", device="cpu") as reader:
         manifest = read_manifest(reader)
@@ -68,7 +73,7 @@ def load_processor(path, tokenizer):
                               "processor_config.json"), "image_processor")
         video_cfg = settings(("video_preprocessor_config.json", "video_processor_config.json",
                               "processor_config.json"), "video_processor")
-    return Qwen3VLProcessor(image_processor=Qwen3VLImageProcessor.from_dict(image_cfg),
+    return Qwen3VLProcessor(image_processor=Qwen2VLImageProcessor.from_dict(image_cfg),
                             video_processor=Qwen3VLVideoProcessor.from_dict(video_cfg),
                             tokenizer=tokenizer, chat_template=tokenizer.chat_template)
 
