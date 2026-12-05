@@ -1,8 +1,8 @@
-"""GPU-routed grouped W3A8/W4A8 decode on canonical Comfy Kitchen banks.
+"""GPU-routed grouped W3A8/W4A8 prefill and decode on canonical Comfy Kitchen banks.
 
 Uses Kitchen's native activation ConvRot/INT8 quantizer and canonical packed
 weights. No checkpoint changes and no dense expert expansion. Only compatible
-small-batch CUDA banks are eligible; reference native expert_linear remains
+CUDA banks are eligible; reference native expert_linear remains
 the fallback. A per-bank numerical check is performed before first use.
 """
 import logging
@@ -56,6 +56,74 @@ if triton is not None:
             tl.store(OUT + a * N + rows, total * scale * channel, rows < N)
 
 
+if triton is not None:
+    @triton.jit
+    def _grouped_gemm(X, XS, W, SR, SC, CB, ROUTE, ORDER, OFFSETS,
+                      TILE_OFFSETS, TILE_EXPERT, OUT,
+                      K: tl.constexpr, N: tl.constexpr, ROW_BYTES: tl.constexpr,
+                      GROUP_SIZE: tl.constexpr, BITS: tl.constexpr,
+                      GROUP: tl.constexpr, TOPK: tl.constexpr, FIRST: tl.constexpr,
+                      E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+        tile = tl.program_id(0)
+        e = tl.load(TILE_EXPERT + tile).to(tl.int32)
+        if e < E:
+            group = tl.load(ROUTE + 2 * e)
+            if group == GROUP:
+                local = tl.load(ROUTE + 2 * e + 1)
+                start = tl.load(OFFSETS + e)
+                end = tl.load(OFFSETS + e + 1)
+                tile_start = tl.load(TILE_OFFSETS + e)
+                pos = start + (tile - tile_start) * BM + tl.arange(0, BM)
+                valid = pos < end
+                a = tl.load(ORDER + pos, valid, 0).to(tl.int32)
+                src = a // TOPK if FIRST else a
+                rows = tl.program_id(1) * BN + tl.arange(0, BN)
+                r = local * N + rows
+                kr = tl.arange(0, BK)
+                acc = tl.full((BM, BN), 0, tl.int32)
+                for step in range(tl.cdiv(K, BK)):
+                    c = step * BK + kr
+                    x = tl.load(X + src[:, None] * K + c[None, :],
+                                valid[:, None] & (c[None, :] < K), 0).to(tl.int8)
+                    mask = (rows[None, :] < N) & (c[:, None] < K)
+                    base = r[None, :] * ROW_BYTES
+                    if BITS == 3:
+                        lo = tl.load(W + base + c[:, None] // 4, mask, 0).to(tl.int32)
+                        hi = tl.load(W + base + K // 4 + c[:, None] // 8, mask, 0).to(tl.int32)
+                        code = ((lo >> (2 * (c[:, None] % 4))) & 3) | (((hi >> (c[:, None] % 8)) & 1) << 2)
+                    else:
+                        byte = tl.load(W + base + c[:, None] // 2, mask, 0).to(tl.int32)
+                        code = (byte >> (4 * (c[:, None] % 2))) & 15
+                    rel = tl.load(SR + r[None, :] * (K // GROUP_SIZE) + c[:, None] // GROUP_SIZE,
+                                  mask, 0).to(tl.float32)
+                    level = tl.load(CB + code).to(tl.float32)
+                    qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int8)
+                    acc = tl.dot(x, qw, acc)
+                sc = tl.load(SC + r, rows < N, 0).to(tl.float32)
+                xs = tl.load(XS + src, valid, 0).to(tl.float32)
+                y = acc.to(tl.float32) * xs[:, None] * sc[None, :]
+                tl.store(OUT + a[:, None] * N + rows[None, :], y,
+                         valid[:, None] & (rows[None, :] < N))
+
+
+def make_plan(ids, expert_count, block=16):
+    """Fixed-size GPU tile plan, no nonzero/bincount/D2H synchronization."""
+    flat = ids.reshape(-1).contiguous()
+    order = flat.argsort(stable=True).to(torch.int32)
+    sorted_ids = flat.index_select(0, order.long())
+    boundary = torch.arange(expert_count + 1, device=ids.device, dtype=ids.dtype)
+    offsets = torch.searchsorted(sorted_ids, boundary, out_int32=True)
+    counts = offsets[1:] - offsets[:-1]
+    tiles = (counts + block - 1) // block
+    ends = tiles.cumsum(0, dtype=torch.int32)
+    starts = torch.cat((ends.new_zeros(1), ends))
+    # Sum ceil(count/block) <= ceil(total/block)+expert_count.
+    max_tiles = (flat.numel() + block - 1) // block + expert_count
+    tile_expert = torch.searchsorted(ends, torch.arange(max_tiles, device=ids.device,
+                                                       dtype=torch.int32), right=True, out_int32=True)
+    return order, offsets, starts, tile_expert
+
+
 def _geometry(weight, bank):
     p = getattr(weight, "_params", None)
     q = getattr(weight, "_qdata", None)
@@ -92,8 +160,17 @@ def eligible(packed, x):
                 for b in packed.banks))
 
 
-def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk):
+def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=None):
     k, n, bits, p = _geometry(weight, bank)
+    if plan is not None:
+        order, offsets, starts, tile_expert = plan
+        _grouped_gemm[(tile_expert.numel(), triton.cdiv(n, 32))](
+            xq, xs, weight._qdata, p.scale, p.s_channel, p.codebook,
+            route, order, offsets, starts, tile_expert, output,
+            K=k, N=n, ROW_BYTES=k * bits // 8, GROUP_SIZE=p.group_size,
+            BITS=bits, GROUP=group, TOPK=topk, FIRST=first, E=route.shape[0],
+            BM=16, BN=32, BK=64, num_warps=4)
+        return
     _grouped_gemv[(ids.numel(), triton.cdiv(n, 4))](
         xq, xs, weight._qdata, p.scale, p.s_channel, p.codebook,
         route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
@@ -101,7 +178,7 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk):
         FIRST=first, BLOCK_N=4, BLOCK_K=256, num_warps=4)
 
 
-def projection(packed, x, ids, first):
+def projection(packed, x, ids, first, plan=None):
     """Output one row per assignment, keeping expert IDs on the GPU."""
     from comfy_kitchen.backends.cuda import quantize_int8_convrot_staged
     topk = ids.shape[-1]
@@ -122,27 +199,30 @@ def projection(packed, x, ids, first):
         with bank._cast_bank(x) as (w, b):
             if _geometry(w, bank) is None or b is not None:
                 raise RuntimeError("Incompatible resident expert bank layout")
-            if not getattr(bank, "_qwen4_grouped_checked", False):
+            check_key = "_qwen4_grouped_gemm_checked" if plan is not None else "_qwen4_grouped_checked"
+            if not getattr(bank, check_key, False):
                 # Compare the actual device kernels once per bank. Never enable
                 # this path silently if the installed Kitchen layout changed.
-                probe = x[:1].contiguous()
+                probe = x[:min(17 if plan is not None else 1, x.shape[0])].contiguous()
                 pq, ps = quantize_int8_convrot_staged(probe, 256)
                 proute = torch.tensor([[group, 0]], device=x.device, dtype=torch.int32)
-                pids = torch.zeros((1, 1), device=x.device, dtype=torch.long)
-                actual = torch.empty((1, n), dtype=x.dtype, device=x.device)
-                _launch(pq, ps, w, bank, proute, pids, actual, group, True, 1)
+                pids = torch.zeros((probe.shape[0], 1), device=x.device, dtype=torch.long)
+                actual = torch.empty((probe.shape[0], n), dtype=x.dtype, device=x.device)
+                pplan = make_plan(pids, 1) if plan is not None else None
+                _launch(pq, ps, w, bank, proute, pids, actual, group, True, 1, pplan)
                 expected = bank._expert_linear_impl(probe, w, b, 0)
                 torch.testing.assert_close(actual, expected, rtol=0.035, atol=0.03)
-                bank._qwen4_grouped_checked = True
-            _launch(xq, xs, w, bank, route, ids, out, group, first, topk)
+                setattr(bank, check_key, True)
+            _launch(xq, xs, w, bank, route, ids, out, group, first, topk, plan)
     return out
 
 
 def grouped_decode(gate, down, x, ids, scores, activation):
     # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
-    gate_up = projection(gate, x, ids, True)
+    plan = make_plan(ids, len(gate.route)) if x.shape[0] > 8 else None
+    gate_up = projection(gate, x, ids, True, plan)
     g, u = gate_up.chunk(2, dim=-1)
-    values = projection(down, activation(g) * u, ids, False)
+    values = projection(down, activation(g) * u, ids, False, plan)
     # Match ascending expert accumulation (BF16 contribution rounding).
     order = ids.argsort(dim=-1, stable=True)
     values = values.reshape(*ids.shape, -1)
