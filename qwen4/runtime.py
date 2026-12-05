@@ -5,6 +5,8 @@ inference service. ComfyUI owns the registered packed weights via ModelPatcher.
 CPU embedding tables are intentionally outside the registered parameter set.
 """
 import logging
+import os
+from collections import Counter, defaultdict
 import math
 from contextlib import ExitStack, contextmanager
 from time import perf_counter
@@ -105,6 +107,70 @@ class PackedBank(nn.Module):
                 if callable(resident) and getattr(bank, "_full_precision_mm", True) is False:
                     stack.enter_context(resident(x))
             yield
+
+
+def report_quantization(model):
+    modes = Counter()
+    for module in model.modules():
+        fmt = getattr(module, "quant_format", None)
+        if fmt:
+            weight = getattr(module, "weight", None)
+            mode = "full_precision" if getattr(module, "_full_precision_mm", False) else "quantized_requested"
+            layout = getattr(weight, "layout_cls", None)
+            supports = getattr(layout, "supports_fast_matmul", None)
+            if callable(supports):
+                try:
+                    if not supports():
+                        mode += "/no_fast_matmul"
+                except Exception:
+                    pass
+            modes[(str(fmt), mode)] += 1
+    LOG.info("Qwen4 matmul configuration (not proof of kernel dispatch): %s", dict(modes))
+
+
+@contextmanager
+def profile_decode_step(model, device):
+    """Opt-in synchronous attribution for one decode step, not throughput."""
+    totals = defaultdict(float)
+    counts = Counter()
+    handles = []
+    starts = {}
+    def sync():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+    def register(module, label):
+        def before(mod, args):
+            sync()
+            starts[id(mod)] = perf_counter()
+        def after(mod, args, output):
+            sync()
+            totals[label] += perf_counter() - starts.pop(id(mod))
+            counts[label] += 1
+        handles.append(module.register_forward_pre_hook(before))
+        handles.append(module.register_forward_hook(after))
+    # These are non-overlapping major layer blocks. Do not profile their
+    # children as well, which would double-count time.
+    for name, module in model.named_modules():
+        if name == "lm_head":
+            register(module, "lm_head")
+        elif name == "transformer.embed_tokens":
+            register(module, "token_embedding")
+        elif name.startswith("transformer.layers.") and len(name.split(".")) == 4:
+            kind = name.split(".")[-1]
+            register(module, kind)
+    sync()
+    start = perf_counter()
+    try:
+        yield
+    finally:
+        sync()
+        elapsed = perf_counter() - start
+        for h in handles:
+            h.remove()
+        LOG.info("Qwen4 synchronous decode profile (instrumented; slower than normal): total=%.1fms", elapsed * 1000)
+        for label, seconds in sorted(totals.items(), key=lambda p: -p[1]):
+            LOG.info("Qwen4 profile: %s %.1fms calls=%d", label, seconds * 1000, counts[label])
+        LOG.info("Qwen4 profile: unattributed %.1fms", max(0, elapsed - sum(totals.values())) * 1000)
 
 
 class RoutedExperts(nn.Module):
@@ -447,6 +513,7 @@ class TextRuntime(nn.Module):
             raise RuntimeError("Qwen4 text weights must be fully resident for this initial runtime; free VRAM or use CPU mode")
         if mtp not in (False, None, "off"):
             LOG.info("Qwen4: MTP execution is not implemented; using ordinary autoregressive generation")
+        report_quantization(self)
         ids = token_ids(tokens)
         state = self.options.get("model_state")
         # Fail closed on continuation: concatenating complete chat templates is incorrect.
@@ -516,10 +583,19 @@ class TextRuntime(nn.Module):
             if delta is not None:
                 decode_position = (torch.full((3, 1, 1), len(history) + len(generated) - 1,
                                               device=device, dtype=torch.long) + delta.to(device))
-            out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
-                                   position_ids=decode_position, cache=cache, use_cache=True)
-            cache = out.cache
-            logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+            # One diagnostic token only, outside the regular steady-state
+            # path. Never synchronize per layer unless explicitly requested.
+            if os.environ.get("QWEN4_PROFILE_DECODE") == "1" and len(generated) == 8:
+                with profile_decode_step(self, device):
+                    out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
+                                           position_ids=decode_position, cache=cache, use_cache=True)
+                    cache = out.cache
+                    logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+            else:
+                out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
+                                       position_ids=decode_position, cache=cache, use_cache=True)
+                cache = out.cache
+                logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
         finished = clock()
         elapsed = finished - decode_started
         LOG.info("Qwen4 decode complete: %d tokens in %.3fs (%.2f tokens/s); inference total %.3fs",
