@@ -252,28 +252,27 @@ class WeightReader:
 
 
 def nonempty_media_inputs(inputs):
-    """Find actual media, not empty optional containers passed by TextGenerateV2.
+    """Report connected media, ignoring empty/disconnected optional slots.
 
-    ComfyUI's Generate Text passes images/videos/audios as empty lists when
-    disconnected; media tensors or nonempty collections must still be rejected
-    until the actual Qwen4 visual/audio encoder is implemented.
+    Stock Generate Text passes empty lists; enhanced nodes may instead pass
+    dicts containing named slots whose values are None. Neither should turn
+    an otherwise text-only prompt into a multimodal request.
     """
-    active = []
-    for name in ("image", "images", "video", "videos", "audio", "audios"):
-        value = inputs.get(name)
+    def present(value, depth=0):
         if value is None:
-            continue
-        if isinstance(value, (dict, list, tuple, str, bytes)):
-            present = len(value) > 0
-        elif isinstance(value, torch.Tensor):
-            present = value.numel() > 0
-        else:
-            # Unknown non-None objects are treated as real media; do not
-            # silently drop unsupported input types or model information.
-            present = True
-        if present:
-            active.append(name)
-    return active
+            return False
+        if isinstance(value, torch.Tensor):
+            return value.numel() > 0
+        if isinstance(value, (dict, list, tuple)) and depth < 5:
+            values = value.values() if isinstance(value, dict) else value
+            return any(present(item, depth + 1) for item in values)
+        if isinstance(value, (str, bytes)):
+            return bool(value)
+        # Unknown populated objects are real inputs, not ignored media.
+        return True
+
+    return [name for name in ("image", "images", "video", "videos", "audio", "audios")
+            if present(inputs.get(name))]
 
 
 class Qwen4Tokenizer:
