@@ -11,6 +11,8 @@ import math
 from contextlib import ExitStack, contextmanager
 from time import perf_counter
 import re
+import threading
+import weakref
 from types import SimpleNamespace
 
 import torch
@@ -19,6 +21,11 @@ from torch import nn
 from .bundle import CONFIG_META, read_manifest, read_asset, expert_group_state_dict
 from .streaming_compat import get_token_reporter
 from .memory import CPUEmbeddingTable, ShardedCPUEmbedding
+from .residency import (select_mode, expert_chunk_size, slice_expert_state,
+                        embedding_backing_bytes, attach_host_accounting,
+                        cache_reservation, log_cache_storage, load_managed,
+                        assert_execution_ready, managed_auxiliary,
+                        adapt_text_direct_modules)
 
 LOG = logging.getLogger("native_llm_api.qwen4.runtime")
 
@@ -104,7 +111,11 @@ class PackedBank(nn.Module):
             for group in sorted({self.route[e][0] for e in experts}):
                 bank = self.banks[group]
                 resident = getattr(bank, "bank_resident", None)
-                if callable(resident) and getattr(bank, "_full_precision_mm", True) is False:
+                # Dynamic casts may fall back to a shared transfer buffer.
+                # Never keep multiple pageable banks leased across other casts.
+                if (callable(resident) and getattr(bank, "_full_precision_mm", True) is False
+                        and not hasattr(bank, "_v")
+                        and bank.weight.device == x.device):
                     stack.enter_context(resident(x))
             yield
 
@@ -229,8 +240,9 @@ class RoutedExperts(nn.Module):
 
 class WeightReader:
     """Strictly load each source tensor once, never materialize a dense MoE bank."""
-    def __init__(self, reader, manifest, ops, dtype):
+    def __init__(self, reader, manifest, ops, dtype, bank_chunk=0):
         self.reader, self.manifest, self.ops, self.dtype = reader, manifest, ops, dtype
+        self.bank_chunk = int(bank_chunk)
         self.keys = set(reader.keys())
         self.used = set()
 
@@ -273,26 +285,36 @@ class WeightReader:
         e, n, k = shape
         records = self.manifest["expert_banks"]
         entry = records.get(name) or records.get(name + ".weight")
-        if entry is None:
-            # Original-precision bank is valid for ineligible source dimensions.
-            key = name if name in self.keys else name + ".weight"
-            value = self.tensor(key, shape)
-            bank = self.ops.MoEExperts(e, k, n, bias=False, device="cpu")
-            bank.load_state_dict({"weight": value}, strict=True)
-            return PackedBank([bank], [(0, i) for i in range(e)])
-        if tuple(entry["original_shape"]) != tuple(shape):
-            raise ValueError(f"Expert bank shape mismatch: {name}")
-        groups = entry["groups"]
-        route = routing_map(groups, e)
         banks = []
-        for group in groups:
-            state = expert_group_state_dict(self.reader, group)
-            self.used.update(group["tensors"].values())
-            module = self.ops.MoEExperts(len(group["expert_indices"]), k, n, bias=False, device="cpu")
-            module.load_state_dict(state, strict=True)
-            if module.weight is None:
-                raise ValueError(f"Native expert group failed to load: {name}")
-            banks.append(module)
+        route = [None] * e
+
+        def append_pages(indices, state):
+            count = len(indices)
+            step = self.bank_chunk or count
+            for first in range(0, count, step):
+                last = min(first + step, count)
+                page = slice_expert_state(state, count, first, last)
+                module = self.ops.MoEExperts(last - first, k, n, bias=False, device="cpu")
+                module.load_state_dict(page, strict=True)
+                if module.weight is None:
+                    raise ValueError(f"Native expert page failed to load: {name}")
+                group = len(banks)
+                banks.append(module)
+                for local, original in enumerate(indices[first:last]):
+                    route[original] = (group, local)
+
+        if entry is None:
+            key = name if name in self.keys else name + ".weight"
+            append_pages(list(range(e)), {"weight": self.tensor(key, shape)})
+        else:
+            if tuple(entry["original_shape"]) != tuple(shape):
+                raise ValueError(f"Expert bank shape mismatch: {name}")
+            groups = entry["groups"]
+            routing_map(groups, e)  # validate complete, unique source coverage
+            for group in groups:
+                state = expert_group_state_dict(self.reader, group)
+                self.used.update(group["tensors"].values())
+                append_pages(group["expert_indices"], state)
         return PackedBank(banks, route)
 
     def populate(self, module, prefix, refs):
@@ -468,10 +490,9 @@ def sample_token(logits, history, generator, do_sample, temperature, top_k, top_
     return int(torch.multinomial(scores.softmax(-1), 1, generator=generator).item())
 
 
-class TextRuntime(nn.Module):
+class Qwen4TextEncoder(nn.Module):
     """ComfyUI cond_stage_model backed by the upstream text architecture."""
-    disable_offload = True  # plain ModelPatcher; initial runtime requires full text residency
-    def __init__(self, model, head, refs, config, dtype, stop_ids, identity):
+    def __init__(self, model, head, refs, config, dtype, stop_ids, identity, mode="full"):
         super().__init__()
         self.transformer = model
         self.lm_head = head
@@ -484,6 +505,14 @@ class TextRuntime(nn.Module):
         self.options = {}
         self.vision_source = None
         self.mtp_source = None
+        self.vram_mode = mode
+        self.disable_offload = mode != "dynamic"
+        self.host_embedding_bytes = embedding_backing_bytes(model)
+        self.generation_lock = threading.RLock()
+
+    def get_dynamic_vram__units(self):
+        # Native patcher stages in execution order; keep the hot readout first.
+        return [self.lm_head, *self.transformer.layers, self.transformer.hyper_connection_mixer], []
 
     def reset_clip_options(self):
         self.options = {}
@@ -491,12 +520,16 @@ class TextRuntime(nn.Module):
     def set_clip_options(self, options):
         self.options.update(options)
 
-    def memory_estimation_function(self, tokens, device=None):
-        # Keep room for recurrent state, QSA caches and bounded prefill scratch.
+    def memory_estimation_function(self, tokens, device=None, max_new_tokens=512, speculative=False):
+        # The auxiliary weights are independently managed, not double-counted.
+        # Reserve activation scratch and the requested cache capacity.
         from .media import MEDIA_KEY
-        if isinstance(tokens, dict) and MEDIA_KEY in tokens and self.vision_source is not None:
-            return (3 << 30) + self.vision_source.weight_bytes() + (1 << 30)
-        return 3 << 30
+        length = len(token_ids(tokens)) if isinstance(tokens, dict) and tokens.get("qwen4") else 0
+        cache_bytes = cache_reservation(self.config, length + int(max_new_tokens),
+                                        self.dtype, speculative=speculative)
+        if isinstance(tokens, dict) and MEDIA_KEY in tokens:
+            return (3 << 30) + cache_bytes + (1 << 30)
+        return (3 << 30) + cache_bytes
 
     def encode_token_weights(self, tokens):
         raise NotImplementedError("Qwen4 currently supports Generate Text, not diffusion conditioning")
@@ -510,8 +543,12 @@ class TextRuntime(nn.Module):
         device = torch.device(self.options["execution_device"])
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
-        if any(p.device != device for p in self.parameters()):
-            raise RuntimeError("Qwen4 text weights must be fully resident for this initial runtime; free VRAM or use CPU mode")
+        patcher_ref = self.options.get("qwen4_patcher")
+        patcher = patcher_ref() if patcher_ref is not None else None
+        if patcher is None:
+            raise RuntimeError("Qwen4 requires its ComfyUI-managed CLIP patcher")
+        dynamic = patcher.is_dynamic()
+        assert_execution_ready(self, device, dynamic)
         report_quantization(self)
         ids = token_ids(tokens)
         state = self.options.get("model_state")
@@ -536,8 +573,12 @@ class TextRuntime(nn.Module):
                 torch.cuda.synchronize(device)
             return perf_counter()
         started = clock()
-        LOG.info("Qwen4 generation: prompt_tokens=%d max_new_tokens=%d media=%s device=%s",
-                 len(history), max_length, media is not None, device)
+        scratch = self.memory_estimation_function(tokens, device, max_length,
+                                                   speculative=mtp not in (False, None, "off")
+                                                   and media is None and self.mtp_source is not None)
+        LOG.info("Qwen4 generation: prompt_tokens=%d max_new_tokens=%d media=%s device=%s residency=%s scratch=%.2f GiB",
+                 len(history), max_length, media is not None, device,
+                 "dynamic" if dynamic else "full", scratch / (1 << 30))
         if mtp not in (False, None, "off"):
             mode = "auto" if mtp is True else str(mtp)
             if media is not None:
@@ -550,33 +591,38 @@ class TextRuntime(nn.Module):
                 LOG.info("Qwen4 MTP: mode %s is not yet supported; use auto or 2", mode)
             else:
                 from .mtp import run_mtp
-                draft = None
-                try:
-                    if not callable(getattr(cache, "activate_past_recording", None)):
-                        raise RuntimeError("Transformers cache lacks speculative rollback")
-                    draft = self.mtp_source.build(device)
-                except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
-                    LOG.warning("Qwen4 MTP unavailable (%s); ordinary decoding", exc)
-                if draft is not None:
-                    LOG.info("Qwen4 MTP: enabled (one draft token per target verification)")
-                    def sample(scores, seen):
-                        return sample_token(scores, seen, gen, do_sample, temperature, top_k,
-                                            top_p, min_p, repetition_penalty, presence_penalty)
+                with ExitStack() as auxiliary:
+                    draft = None
                     try:
+                        if not callable(getattr(cache, "activate_past_recording", None)):
+                            raise RuntimeError("Transformers cache lacks speculative rollback")
+                        candidate = self.mtp_source.build(device, dynamic=dynamic)
+                        draft = auxiliary.enter_context(managed_auxiliary(candidate, patcher, scratch,
+                                                                           joint=True))
+                    except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+                        LOG.warning("Qwen4 MTP unavailable (%s); ordinary decoding", exc)
+                        auxiliary.close()
+                        # Auxiliary admission may have evicted the text model.
+                        load_managed([patcher], scratch)
+                    if draft is not None:
+                        LOG.info("Qwen4 MTP: enabled (one draft token per target verification)")
+                        def sample(scores, seen):
+                            return sample_token(scores, seen, gen, do_sample, temperature, top_k,
+                                                top_p, min_p, repetition_penalty, presence_penalty)
                         generated = run_mtp(self, draft, history, max_length, device, sample,
                                             report_generated_tokens, mm.throw_exception_if_processing_interrupted)
-                    finally:
-                        del draft
-                        mm.soft_empty_cache()
-                    if state is not None:
-                        state.metadata["qwen4_checkpoint"] = self.identity
-                        state.metadata["qwen4_ids"] = history + generated
-                    return generated
+                        if state is not None:
+                            state.metadata["qwen4_checkpoint"] = self.identity
+                            state.metadata["qwen4_ids"] = history + generated
+                        return generated
         if media is not None:
             if self.vision_source is None:
                 raise ValueError("Qwen4 vision source unavailable")
             all_ids = torch.tensor([history], dtype=torch.long, device=device)
-            embeds, pos, delta = self.vision_source.encode(self.transformer, all_ids, media, device)
+            embeds, pos, delta = self.vision_source.encode(
+                self.transformer, all_ids, media, device, patcher, scratch)
+            # Vision is now offloaded; restore the managed text weights before prefill.
+            load_managed([patcher], scratch)
         prefill_started = clock()
         if media is not None:
             LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
@@ -595,6 +641,7 @@ class TextRuntime(nn.Module):
         logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
         decode_started = clock()
         prefill_seconds = decode_started - prefill_started
+        log_cache_storage("prefill", cache)
         LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
                  len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
         generated = []
@@ -630,6 +677,7 @@ class TextRuntime(nn.Module):
                 cache = out.cache
                 logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
         finished = clock()
+        log_cache_storage("final", cache)
         elapsed = finished - decode_started
         LOG.info("Qwen4 decode complete: %d tokens in %.3fs (%.2f tokens/s); inference total %.3fs",
                  len(generated), elapsed, len(generated) / max(elapsed, 1e-9), finished - started)
@@ -639,7 +687,15 @@ class TextRuntime(nn.Module):
         return generated
 
 
-def build_clip(path, arguments):
+# Compatibility alias for older imports; viewer sees the actual class name.
+TextRuntime = Qwen4TextEncoder
+
+
+def rebuild_text_patcher(path, arguments, disable_dynamic=False):
+    return build_clip(path, arguments, force_full=disable_dynamic).patcher
+
+
+def build_clip(path, arguments, force_full=False):
     import json
     import os
     import comfy.sd
@@ -654,6 +710,9 @@ def build_clip(path, arguments):
     ops = comfy.ops.mixed_precision_ops(compute_dtype=dtype)
     if not hasattr(ops, "MoEExperts"):
         raise RuntimeError("Installed ComfyUI lacks native mixed-precision MoEExperts support")
+    requested = "full" if force_full or arguments.get("disable_dynamic") else options.pop("qwen4_vram_mode", None)
+    mode = select_mode(load_device, ops, requested)
+    page_size = expert_chunk_size(mode)
     with safe_open(str(path), framework="pt", device="cpu") as reader:
         manifest = read_manifest(reader)
         if manifest["format"] != "qwen4-comfy-w3a8-v2":
@@ -667,7 +726,7 @@ def build_clip(path, arguments):
         with torch.device("meta"):
             model = refs.model(config)
             head_shape = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        weights = WeightReader(reader, manifest, ops, dtype)
+        weights = WeightReader(reader, manifest, ops, dtype, bank_chunk=page_size)
         prefix = next((p for p in ("model.language_model", "language_model")
                        if p + ".embed_tokens.weight" in weights.keys), None)
         if prefix is None:
@@ -691,7 +750,10 @@ def build_clip(path, arguments):
             e = gc.get("eos_token_id", [])
             stop_ids.extend([e] if isinstance(e, int) else e or [])
         identity = f"{os.path.realpath(path)}:{os.stat(path).st_size}:{os.stat(path).st_mtime_ns}"
-        runtime = TextRuntime(model.eval(), head, refs, config, dtype, stop_ids, identity).eval()
+        if mode == "dynamic":
+            adapt_text_direct_modules(model)
+        runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
+                                   mode=mode).eval()
         if getattr(config, "num_mtp_layers", None) and any(k.startswith("mtp.") for k in weights.keys):
             from .mtp import MTPSource
             runtime.mtp_source = MTPSource(path, config, refs, dtype)
@@ -704,13 +766,32 @@ def build_clip(path, arguments):
             base = super().clone(disable_dynamic=disable_dynamic)
             result = Qwen4CLIP(no_init=True)
             result.__dict__.update(base.__dict__)
+            # Core can rebuild a separate non-dynamic model for a delegated clone.
+            result.cond_stage_model = result.patcher.model
+            attach_host_accounting(result.patcher)
             return result
 
-        def load_model(self, tokens={}):
-            # Full residency is necessary for reference norm/conv/router modules,
-            # which do not implement ComfyUI per-layer low-VRAM casts.
-            required = self.cond_stage_model.memory_estimation_function(tokens, self.patcher.load_device)
-            mm.load_models_gpu([self.patcher], memory_required=required, force_full_load=True)
+        def generate(self, tokens, *args, **kwargs):
+            runtime = self.cond_stage_model
+            # CLIP clones may share the same runtime/options; serialize generation.
+            with runtime.generation_lock:
+                self._qwen4_max_length = kwargs.get("max_length", args[1] if len(args) > 1 else 256)
+                self._qwen4_speculative = kwargs.get("mtp", args[10] if len(args) > 10 else True) not in (False, None, "off")
+                try:
+                    return super().generate(tokens, *args, **kwargs)
+                finally:
+                    self.__dict__.pop("_qwen4_max_length", None)
+                    self.__dict__.pop("_qwen4_speculative", None)
+                    runtime.reset_clip_options()
+
+        def load_model(self, tokens=None):
+            tokens = {} if tokens is None else tokens
+            runtime = self.cond_stage_model
+            required = runtime.memory_estimation_function(
+                tokens, self.patcher.load_device, getattr(self, "_qwen4_max_length", 512),
+                speculative=getattr(self, "_qwen4_speculative", False) and runtime.mtp_source is not None)
+            load_managed([self.patcher], required)
+            runtime.set_clip_options({"qwen4_patcher": weakref.ref(self.patcher)})
             return self.patcher
 
     target = SimpleNamespace(params={}, clip=lambda **kwargs: runtime,
@@ -718,6 +799,12 @@ def build_clip(path, arguments):
     options.update({"initial_device": torch.device("cpu"), "load_device": load_device,
                     "offload_device": offload_device, "dtype": dtype})
     clip = Qwen4CLIP(target=target, embedding_directory=arguments.get("embedding_directory"),
-                    parameters=0, model_options=options, disable_dynamic=True)
-    LOG.info("Qwen4 text runtime loaded packed weights; PLE and token tables remain on CPU")
+                    parameters=0, model_options=options, disable_dynamic=mode != "dynamic")
+    if clip.patcher.is_dynamic() != (mode == "dynamic"):
+        raise RuntimeError("Qwen4 selected residency mode differs from ComfyUI patcher; use full mode")
+    attach_host_accounting(clip.patcher)
+    # Required for native non-dynamic delegates and independently rebuilt clones.
+    clip.patcher.cached_patcher_init = (rebuild_text_patcher, (path, dict(arguments)))
+    LOG.info("Qwen4 text encoder: residency=%s expert_page_size=%s CPU embedding backing=%.2f GiB",
+             mode, page_size or "whole bank", runtime.host_embedding_bytes / (1 << 30))
     return clip
