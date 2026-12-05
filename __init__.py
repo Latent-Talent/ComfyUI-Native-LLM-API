@@ -171,6 +171,15 @@ except Exception:
     logging.exception("[Native LLM API] Could not install shared ComfyUI CLIP cache")
 
 try:
+    # Keep ONE monkeypatch of comfy.sd.load_clip: the existing shared-cache
+    # wrapper dispatches only positively identified Qwen4 checkpoints here.
+    # The dispatcher is deliberately fail-closed until the native model works.
+    from .qwen4 import maybe_load as _maybe_load_qwen4
+    shared_clip_cache.register_custom_loader(_maybe_load_qwen4)
+except Exception:
+    logging.exception("[Native LLM API] Could not initialize Qwen4 checkpoint detection")
+
+try:
     from .api import register_routes
     register_routes()
 except Exception:
