@@ -169,3 +169,19 @@ class RuntimeTests(unittest.TestCase):
                 rb = model(input_ids=ids, cache=b, use_cache=True)
                 a, b = ra.cache, rb.cache
                 torch.testing.assert_close(ra.last_hidden_state, rb.last_hidden_state, rtol=1e-4, atol=1e-5)
+
+            # Reject the second token of a speculative pair across a QSA
+            # compression boundary. Verify the next output against the
+            # non-speculative recurrent/PLE/QSA cache.
+            a, b = refs.cache(config=cfg), refs.cache(config=cfg)
+            prefix_ids = torch.tensor([[3, 4, 5, 6, 7, 8, 9]])
+            a = model(input_ids=prefix_ids, cache=a, use_cache=True).cache
+            b = model(input_ids=prefix_ids, cache=b, use_cache=True).cache
+            a = model(input_ids=torch.tensor([[10]]), cache=a, use_cache=True).cache
+            b.activate_past_recording(recurrent_states_to_keep=1)
+            b = model(input_ids=torch.tensor([[10, 11]]), cache=b, use_cache=True).cache
+            b.crop(-1)
+            self.assertEqual(int(a.get_seq_length()), int(b.get_seq_length()))
+            ra = model(input_ids=torch.tensor([[12]]), cache=a, use_cache=True)
+            rb = model(input_ids=torch.tensor([[12]]), cache=b, use_cache=True)
+            torch.testing.assert_close(ra.last_hidden_state, rb.last_hidden_state, rtol=1e-4, atol=1e-5)
