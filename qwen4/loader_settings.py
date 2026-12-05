@@ -21,7 +21,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("Invalid expert execution mode")
     if ple_convolution not in ("auto", "torch", "reference"):
         raise ValueError("Invalid PLE convolution mode")
-    if qsa_attention not in ("eager", "sdpa"):
+    if qsa_attention not in ("eager", "sdpa", "sparse"):
         raise ValueError("Invalid QSA attention mode")
     if type(layer_prefetch) is not bool:
         raise ValueError("Layer prefetch must be boolean")
