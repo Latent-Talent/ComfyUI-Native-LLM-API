@@ -1,7 +1,8 @@
 """Workflow-local Qwen4 options, independent of process environment overrides."""
 
 
-def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, prefill_chunk_size, profile_decode):
+def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, prefill_chunk_size, profile_decode,
+                      expert_execution="auto", ple_convolution="auto", qsa_attention="eager", layer_prefetch=False):
     if vram_mode not in ("auto", "dynamic", "full"):
         raise ValueError("Invalid Qwen4 VRAM mode")
     if cache_mode not in ("resident", "paged"):
@@ -16,9 +17,19 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("Prefill chunk size must be 1–1024")
     if type(profile_decode) is not bool:
         raise ValueError("Profile decode must be boolean")
+    if expert_execution not in ("auto", "staged", "reference"):
+        raise ValueError("Invalid expert execution mode")
+    if ple_convolution not in ("auto", "torch", "reference"):
+        raise ValueError("Invalid PLE convolution mode")
+    if qsa_attention not in ("eager", "sdpa"):
+        raise ValueError("Invalid QSA attention mode")
+    if type(layer_prefetch) is not bool:
+        raise ValueError("Layer prefetch must be boolean")
     return dict(vram_mode=vram_mode, cache_mode=cache_mode, expert_page_size=expert_page_size,
                 mtp_override=mtp_override, prefill_chunk_size=prefill_chunk_size,
-                profile_decode=profile_decode)
+                profile_decode=profile_decode, expert_execution=expert_execution,
+                ple_convolution=ple_convolution, qsa_attention=qsa_attention,
+                layer_prefetch=layer_prefetch)
 
 
 def resolve_settings(explicit, mode, forced=False):
