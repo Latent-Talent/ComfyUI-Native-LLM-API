@@ -802,6 +802,8 @@ def build_clip(path, arguments, force_full=False):
                 finally:
                     self.__dict__.pop("_qwen4_max_length", None)
                     self.__dict__.pop("_qwen4_speculative", None)
+                    if self.patcher.is_dynamic() and hasattr(self.patcher, "set_in_use_by_current_prompt"):
+                        self.patcher.set_in_use_by_current_prompt(False)
                     runtime.reset_clip_options()
 
         def load_model(self, tokens=None):
