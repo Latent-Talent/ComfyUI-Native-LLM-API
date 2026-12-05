@@ -165,9 +165,10 @@ class ShardedCPUEmbedding:
         if flat.numel() and (int(flat.min()) < 0 or int(flat.max()) >= self.ends[-1]):
             raise IndexError("Sharded embedding ID out of range")
         with torch.no_grad():
-            result = torch.empty((flat.numel(), self.width), dtype=dtype, device=target)
+            # Assemble selected rows on the host. Avoid one GPU transfer
+            # and index-copy kernel per active shard (especially during decode).
+            result = torch.empty((flat.numel(), self.width), dtype=dtype, device="cpu")
             if flat.numel():
-                # Group only requested IDs. Repeated IDs are allowed.
                 shard_ids = torch.bucketize(flat, torch.tensor(self.ends[:-1]), right=True)
                 for i in shard_ids.unique().tolist():
                     positions = (shard_ids == i).nonzero(as_tuple=True)[0]
@@ -175,6 +176,6 @@ class ShardedCPUEmbedding:
                     table = self.tables[i]
                     for start in range(0, positions.numel(), table.chunk_rows):
                         p = positions[start:start + table.chunk_rows]
-                        rows = table.lookup(flat.index_select(0, p) - base, target, dtype)
-                        result.index_copy_(0, p.to(target), rows)
-            return result.reshape(*ids.shape, self.width)
+                        rows = table.lookup(flat.index_select(0, p) - base, "cpu", dtype)
+                        result.index_copy_(0, p, rows)
+            return result.reshape(*ids.shape, self.width).to(target)
