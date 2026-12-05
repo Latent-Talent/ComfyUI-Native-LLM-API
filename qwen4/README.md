@@ -136,31 +136,46 @@ must be restarted. Ensure sufficient disk
 space for the output (potentially large because embeddings, vision and MTP
 are preserved). No additional complete payload is written.
 
-Only explicit eligible language projections and expert banks are quantized.
-All vision, MTP, router, HyperConnection, sparse indexer, recurrent buffers
-and unrecognized weights are copied verbatim. Ineligible dimensions are
-preserved, not padded silently. Each expert matrix is quantized independently
-with Comfy Kitchen W3A8 ConvRot, and component tensors are stacked along the
-expert axis. A matrix or whole expert bank exceeding --max-error (default 20%
-relative reconstruction error) is copied unchanged and logged. This is a
-weight-space check, not a guarantee of generation quality.
+### Mixed-precision policy (v2)
+
+Main routed experts use W3A8 ConvRot with W4A8 / INT8 / original per-expert
+fallback. Main attention, eligible DeltaNet and shared-expert linears use
+INT8 ConvRot. PLE and token embeddings use optional rowwise INT8 (enabled
+in the node). Vision, MTP, HyperConnections, sparse indexer, routers and
+recurrent buffers remain original by default. Optional mtp_w4a8 (CLI
+--mtp-w4a8) quantizes only MTP expert banks (W4A8 / INT8 / original).
+The W3A8 threshold is configurable (20% default); W4A8 is capped at 10%,
+INT8 at 2%. These are reconstruction checks, not inference quality metrics.
+
+The dry run estimates the weight payload before fallback. The converter
+checks free disk space against that estimate. Actual size also includes
+higher-precision outliers, assets and headers. Conversion cannot resume yet.
 
 ### Native loader contract
 
-Original names remain present, but a quantized weight holds packed bytes,
-not the original dense shape. For ordinary linears the companion keys are
-<module>.weight_s_rel, <module>.weight_s_channel, <module>.weight_codebook
-and <module>.comfy_quant. For stacked expert parameters without a .weight
-suffix, companions are appended directly to the parameter name. The embedded manifest (qwen4.bundle.read_manifest) maps each original name
-to its components, original shape/dtype and expert axis. Use
-qwen4.bundle.read_asset for the original tokenizer/processor assets; do not
-send reserved __qwen4_bundle__. tensors into model parameter loading. Use it to dispatch each expert with the correct packed layout; do not
-feed stacked banks to ordinary dense Linear. Embedding INT8 uses weight_scale
-and int8_tensorwise metadata. The copied HF config is architectural metadata,
-not an assertion that Transformers can directly load packed weights.
+Version 2 follows ComfyUI MoEExperts state-dict layout: weight, weight_s_rel,
+weight_s_channel, weight_codebook (one table per bank), comfy_quant
+(including num_experts), or INT8 weight / weight_scale. The shared codebook
+is selected from representative sampled rows, then reused for each expert
+with Comfy Kitchen's codebook_tensor argument. Expert rows and scales keep
+their expert dimension. Mixed precision banks have separate
+.qwen4_groups.<precision> prefixes. The manifest maps every original bank
+to its sub-bank prefixes and expert_indices, original shape/dtype and
+reconstruction errors. qwen4.bundle.expert_group_state_dict exposes native
+group keys. The future runtime must map routing IDs to group/local indices.
+Version 1 manifests remain readable but their stacked per-expert codebooks
+are not a native bank layout.
 
-**The converter does not implement Qwen4 inference.** The current CLIP
-dispatcher still refuses Qwen4 until native runtime support exists. Vision
-and MTP tensors are preserved, but working multimodal inference and
-speculative decoding require subsequent loader/generation implementation
-and real-checkpoint validation. This format is experimental.
+Non-expert tensors retain original names. Use qwen4.bundle.read_asset
+for tokenizer/processor files. Filter reserved __qwen4_bundle__. tensors
+before parameter loading. The HF config is architectural metadata, not a
+Transformers-compatible quantization declaration.
+
+References:
+- https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/ops.py (MoEExperts)
+- https://github.com/Comfy-Org/comfy-kitchen/blob/main/comfy_kitchen/tensor/w4a8_int8.py
+- https://github.com/Comfy-Org/comfy-model-tools/blob/main/quant_int8_convrot.py
+
+**Qwen4 inference remains unimplemented.** Vision and MTP are preserved
+by default; working image/video and speculative decoding require runtime
+implementation and validation.

@@ -65,7 +65,7 @@ def read_bytes(reader, name):
 
 def read_manifest(reader):
     result = json.loads(read_bytes(reader, MANIFEST))
-    if result.get("format") != "qwen4-comfy-w3a8-v1":
+    if result.get("format") not in {"qwen4-comfy-w3a8-v1", "qwen4-comfy-w3a8-v2"}:
         raise ValueError("Unsupported Qwen4 manifest format")
     return result
 
@@ -76,3 +76,11 @@ def read_asset(reader, relative, manifest=None):
     if key != PREFIX + "asset/" + relative:
         raise ValueError("Invalid asset mapping")
     return read_bytes(reader, key)
+
+
+
+def expert_group_state_dict(reader, group):
+    """Return one native ComfyUI MoEExperts group; routing IDs use expert_indices."""
+    mapping = {"packed": "weight", "metadata": "comfy_quant"}
+    return {mapping.get(suffix, suffix): reader.get_tensor(key)
+            for suffix, key in group["tensors"].items()}

@@ -5,7 +5,8 @@ import struct
 import tempfile
 import unittest
 
-from qwen4.convert_w3a8 import classify, read_header, StreamWriter
+from qwen4.convert_w3a8 import (classify, read_header, StreamWriter, fallback_modes,
+                                native_bank_prefix, estimate_plan, validate_bank)
 from qwen4.converter_node import model_paths
 from qwen4.bundle import write_bundle, PREFIX as BUNDLE_PREFIX, MANIFEST
 
@@ -18,9 +19,44 @@ class ConverterTests(unittest.TestCase):
             self.assertEqual(classify(PREFIX + "mlp.experts." + name,
                                       (256, 1024, 2048), "BF16"), "expert-w3a8")
         self.assertEqual(classify(PREFIX + "self_attn.q_proj.weight",
-                                  (2048, 2048), "BF16"), "linear-w3a8")
+                                  (2048, 2048), "BF16"), "linear-int8")
         self.assertEqual(classify(PREFIX + "self_attn.q_proj.weight",
                                   (2048, 1000), "BF16"), "copy")
+
+    def test_mtp_opt_in_and_fallback(self):
+        name = "mtp.layers.0.mlp.experts.gate_up_proj"
+        self.assertEqual(classify(name, (256, 1024, 2048), "BF16"), "copy")
+        self.assertEqual(classify(name, (256, 1024, 2048), "BF16", True, True), "expert-w4a8")
+        self.assertEqual(classify("mtp.layers.0.self_attn.q_proj.weight",
+                                  (2048, 2048), "BF16", True, True), "copy")
+        self.assertEqual(fallback_modes("expert-w3a8", 20),
+                         [("w3a8", 20), ("w4a8", 10), ("int8", 2)])
+        self.assertEqual(fallback_modes("expert-w4a8", 5),
+                         [("w4a8", 5), ("int8", 2)])
+        self.assertEqual(native_bank_prefix("foo.weight", "w3a8"), "foo.qwen4_groups.w3a8")
+
+    def test_estimate(self):
+        record = (None, 0, "bank", {"shape": [2, 64, 256], "data_offsets": [0, 65536]}, "expert-w3a8")
+        plan = estimate_plan([record])
+        self.assertEqual(plan["original_bytes"], 65536)
+        self.assertEqual(plan["estimated_bytes"], 2 * 64 * (96 + 16 + 4) + 32)
+
+    def test_native_bank_coverage_and_shared_codebook(self):
+        header = {"q": {"shape": [2, 64, 96]}, "rel": {"shape": [2, 64, 16]},
+                  "channel": {"shape": [2, 64]}, "cb": {"shape": [8]}}
+        entry = {"original_shape": [2, 64, 256], "original_dtype": "BF16",
+                 "groups": [{"expert_indices": [0, 1], "precision": "w3a8",
+                             "config": {"num_experts": 2},
+                             "tensors": {"packed": "q", "weight_s_rel": "rel",
+                                         "weight_s_channel": "channel", "weight_codebook": "cb"}}]}
+        validate_bank(entry, header)
+        header["cb"]["shape"] = [2, 8]
+        with self.assertRaises(ValueError):
+            validate_bank(entry, header)
+        header["cb"]["shape"] = [8]
+        entry["groups"][0]["expert_indices"] = [0, 0]
+        with self.assertRaises(ValueError):
+            validate_bank(entry, header)
 
     def test_preservation(self):
         names = ["model.visual.blocks.0.attn.q_proj.weight",

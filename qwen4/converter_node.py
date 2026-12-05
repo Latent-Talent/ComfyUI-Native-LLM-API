@@ -2,7 +2,7 @@
 import gc
 from pathlib import Path
 
-from .convert_w3a8 import source_plan, convert
+from .convert_w3a8 import source_plan, convert, estimate_plan
 
 
 def model_paths(models_dir, source_directory, output_filename):
@@ -30,6 +30,7 @@ class Qwen4W3A8Converter:
             "source_directory": ("STRING", {"default": "Qwen4-35B-A3B-Uncensored"}),
             "output_filename": ("STRING", {"default": "Qwen4-35B-A3B-Uncensored-W3A8.safetensors"}),
             "int8_embeddings": ("BOOLEAN", {"default": True}),
+            "mtp_w4a8": ("BOOLEAN", {"default": False}),
             "max_error_pct": ("FLOAT", {"default": 20.0, "min": 0.1, "max": 100.0, "step": 0.5}),
             "dry_run": ("BOOLEAN", {"default": False}),
         }}
@@ -45,7 +46,7 @@ class Qwen4W3A8Converter:
         # File-producing operation: never silently reuse a cached result.
         return float("nan")
 
-    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run):
+    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run, mtp_w4a8=False):
         import folder_paths
         import comfy.model_management as mm
         from comfy.utils import ProgressBar
@@ -53,10 +54,11 @@ class Qwen4W3A8Converter:
         import torch
 
         source, destination = model_paths(folder_paths.models_dir, source_directory, output_filename)
-        records = source_plan(source, int8_embeddings)
+        records = source_plan(source, int8_embeddings, mtp_w4a8)
         if dry_run:
-            from collections import Counter
-            summary = ", ".join(f"{mode}: {count}" for mode, count in sorted(Counter(r[-1] for r in records).items()))
+            estimate = estimate_plan(records)
+            summary = ", ".join(f"{mode}: {count}" for mode, count in estimate["counts"].items())
+            summary += f"; estimated payload {estimate['estimated_bytes'] / 1e9:.2f} GB (before fallbacks)"
             print(f"[Qwen4 converter] Dry run: {summary}; destination={destination}", flush=True)
             return {"ui": {"text": [f"Dry run: {summary}"]}, "result": (str(destination),)}
         if destination.exists():

@@ -20,7 +20,8 @@ import tempfile
 from .checkpoint import probe
 from .bundle import PREFIX, asset_files, write_bundle, read_manifest, read_asset
 
-FORMAT = "qwen4-comfy-w3a8-v1"
+FORMAT = "qwen4-comfy-w3a8-v2"
+MTP_CORE = re.compile(r"^(?:(?:model\.)?(?:language_model\.)?)mtp\.layers\.\d+\.")
 CORE = re.compile(r"^(?:model\.language_model|language_model)\.layers\.\d+\.")
 EXPERT = re.compile(r"^mlp\.experts\.(?:gate_up_proj|down_proj)(?:\.weight)?$")
 LINEAR = re.compile(
@@ -36,23 +37,24 @@ DTYPE_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "I16": 2, "U16": 2,
 MAX_HEADER = 64 * 1024 * 1024
 
 
-def classify(name, shape, dtype, int8_embeddings=False):
+def classify(name, shape, dtype, int8_embeddings=False, mtp_w4a8=False):
     """Default-deny: only explicit main-language projections are quantized."""
     if dtype not in FLOATS:
         return "copy"
     if int8_embeddings and len(shape) == 2 and EMBED.fullmatch(name):
         return "embedding-int8"
     m = CORE.match(name)
-    if not m:
+    mtp = MTP_CORE.match(name) if mtp_w4a8 else None
+    if not m and not mtp:
         return "copy"
-    rest = name[m.end():]
+    rest = name[(m or mtp).end():]
     if (len(shape) == 3 and EXPERT.fullmatch(rest)
             and shape[0] > 0 and shape[-2] >= 64 and shape[-1] % 256 == 0
             and shape[-1] > 0):
-        return "expert-w3a8"
-    if (len(shape) == 2 and LINEAR.fullmatch(rest)
-            and shape[0] >= 64 and shape[1] > 0 and shape[1] % 256 == 0):
-        return "linear-w3a8"
+        return "expert-w4a8" if mtp else "expert-w3a8"
+    if (m and len(shape) == 2 and LINEAR.fullmatch(rest)
+            and shape[0] >= 64 and shape[1] > 0 and shape[1] % 16 == 0):
+        return "linear-int8"
     return "copy"
 
 
@@ -82,7 +84,7 @@ def read_header(path):
     return 8 + size, header
 
 
-def source_plan(src, int8_embeddings=False):
+def source_plan(src, int8_embeddings=False, mtp_w4a8=False):
     asset_files(src)
     config = json.loads((src / "config.json").read_text("utf-8"))
     if config.get("model_type") != "qwen4_moe":
@@ -108,7 +110,7 @@ def source_plan(src, int8_embeddings=False):
             if name in seen or weight_map.get(name) != filename:
                 raise ValueError(f"Duplicate or inconsistent HF index tensor: {name}")
             seen.add(name)
-            mode = classify(name, meta["shape"], meta["dtype"], int8_embeddings)
+            mode = classify(name, meta["shape"], meta["dtype"], int8_embeddings, mtp_w4a8)
             records.append((path, base, name, meta, mode))
     if seen != set(weight_map):
         raise ValueError("HF index contains missing tensors")
@@ -192,8 +194,8 @@ class StreamWriter:
         self.f.close()
 
 
-def quantize_matrix(w, device):
-    """Use Comfy Kitchen's actual 3-bit codebook/ConvRot implementation."""
+def quantize_matrix(w, device, bits=3, codebook=None):
+    """Use Comfy Kitchen grouped INT8 layout (3-bit or 4-bit weights)."""
     import torch
     from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
     with torch.no_grad():
@@ -201,14 +203,19 @@ def quantize_matrix(w, device):
         q, p = AsymW4A8Int8Layout.quantize(
             wf, group_size=16, convrot_groupsize=256,
             scale_dtype=torch.float8_e4m3fn, codebook=True,
-            stochastic_rounding=0, bits=3)
+            stochastic_rounding=0, bits=bits,
+            codebook_tensor=codebook.to(wf.device) if codebook is not None else None)
         reconstructed = QuantizedTensor(q, "AsymW4A8Int8Layout", p).dequantize()
-        err = ((reconstructed.float() - wf.float()).norm()
-               / wf.float().norm().clamp_min(1e-30)).item() * 100
+        err = ((reconstructed.float() - w.to(device, torch.float32)).norm()
+               / w.to(device, torch.float32).norm().clamp_min(1e-30)).item() * 100
         if not math.isfinite(err):
             raise ValueError("Nonfinite W3A8 reconstruction error")
         if p.codebook is None:
-            raise ValueError("Comfy Kitchen did not return a W3A8 codebook")
+            raise ValueError("Comfy Kitchen did not return a grouped codebook")
+        if p.codebook.shape != (2 ** bits,):
+            raise ValueError(f"Unsupported codebook shape: {p.codebook.shape}")
+        if codebook is not None and not torch.equal(p.codebook.cpu(), codebook.cpu()):
+            raise ValueError("Comfy Kitchen did not honor the shared codebook")
         return {"packed": q.cpu(), "weight_s_rel": p.scale.cpu(),
                 "weight_s_channel": p.s_channel.cpu(),
                 "weight_codebook": p.codebook.cpu()}, err
@@ -234,30 +241,193 @@ def quantize_embeddings(reader, name, shape, device, interrupt=None):
     return {"packed": torch.cat(q), "weight_scale": torch.cat(scales)}, math.sqrt(se / max(sw, 1e-30)) * 100
 
 
-def quantize_record(reader, name, meta, mode, device, interrupt=None):
+def quantize_int8(w, device):
+    """Comfy model tools per-channel absmax + orthogonal Hadamard rotation."""
     import torch
+    try:
+        from comfy_kitchen.tensor.int8 import _build_hadamard, _rotate_weight
+    except ImportError:
+        from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_weight
+    gs = next(g for g in (256, 64, 16) if w.shape[-1] % g == 0)
+    with torch.no_grad():
+        wf = w.to(device, torch.float32)
+        h = _build_hadamard(gs, device=wf.device, dtype=torch.float32)
+        rotated = _rotate_weight(wf, h, gs)
+        scale = (rotated.abs().amax(dim=1, keepdim=True) / 127.0).clamp_min(1e-30)
+        q = (rotated / scale).round().clamp(-127, 127).to(torch.int8)
+        recovered = _rotate_weight(q.float() * scale, h, gs)
+        err = ((recovered - wf).norm() / wf.norm().clamp_min(1e-30)).item() * 100
+        if not math.isfinite(err):
+            raise ValueError("Nonfinite INT8 reconstruction error")
+        return {"packed": q.cpu(), "weight_scale": scale.cpu()}, {
+            "format": "int8_tensorwise", "convrot": True, "convrot_groupsize": gs}, err
+
+
+def grouped_config(bits):
+    return {"format": "w3a8_int8" if bits == 3 else "asym_w4a8_int8",
+            "group_size": 16, "convrot": True, "convrot_groupsize": 256}
+
+
+def fallback_modes(mode, max_error):
+    if mode == "expert-w3a8":
+        return [("w3a8", max_error), ("w4a8", min(max_error, 10.0)),
+                ("int8", min(max_error, 2.0))]
+    if mode == "expert-w4a8":
+        return [("w4a8", min(max_error, 10.0)), ("int8", min(max_error, 2.0))]
+    raise ValueError(f"Unsupported expert mode: {mode}")
+
+
+def native_bank_prefix(name, label=None):
+    base = name[:-7] if name.endswith(".weight") else name
+    return base if label is None else base + ".qwen4_groups." + label
+
+
+def estimate_plan(records):
+    """Weight payload estimate excluding assets and headers, before fallbacks."""
+    estimated = upper = 0
+    counts = Counter()
+    for _, _, _, meta, mode in records:
+        a, b = meta["data_offsets"]
+        original = b - a
+        upper += original
+        counts[mode] += 1
+        s = meta["shape"]
+        if mode.startswith("expert-"):
+            e, n, k = s
+            bits = 3 if mode == "expert-w3a8" else 4
+            estimated += e * n * (k * bits // 8 + k // 16 + 4) + (2 ** bits) * 4
+        elif mode in ("linear-int8", "embedding-int8"):
+            n, k = s
+            estimated += n * (k + 4)
+        else:
+            estimated += original
+    return {"counts": dict(sorted(counts.items())), "estimated_bytes": estimated,
+            "original_bytes": upper}
+
+
+def quantize_bank(reader, name, meta, mode, device, max_error, interrupt=None):
+    """Native homogeneous sub-banks: one codebook per bank, per-expert fallback."""
+    import torch
+    e, n, k = meta["shape"]
+    source = reader.get_slice(name)
+    samples = sorted({i * (e - 1) // 7 for i in range(8)})
+    tables = {}
+    groups = {}
+
+    def codebook(bits):
+        if bits not in tables:
+            if interrupt:
+                interrupt()
+            sample = torch.cat([source[i:i + 1, :min(n, 64), :][0] for i in samples])
+            parts, _ = quantize_matrix(sample, device, bits=bits)
+            tables[bits] = parts["weight_codebook"]
+        return tables[bits]
+
+    for i in range(e):
+        if interrupt:
+            interrupt()
+        w = source[i:i + 1][0]
+        attempts = {}
+        chosen, cfg, parts, err = "original", None, None, 0.0
+        for label, limit in fallback_modes(mode, max_error):
+            if label == "int8":
+                trial, trial_cfg, error = quantize_int8(w, device)
+            else:
+                bits = 3 if label == "w3a8" else 4
+                trial, error = quantize_matrix(w, device, bits=bits, codebook=codebook(bits))
+                trial_cfg = grouped_config(bits)
+            attempts[label] = error
+            if error <= limit:
+                chosen, cfg, parts, err = label, trial_cfg, trial, error
+                break
+            del trial
+        if parts is None:
+            parts = {"packed": w.contiguous()}
+        group = groups.setdefault(chosen, {"indices": [], "parts": {}, "config": cfg,
+                                           "errors": [], "attempts": []})
+        group["indices"].append(i)
+        group["errors"].append(err)
+        group["attempts"].append(attempts)
+        for suffix, tensor in parts.items():
+            if suffix == "weight_codebook":
+                existing = group["parts"].get(suffix)
+                if existing is not None and not torch.equal(existing, tensor):
+                    raise RuntimeError("Nonuniform codebook in native expert bank")
+                group["parts"][suffix] = tensor
+            else:
+                group["parts"].setdefault(suffix, []).append(tensor)
+    return groups
+
+
+def write_bank(writer, name, meta, groups):
+    import torch
+    result = []
+    for label, group in groups.items():
+        prefix = native_bank_prefix(name, label if len(groups) > 1 else None)
+        indices = group["indices"]
+        cfg = dict(group["config"], num_experts=len(indices)) if group["config"] else None
+        tensors = {}
+        for suffix, values in group["parts"].items():
+            key = prefix + (".weight" if suffix == "packed" else "." + suffix)
+            value = values if suffix == "weight_codebook" else torch.stack(values)
+            writer.tensor(key, value)
+            tensors[suffix] = key
+        if cfg is not None:
+            key = prefix + ".comfy_quant"
+            writer.bytes(key, json.dumps(cfg, separators=(",", ":")).encode("utf-8"))
+            tensors["metadata"] = key
+        result.append({"precision": label, "prefix": prefix, "expert_indices": indices,
+                       "config": cfg, "tensors": tensors,
+                       "relative_error_pct": group["errors"],
+                       "attempted_error_pct": group["attempts"]})
+        group["parts"].clear()
+    return {"original_shape": meta["shape"], "original_dtype": meta["dtype"],
+            "expert_axis": 0, "groups": result}
+
+
+def validate_bank(record, header):
+    e, n, k = record["original_shape"]
+    indices = []
+    for group in record["groups"]:
+        ids = group["expert_indices"]
+        indices.extend(ids)
+        label = group["precision"]
+        tensors = group["tensors"]
+        count = len(ids)
+        if not count or any(type(i) is not int for i in ids):
+            raise ValueError("Invalid expert indices")
+        bits = {"w3a8": 3, "w4a8": 4, "int8": 8, "original": None}[label]
+        weight = header[tensors["packed"]]
+        expected = [count, n, k if bits is None else k * bits // 8]
+        if weight["shape"] != expected:
+            raise ValueError(f"Invalid native bank weight shape: {weight['shape']} != {expected}")
+        if bits is None:
+            if weight["dtype"] != record["original_dtype"] or group["config"] is not None:
+                raise ValueError("Original expert dtype/config changed")
+            continue
+        if group["config"]["num_experts"] != count:
+            raise ValueError("Expert count metadata mismatch")
+        if bits in (3, 4):
+            shapes = {"weight_s_rel": [count, n, k // 16],
+                      "weight_s_channel": [count, n],
+                      "weight_codebook": [2 ** bits]}
+        else:
+            shapes = {"weight_scale": [count, n, 1]}
+        for suffix, shape in shapes.items():
+            if header[tensors[suffix]]["shape"] != shape:
+                raise ValueError(f"Invalid native expert component shape: {suffix}")
+    if sorted(indices) != list(range(e)):
+        raise ValueError("Expert coverage is incomplete or contains duplicates")
+
+
+def quantize_record(reader, name, meta, mode, device, interrupt=None):
     shape = meta["shape"]
     if mode == "embedding-int8":
         parts, err = quantize_embeddings(reader, name, shape, device, interrupt)
-        cfg = {"format": "int8_tensorwise"}
-        return parts, cfg, err
-    cfg = {"format": "w3a8_int8", "group_size": 16,
-           "convrot": True, "convrot_groupsize": 256}
-    if mode == "linear-w3a8":
-        parts, err = quantize_matrix(reader.get_tensor(name), device)
-        return parts, cfg, err
-    # Quantize each [out, in] matrix independently. Preserve the leading expert
-    # axis on every packed component, including codebooks and both scales.
-    bank = {}
-    worst = 0.0
-    for i in range(shape[0]):
-        if interrupt:
-            interrupt()
-        parts, err = quantize_matrix(reader.get_slice(name)[i:i + 1][0], device)
-        worst = max(worst, err)
-        for suffix, value in parts.items():
-            bank.setdefault(suffix, []).append(value)
-    return {k: torch.stack(v) for k, v in bank.items()}, cfg, worst
+        return parts, {"format": "int8_tensorwise"}, err
+    if mode == "linear-int8":
+        return quantize_int8(reader.get_tensor(name), device)
+    raise ValueError(f"Unsupported non-bank mode: {mode}")
 
 
 def write_quantized(writer, name, parts, cfg):
@@ -287,15 +457,25 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None)
         interrupt()
     if not dst.parent.is_dir():
         raise ValueError("Destination parent must exist")
-    # Validate the backend before writing any model bytes.
-    quantize_matrix(torch.randn(64, 256, dtype=torch.bfloat16), device)
+    # Preflight without changing workflow-global RNG state.
+    sample = torch.randn(64, 256, generator=torch.Generator().manual_seed(0), dtype=torch.bfloat16)
+    for bits in (3, 4):
+        sample_parts, _ = quantize_matrix(sample, device, bits=bits)
+        quantize_matrix(sample, device, bits=bits, codebook=sample_parts["weight_codebook"])
+    quantize_int8(sample, device)
+    plan = estimate_plan(records)
+    free = shutil.disk_usage(dst.parent).free
+    if free < plan["estimated_bytes"] + (256 << 20):
+        raise OSError(f"Insufficient disk space for estimated output: {plan['estimated_bytes'] / 1e9:.2f} GB")
+    print(f"Estimated payload {plan['estimated_bytes'] / 1e9:.2f} GB; original {plan['original_bytes'] / 1e9:.2f} GB; free {free / 1e9:.2f} GB", flush=True)
     stage = Path(tempfile.mkdtemp(prefix=".qwen4-partial-", dir=dst.parent))
     temporary_file = stage / dst.name
     writer = None
     try:
         writer = StreamWriter(temporary_file, len(records))
         manifest = {"format": FORMAT, "source": src.name, "device": device,
-                    "quantized": {}, "fallback_bf16": {}, "copied_count": 0}
+                    "quantized": {}, "expert_banks": {}, "fallback_bf16": {}, "copied_count": 0,
+                    "estimated_payload_bytes": plan["estimated_bytes"]}
         last = None
         from contextlib import ExitStack
         with ExitStack() as stack:
@@ -313,9 +493,18 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None)
                     writer.copy(path, base, name, meta, interrupt)
                     manifest["copied_count"] += 1
                     continue
+                if mode.startswith("expert-"):
+                    groups = quantize_bank(reader, name, meta, mode, device, max_error, interrupt)
+                    entry = write_bank(writer, name, meta, groups)
+                    validate_bank(entry, writer.header)
+                    manifest["expert_banks"][name] = entry
+                    summary = ", ".join(f"{g['precision']}={len(g['expert_indices'])}" for g in entry["groups"])
+                    print(f"  {i}/{len(records)} {name}: {summary}", flush=True)
+                    del groups
+                    continue
                 parts, cfg, err = quantize_record(reader, name, meta, mode, device, interrupt)
                 # Error threshold is a reconstruction check, not a quality claim.
-                threshold = 2.0 if mode == "embedding-int8" else max_error
+                threshold = 2.0 if mode == "embedding-int8" else min(max_error, 2.0)
                 if not math.isfinite(err) or err > threshold:
                     writer.copy(path, base, name, meta, interrupt)
                     manifest["fallback_bf16"][name] = {"relative_error_pct": err if math.isfinite(err) else None}
@@ -329,8 +518,11 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None)
                         "config": cfg, "tensors": names, "relative_error_pct": err}
                     print(f"  {i}/{len(records)} {mode} {name}: error={err:.3f}%", flush=True)
                 del parts
-        if not any(v["mode"] == "expert-w3a8" for v in manifest["quantized"].values()):
-            raise RuntimeError("No expert banks passed conversion validation")
+        if not any(g["precision"] == "w3a8" for b in manifest["expert_banks"].values() for g in b["groups"]):
+            raise RuntimeError("No routed experts passed W3A8 validation; refusing a mislabeled checkpoint")
+        totals = Counter(g["precision"] for b in manifest["expert_banks"].values() for g in b["groups"] for _ in g["expert_indices"])
+        manifest["expert_precision_counts"] = dict(totals)
+        print(f"Expert matrices by precision: {dict(totals)}", flush=True)
         assets = write_bundle(writer, src, manifest)
         writer.finish()
         if progress:
@@ -345,8 +537,12 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None)
                     raise RuntimeError(f"Embedded asset differs: {relative}")
             if set(check.keys()) != set(writer.header) - {"__metadata__"}:
                 raise RuntimeError("Output key validation failed")
+            actual_keys = set(check.keys())
             for _, _, name, meta, _ in records:
-                if name not in check.keys():
+                if name in manifest["expert_banks"]:
+                    validate_bank(manifest["expert_banks"][name], writer.header)
+                    continue
+                if name not in actual_keys:
                     raise RuntimeError(f"Missing original tensor: {name}")
                 if name not in manifest["quantized"]:
                     sl = check.get_slice(name)
@@ -379,8 +575,9 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--int8-embeddings", action="store_true",
                         help="opt-in rowwise INT8 PLE/token embeddings; requires future runtime support")
+    parser.add_argument("--mtp-w4a8", action="store_true", help="opt-in W4A8 for MTP experts only")
     parser.add_argument("--max-error", type=float, default=20.0,
-                        help="keep original matrix/bank if reconstruction error exceeds this percentage")
+                        help="maximum W3A8 reconstruction error; W4A8 and INT8 have tighter caps")
     args = parser.parse_args(argv)
     src = args.source.expanduser().resolve()
     dst = (args.destination or src.with_name(src.name + "-W3A8.safetensors")).expanduser().resolve()
@@ -388,7 +585,7 @@ def main(argv=None):
         parser.error("Destination must be a .safetensors file outside the source directory")
     if not math.isfinite(args.max_error) or args.max_error <= 0:
         parser.error("--max-error must be positive and finite")
-    records = source_plan(src, args.int8_embeddings)
+    records = source_plan(src, args.int8_embeddings, args.mtp_w4a8)
     counts = Counter(r[-1] for r in records)
     sizes = Counter()
     for _, _, _, meta, mode in records:
@@ -396,6 +593,8 @@ def main(argv=None):
         sizes[mode] += end - start
     for mode, count in sorted(counts.items()):
         print(f"{mode:16s} {count:5d} tensors {sizes[mode] / 1e9:8.2f} GB input")
+    estimate = estimate_plan(records)
+    print(f"Estimated weight payload: {estimate['estimated_bytes'] / 1e9:.2f} GB (fallbacks may increase it)")
     print(f"Destination: {dst}")
     if not args.dry_run:
         convert(src, dst, records, args.device, args.max_error)
