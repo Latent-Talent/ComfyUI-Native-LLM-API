@@ -776,7 +776,7 @@ def build_clip(path, arguments, force_full=False):
             # CLIP clones may share the same runtime/options; serialize generation.
             with runtime.generation_lock:
                 self._qwen4_max_length = kwargs.get("max_length", args[1] if len(args) > 1 else 256)
-                self._qwen4_speculative = kwargs.get("mtp", args[10] if len(args) > 10 else True) not in (False, None, "off")
+                self._qwen4_speculative = kwargs.get("mtp", args[9] if len(args) > 9 else True) not in (False, None, "off")
                 try:
                     return super().generate(tokens, *args, **kwargs)
                 finally:
