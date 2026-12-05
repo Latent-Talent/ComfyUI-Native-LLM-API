@@ -86,3 +86,61 @@ W3A8 matrix operations are not tested or implemented by this milestone.
 - [Transformers Qwen4-Exp PyTorch architecture](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_exp/modular_qwen4_exp.py)
 - [Transformers Qwen4-MoE model](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
 - [ComfyUI native Qwen3.5 conventions](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/text_encoders/qwen35.py)
+
+
+## Offline W3A8 converter (experimental checkpoint format)
+
+Use the original downloaded Hugging Face directory containing config.json,
+model.safetensors.index.json and all referenced shards. Requires PyTorch,
+safetensors and a Comfy Kitchen version supporting bits=3 in
+AsymW4A8Int8Layout (0.2.42 or compatible newer build). Run using ComfyUI's
+Python environment, with ComfyUI stopped to free VRAM.
+
+From the custom node repository directory:
+
+    ~/ComfyUI/.venv/bin/python -m qwen4.convert_w3a8 \
+      ~/ComfyUI/models/LLM/Qwen4-35B-A3B-Uncensored --dry-run
+
+    ~/ComfyUI/.venv/bin/python -m qwen4.convert_w3a8 \
+      ~/ComfyUI/models/LLM/Qwen4-35B-A3B-Uncensored
+
+Add --int8-embeddings to additionally quantize the regular token table and
+sharded PLE n-gram tables (rowwise INT8, no rotation). Default keeps these
+tables at original precision for the first reference conversion; INT8 lookup
+requires explicit runtime integration, including any tied output weights.
+
+The output sibling directory ends in -W3A8 and contains a consolidated
+model.safetensors, copied configuration/tokenizer/processor files, and
+qwen4_quantization.json. The original HF directory is untouched. The output
+is streamed into a temporary sibling directory and published only after
+validation; failed conversions must be restarted. Ensure sufficient disk
+space for the output (potentially large because embeddings, vision and MTP
+are preserved). No additional complete payload is written.
+
+Only explicit eligible language projections and expert banks are quantized.
+All vision, MTP, router, HyperConnection, sparse indexer, recurrent buffers
+and unrecognized weights are copied verbatim. Ineligible dimensions are
+preserved, not padded silently. Each expert matrix is quantized independently
+with Comfy Kitchen W3A8 ConvRot, and component tensors are stacked along the
+expert axis. A matrix or whole expert bank exceeding --max-error (default 20%
+relative reconstruction error) is copied unchanged and logged. This is a
+weight-space check, not a guarantee of generation quality.
+
+### Native loader contract
+
+Original names remain present, but a quantized weight holds packed bytes,
+not the original dense shape. For ordinary linears the companion keys are
+<module>.weight_s_rel, <module>.weight_s_channel, <module>.weight_codebook
+and <module>.comfy_quant. For stacked expert parameters without a .weight
+suffix, companions are appended directly to the parameter name. The manifest
+maps each original name to its components, original shape/dtype and expert
+axis. Use it to dispatch each expert with the correct packed layout; do not
+feed stacked banks to ordinary dense Linear. Embedding INT8 uses weight_scale
+and int8_tensorwise metadata. The copied HF config is architectural metadata,
+not an assertion that Transformers can directly load packed weights.
+
+**The converter does not implement Qwen4 inference.** The current CLIP
+dispatcher still refuses Qwen4 until native runtime support exists. Vision
+and MTP tensors are preserved, but working multimodal inference and
+speculative decoding require subsequent loader/generation implementation
+and real-checkpoint validation. This format is experimental.
