@@ -76,7 +76,7 @@ class MTPSource:
         cfg.number_of_conv_states = 1
         cfg.num_mtp_layers = None
         cfg.mtp_layer_types = None
-        cfg._attn_implementation = attention
+        cfg._attn_implementation = "eager" if attention == "sparse" else attention
         with safe_open(str(self.path), framework="pt", device="cpu") as reader:
             keys = [k for k in reader.keys() if k.startswith("mtp.")]
             if not keys:
@@ -108,6 +108,9 @@ class MTPSource:
         for module in draft.modules():
             if isinstance(module, RoutedExperts):
                 module.execution = execution
+        if attention == "sparse":
+            from .qsa import install_sparse_attention
+            install_sparse_attention(draft)
         if layer_prefetch:
             from .prefetch import install_prefetch
             install_prefetch(draft.layers)
