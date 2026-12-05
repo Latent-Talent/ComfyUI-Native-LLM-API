@@ -265,6 +265,34 @@ require reconversion.
 
 ## Native dynamic VRAM management
 
+### Workflow-level configuration
+
+Use **Qwen4 CLIP Loader** under Native LLM API / Qwen4 instead of the stock
+CLIPLoader. It accepts the same converted v2 checkpoint and outputs a normal
+CLIP connection. The controls are saved in the workflow and override the
+legacy environment settings for that loader only. The stock loader is
+unchanged.
+
+For controlled benchmarks use the same prompt, seed, sampler and 128-token
+limit, with profiling off, resident cache, and prefill chunk size 256:
+
+| Test | VRAM | MTP override | Expert page |
+| --- | --- | --- | --- |
+| A | full | off | ignored |
+| B | full | 2 | ignored |
+| C | dynamic | off | 16 |
+| D | dynamic | 2 | 16 |
+| E | dynamic | off | 64 |
+| F | dynamic | off | 256 |
+
+MTP override "node" follows Generate Text, "off" disables it, and "2"
+requests one draft token. Profile decode is a separate diagnostic that
+disables MTP. The paged cache is experimental; test it separately after
+the resident-cache comparisons. Changing loader settings rebuilds the CLIP
+rather than reusing the stock shared-cache entry, so compare inference logs,
+not cold load time. Keep only one benchmark loader active at a time.
+
+
 Default `QWEN4_VRAM_MODE=auto` selects the dynamic CoreModelPatcher when
 CUDA, active AIMDO and cast-aware native MoEExperts are available; otherwise
 it selects full residency. Explicit dynamic mode fails clearly if those
