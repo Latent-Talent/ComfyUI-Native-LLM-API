@@ -39,8 +39,13 @@ class Qwen4CLIPLoader:
             "cache_mode": (["resident", "paged"], {"default": "resident", "tooltip": "Resident is the ordinary GPU generation cache. Paged uses experimental writable AIMDO KV/recurrent storage and requires dynamic VRAM."}),
             "expert_page_size": ("INT", {"default": 16, "min": 1, "max": 256, "step": 1, "tooltip": "Maximum experts per pageable bank, including the MTP head. Ignored in full mode; 256 uses whole precision groups."}),
             "mtp_override": (["node", "off", "2"], {"default": "node", "tooltip": "Node follows Generate Text's MTP option. Off forces ordinary decode; 2 requests one speculative draft token per verification pass. Profiling disables MTP."}),
-            "prefill_chunk_size": ("INT", {"default": 256, "min": 1, "max": 1024, "step": 32, "tooltip": "Maximum tokens per prompt prefill forward. Larger chunks may improve throughput but require more scratch VRAM."}),
+            "prefill_chunk_size": ("INT", {"default": 256, "min": 1, "max": 1024, "step": 1, "tooltip": "Maximum tokens per prompt prefill forward. Larger chunks may improve throughput but require more scratch VRAM."}),
             "profile_decode": ("BOOLEAN", {"default": False, "tooltip": "Profile a single ordinary decode step with synchronous layer timings. Disables MTP and should be off when measuring normal throughput."}),
+        }, "optional": {
+            "expert_execution": (["auto", "staged", "reference"], {"default": "auto", "tooltip": "Auto uses GPU-routed grouped packed GEMV/GEMM when compatible, with numerical self-check and native staged fallback. Staged leases each bank once per projection. Reference uses original per-expert calls."}),
+            "ple_convolution": (["auto", "torch", "reference"], {"default": "auto", "tooltip": "Auto uses the fused dilated PLE kernel when available. Torch uses direct PyTorch convolution; reference retains upstream dispatch."}),
+            "qsa_attention": (["eager", "sdpa"], {"default": "eager", "tooltip": "SDPA uses PyTorch fused attention with the reference QSA mask. Compare outputs and speed to eager before relying on it."}),
+            "layer_prefetch": ("BOOLEAN", {"default": False, "tooltip": "Experimental native AIMDO resident-layer prefetch. Only leases fully resident VBAR groups; falls back to ordinary casts on misses. Benchmark separately."}),
         }}
 
     RETURN_TYPES = ("CLIP",)
@@ -57,11 +62,13 @@ class Qwen4CLIPLoader:
         return (str(p), st.st_size, st.st_mtime_ns)
 
     def load_clip(self, clip_name, vram_mode, cache_mode, expert_page_size,
-                  mtp_override, prefill_chunk_size, profile_decode):
+                  mtp_override, prefill_chunk_size, profile_decode, expert_execution="auto",
+                  ple_convolution="auto", qsa_attention="eager", layer_prefetch=False):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
-                                     mtp_override, prefill_chunk_size, profile_decode)
+                                     mtp_override, prefill_chunk_size, profile_decode,
+                                     expert_execution, ple_convolution, qsa_attention, layer_prefetch)
         path = checkpoint_path(folder_paths, clip_name)
         # Explicit test settings must not reuse the stock loader's hot model.
         # The normal node execution cache reuses unchanged workflow outputs.
