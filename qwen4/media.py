@@ -1,6 +1,6 @@
 """Experimental Qwen4 image/video preprocessing and native vision prefill.
 
-Only the published Hugging Face compatibility processor is used. No model-repo
+Only installed compatibility processor classes and bundled configuration are used. No model-repo
 Python is executed, no duplicate language model is loaded.
 """
 import logging
@@ -9,8 +9,6 @@ from types import SimpleNamespace
 import torch
 
 LOG = logging.getLogger("native_llm_api.qwen4.media")
-PROCESSOR_REPO = "huggingface/Qwen4-35B-A3B-processor"
-PROCESSOR_REVISION = "97188f0"
 MEDIA_KEY = "_qwen4_media"
 
 
@@ -48,10 +46,31 @@ def collect_media(kwargs):
     return images, videos
 
 
-def load_processor():
-    from transformers import Qwen3VLProcessor
-    return Qwen3VLProcessor.from_pretrained(
-        PROCESSOR_REPO, revision=PROCESSOR_REVISION, trust_remote_code=False)
+def load_processor(path, tokenizer):
+    import json
+    from safetensors import safe_open
+    from transformers import Qwen3VLProcessor, Qwen3VLImageProcessor, Qwen3VLVideoProcessor
+    from .bundle import read_manifest, read_asset
+    with safe_open(str(path), framework="pt", device="cpu") as reader:
+        manifest = read_manifest(reader)
+        def settings(names, component):
+            for root in ("tokenizer-compat/", ""):
+                for name in names:
+                    asset = root + name
+                    if asset in manifest["assets"]:
+                        obj = json.loads(read_asset(reader, asset, manifest))
+                        if component in obj:
+                            return obj[component]
+                        if name != "processor_config.json":
+                            return obj
+            raise ValueError("Qwen4 bundle missing " + component + " configuration")
+        image_cfg = settings(("image_processor_config.json", "preprocessor_config.json",
+                              "processor_config.json"), "image_processor")
+        video_cfg = settings(("video_preprocessor_config.json", "video_processor_config.json",
+                              "processor_config.json"), "video_processor")
+    return Qwen3VLProcessor(image_processor=Qwen3VLImageProcessor.from_dict(image_cfg),
+                            video_processor=Qwen3VLVideoProcessor.from_dict(video_cfg),
+                            tokenizer=tokenizer, chat_template=tokenizer.chat_template)
 
 
 def prepare_media(processor, config, text, kwargs, return_word_ids=False):
