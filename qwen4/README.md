@@ -228,3 +228,27 @@ These building blocks are not yet wired into a working inference engine.
 Vision lazy loading, selective packed-expert offloading and INT8 KV caching
 remain runtime tasks. No claimed VRAM reduction is measured until inference
 is implemented and benchmarked.
+
+
+## Conversion throughput
+
+Expert quantization uses bounded batches of row-independent matrices with a
+single native codebook per bank. The converter transfers a batch once,
+checks relative L2 reconstruction per expert, and retries only rejected
+experts at the next precision. Batch size adapts to free CUDA memory,
+matrix dimensions and max_experts_per_batch (16 default, CLI --max-experts).
+CUDA allocation failures halve the batch and retry before committing output.
+A small backend preflight compares exact packed bytes/scales with the
+single-expert path; if it fails, batching is disabled. Real-checkpoint
+performance still requires measurement.
+
+Embedding and output-head chunks use FP32 device reductions with double
+precision host accumulation and preallocated CPU output. Expert components
+are streamed as slices rather than stacked into another bank-sized tensor.
+The Kitchen Hadamard helper already caches matrices. Conversion reports
+experts/sec and elapsed time by operation, plus checksum readback time.
+SHA-256 integrity, resume journal and precision fallbacks remain enabled.
+No asynchronous transfer pipeline or new kernels are introduced.
+Previous partial checkpoints require restart_partial because the converter
+code changed; disable that option again after the new run starts if you
+want subsequent interruptions to resume.

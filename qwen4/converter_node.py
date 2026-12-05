@@ -35,6 +35,7 @@ class Qwen4W3A8Converter:
             "int8_output_head": ("BOOLEAN", {"default": True, "tooltip": "Quantize a separate untied language-model output head to INT8 ConvRot using bounded row chunks. Saves about half its weight memory. Tied or unknown heads remain original; reconstruction error above the INT8 cap retains original weights."}),
             "max_error_pct": ("FLOAT", {"default": 20.0, "min": 0.1, "max": 100.0, "step": 0.5, "tooltip": "Maximum relative L2 weight reconstruction error (%) for W3A8 experts. Experts above this limit fall back individually to W4A8 (at most 10%), INT8 (at most 2%), then original precision. Lower values may increase checkpoint size. This is not a measure of generation quality."}),
             "dry_run": ("BOOLEAN", {"default": False, "tooltip": "Inspect source headers and required assets and estimate output size. Does not unload models, quantize weights, write files, or discard partial conversions. The estimate excludes higher-precision fallbacks and some overhead."}),
+            "max_experts_per_batch": ("INT", {"default": 16, "min": 1, "max": 64, "step": 1, "tooltip": "Upper limit for adaptive GPU expert batches. Actual batch size depends on free VRAM and expert dimensions. Automatically retries smaller batches on CUDA OOM. Set 1 for conservative single-expert conversion. Does not change the quantization recipe."}),
             "restart_partial": ("BOOLEAN", {"default": False, "tooltip": "Off automatically resumes an interrupted conversion using identical source, settings and compatible software. Turn on only to discard the existing unfinished conversion for this output filename and start over. Never deletes the original model or a completed checkpoint."}),
         }}
 
@@ -50,7 +51,7 @@ class Qwen4W3A8Converter:
         # File-producing operation: never silently reuse a cached result.
         return float("nan")
 
-    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run, mtp_w4a8=False, restart_partial=False, int8_output_head=False):
+    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run, mtp_w4a8=False, restart_partial=False, int8_output_head=False, max_experts_per_batch=16):
         import folder_paths
         import comfy.model_management as mm
         from comfy.utils import ProgressBar
@@ -90,7 +91,8 @@ class Qwen4W3A8Converter:
             convert(source, destination, records, device, max_error_pct,
                     progress=progress.update_absolute,
                     interrupt=mm.throw_exception_if_processing_interrupted,
-                    require_native=True, restart_partial=restart_partial)
+                    require_native=True, restart_partial=restart_partial,
+                    max_experts=max_experts_per_batch)
         finally:
             gc.collect()
             mm.soft_empty_cache(force=True)

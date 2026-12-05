@@ -18,6 +18,7 @@ import re
 import shutil
 import struct
 import tempfile
+import time
 
 from .checkpoint import probe
 from .bundle import PREFIX, asset_files, write_bundle, read_manifest, read_asset
@@ -213,17 +214,30 @@ class StreamWriter:
         self.checksums[name] = digest.hexdigest()
 
     def tensor(self, name, tensor):
+        self.tensor_chunks(name, [tensor], stacked=False)
+
+    def tensor_chunks(self, name, chunks, stacked=True):
+        """Write contiguous slices directly without creating a full stacked tensor."""
         import torch
         codes = {torch.uint8: "U8", torch.int8: "I8", torch.int16: "I16",
                  torch.int32: "I32", torch.int64: "I64", torch.float16: "F16",
                  torch.bfloat16: "BF16", torch.float32: "F32",
                  torch.float64: "F64", torch.float8_e4m3fn: "F8_E4M3",
                  torch.float8_e5m2: "F8_E5M2"}
-        t = tensor.detach().cpu().contiguous()
-        raw = t.reshape(-1).view(torch.uint8).numpy()
-        self._record(name, t.shape, codes[t.dtype], raw.nbytes)
-        self.f.write(memoryview(raw))
-        self.checksums[name] = hashlib.sha256(memoryview(raw)).hexdigest()
+        if not chunks:
+            raise ValueError("Empty tensor chunks")
+        first = chunks[0]
+        shape = ([len(chunks)] + list(first.shape)) if stacked else list(first.shape)
+        self._record(name, shape, codes[first.dtype], math.prod(shape) * first.element_size())
+        digest = hashlib.sha256()
+        for chunk in chunks:
+            if chunk.shape != first.shape or chunk.dtype != first.dtype:
+                raise ValueError(f"Inconsistent tensor chunks for {name}")
+            t = chunk.detach().cpu().contiguous()
+            raw = memoryview(t.reshape(-1).view(torch.uint8).numpy())
+            self.f.write(raw)
+            digest.update(raw)
+        self.checksums[name] = digest.hexdigest()
 
     def verify_payload(self, interrupt=None):
         """Read back every stored byte before publication, bounded to 16 MiB."""
@@ -263,73 +277,116 @@ class StreamWriter:
         self.f.close()
 
 
-def quantize_matrix(w, device, bits=3, codebook=None):
-    """Use Comfy Kitchen grouped INT8 layout (3-bit or 4-bit weights)."""
+def _grouped_quantize(w, bits, codebook=None):
+    """Native Kitchen operation; input already resides on the compute device."""
     import torch
     from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
+    wf = w.to(torch.bfloat16)
+    q, p = AsymW4A8Int8Layout.quantize(
+        wf, group_size=16, convrot_groupsize=256,
+        scale_dtype=torch.float8_e4m3fn, codebook=True,
+        stochastic_rounding=0, bits=bits, codebook_tensor=codebook)
+    if p.codebook is None or p.codebook.shape != (2 ** bits,):
+        raise ValueError("Invalid grouped codebook")
+    if p.correction is not None:
+        raise ValueError("Unexpected correction in symmetric grouped quantization")
+    if codebook is not None and not torch.equal(p.codebook, codebook):
+        raise ValueError("Comfy Kitchen did not honor the shared codebook")
+    recovered = QuantizedTensor(q, "AsymW4A8Int8Layout", p).dequantize()
+    return {"packed": q, "weight_s_rel": p.scale,
+            "weight_s_channel": p.s_channel, "weight_codebook": p.codebook}, recovered
+
+
+def _relative_errors(original, recovered, experts=1):
+    """Per-expert FP32 norm on bounded batches; one device-to-host result."""
+    import torch
+    ref = original.float().reshape(experts, -1)
+    diff = recovered.float().reshape(experts, -1) - ref
+    errors = (torch.linalg.vector_norm(diff, dim=1) /
+              torch.linalg.vector_norm(ref, dim=1).clamp_min(1e-30) * 100).tolist()
+    if not all(math.isfinite(x) for x in errors):
+        raise ValueError("Nonfinite reconstruction error")
+    return errors
+
+
+def quantize_matrix(w, device, bits=3, codebook=None):
+    import torch
     with torch.no_grad():
-        wf = w.to(device, torch.bfloat16)
-        q, p = AsymW4A8Int8Layout.quantize(
-            wf, group_size=16, convrot_groupsize=256,
-            scale_dtype=torch.float8_e4m3fn, codebook=True,
-            stochastic_rounding=0, bits=bits,
-            codebook_tensor=codebook.to(wf.device) if codebook is not None else None)
-        reconstructed = QuantizedTensor(q, "AsymW4A8Int8Layout", p).dequantize()
-        err = ((reconstructed.float() - w.to(device, torch.float32)).norm()
-               / w.to(device, torch.float32).norm().clamp_min(1e-30)).item() * 100
-        if not math.isfinite(err):
-            raise ValueError("Nonfinite W3A8 reconstruction error")
-        if p.codebook is None:
-            raise ValueError("Comfy Kitchen did not return a grouped codebook")
-        if p.codebook.shape != (2 ** bits,):
-            raise ValueError(f"Unsupported codebook shape: {p.codebook.shape}")
-        if codebook is not None and not torch.equal(p.codebook.cpu(), codebook.cpu()):
-            raise ValueError("Comfy Kitchen did not honor the shared codebook")
-        return {"packed": q.cpu(), "weight_s_rel": p.scale.cpu(),
-                "weight_s_channel": p.s_channel.cpu(),
-                "weight_codebook": p.codebook.cpu()}, err
+        original = w.to(device)
+        table = codebook.to(device) if codebook is not None else None
+        parts, recovered = _grouped_quantize(original, bits, table)
+        err = _relative_errors(original, recovered)[0]
+        return {k: v.cpu() for k, v in parts.items()}, err
+
+
+def batch_capacity(shape, free_bytes=None, max_experts=16):
+    """Conservative working-set estimate; retry smaller batches on CUDA OOM."""
+    e, n, k = shape
+    if max_experts < 1:
+        raise ValueError("max_experts must be positive")
+    if free_bytes is None:
+        return 1
+    # Allow a large margin for backend temporaries and other CUDA allocations.
+    working_budget = max(0, min(2 << 30, free_bytes // 4))
+    return max(1, min(e, max_experts, working_budget // max(1, n * k * 64)))
+
+
+def chunk_error_sums(w, recovered):
+    """FP32 bounded chunk reductions, Python double accumulation by caller."""
+    import torch
+    diff = recovered.float() - w
+    return torch.stack((diff.square().sum(), w.square().sum())).tolist()
 
 
 def quantize_embeddings(reader, name, shape, device, interrupt=None):
     import torch
-    q, scales = [], []
-    se = sw = 0.0
-    # PLE tables are already sharded. Never materialize an entire table on GPU.
-    rows = max(1, min(32768, (4 << 20) // shape[1]))
+    n, k = shape
+    packed = torch.empty((n, k), dtype=torch.int8, device="cpu")
+    scales = torch.empty((n, 1), dtype=torch.float32, device="cpu")
+    sums = []
+    rows = max(1, min(65536, (8 << 20) // k))
+    source = reader.get_slice(name)
     with torch.no_grad():
-        for start in range(0, shape[0], rows):
+        for start in range(0, n, rows):
             if interrupt:
                 interrupt()
-            w = reader.get_slice(name)[start:start + rows].to(device, torch.float32)
+            stop = min(n, start + rows)
+            w = source[start:stop].to(device).float()
             s = (w.abs().amax(dim=1, keepdim=True) / 127).clamp_min(1e-30)
             v = (w / s).round().clamp(-127, 127).to(torch.int8)
-            se += ((v.float() * s - w).square().sum(dtype=torch.float64)).item()
-            sw += w.square().sum(dtype=torch.float64).item()
-            q.append(v.cpu())
-            scales.append(s.cpu())
-    return {"packed": torch.cat(q), "weight_scale": torch.cat(scales)}, math.sqrt(se / max(sw, 1e-30)) * 100
+            sums.append(chunk_error_sums(w, v.float() * s))
+            packed[start:stop].copy_(v)
+            scales[start:stop].copy_(s)
+    se = math.fsum(pair[0] for pair in sums)
+    sw = math.fsum(pair[1] for pair in sums)
+    return {"packed": packed, "weight_scale": scales}, math.sqrt(se / max(sw, 1e-30)) * 100
 
 
-def quantize_int8(w, device):
-    """Comfy model tools per-channel absmax + orthogonal Hadamard rotation."""
+def _int8_quantize(w):
+    """Existing Comfy ConvRot rotation and per-row absmax on resident input."""
     import torch
     try:
         from comfy_kitchen.tensor.int8 import _build_hadamard, _rotate_weight
     except ImportError:
         from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_weight
     gs = next(g for g in (256, 64, 16) if w.shape[-1] % g == 0)
+    wf = w.float()
+    h = _build_hadamard(gs, device=wf.device, dtype=torch.float32)
+    rotated = _rotate_weight(wf, h, gs)
+    scale = (rotated.abs().amax(dim=1, keepdim=True) / 127.0).clamp_min(1e-30)
+    q = (rotated / scale).round().clamp(-127, 127).to(torch.int8)
+    recovered = _rotate_weight(q.float() * scale, h, gs)
+    return {"packed": q, "weight_scale": scale}, {
+        "format": "int8_tensorwise", "convrot": True, "convrot_groupsize": gs}, recovered
+
+
+def quantize_int8(w, device):
+    import torch
     with torch.no_grad():
-        wf = w.to(device, torch.float32)
-        h = _build_hadamard(gs, device=wf.device, dtype=torch.float32)
-        rotated = _rotate_weight(wf, h, gs)
-        scale = (rotated.abs().amax(dim=1, keepdim=True) / 127.0).clamp_min(1e-30)
-        q = (rotated / scale).round().clamp(-127, 127).to(torch.int8)
-        recovered = _rotate_weight(q.float() * scale, h, gs)
-        err = ((recovered - wf).norm() / wf.norm().clamp_min(1e-30)).item() * 100
-        if not math.isfinite(err):
-            raise ValueError("Nonfinite INT8 reconstruction error")
-        return {"packed": q.cpu(), "weight_scale": scale.cpu()}, {
-            "format": "int8_tensorwise", "convrot": True, "convrot_groupsize": gs}, err
+        original = w.to(device).float()
+        parts, cfg, recovered = _int8_quantize(original)
+        err = _relative_errors(original, recovered)[0]
+        return {k: v.cpu() for k, v in parts.items()}, cfg, err
 
 
 def grouped_config(bits):
@@ -377,57 +434,123 @@ def estimate_plan(records, weight_budget_gib=18.0):
             "original_bytes": upper, "placement": placement_report(components, weight_budget_gib)}
 
 
-def quantize_bank(reader, name, meta, mode, device, max_error, interrupt=None):
-    """Native homogeneous sub-banks: one codebook per bank, per-expert fallback."""
+def quantize_bank(reader, name, meta, mode, device, max_error, interrupt=None,
+                  max_experts=16):
+    """Quantize row-independent groups on the GPU, preserving per-expert fallback."""
     import torch
     e, n, k = meta["shape"]
     source = reader.get_slice(name)
     samples = sorted({i * (e - 1) // 7 for i in range(8)})
     tables = {}
     groups = {}
+    free = torch.cuda.mem_get_info(device)[0] if str(device).startswith("cuda") else None
+    batch = batch_capacity((e, n, k), free, max_experts)
+    started = time.perf_counter()
 
     def codebook(bits):
         if bits not in tables:
             if interrupt:
                 interrupt()
-            sample = torch.cat([source[i:i + 1, :min(n, 64), :][0] for i in samples])
-            parts, _ = quantize_matrix(sample, device, bits=bits)
+            sample = torch.cat([source[i:i + 1, :min(n, 64), :][0] for i in samples]).to(device)
+            parts, _ = _grouped_quantize(sample, bits)
             tables[bits] = parts["weight_codebook"]
         return tables[bits]
 
-    for i in range(e):
-        if interrupt:
-            interrupt()
-        w = source[i:i + 1][0]
-        attempts = {}
-        chosen, cfg, parts, err = "original", None, None, 0.0
+    def run_batch(start, stop):
+        # Read and transfer this block once. Rejected experts stay on device.
+        original = source[start:stop]
+        resident = original.to(device)
+        pending = list(range(stop - start))
+        attempts = [{} for _ in pending]
+        chosen = []
         for label, limit in fallback_modes(mode, max_error):
+            if not pending:
+                break
+            if interrupt:
+                interrupt()
+            selected = resident if len(pending) == stop - start else resident.index_select(
+                0, torch.tensor(pending, dtype=torch.long, device=device))
+            flat = selected.reshape(-1, k)
             if label == "int8":
-                trial, trial_cfg, error = quantize_int8(w, device)
+                parts, cfg, recovered = _int8_quantize(flat)
             else:
                 bits = 3 if label == "w3a8" else 4
-                trial, error = quantize_matrix(w, device, bits=bits, codebook=codebook(bits))
-                trial_cfg = grouped_config(bits)
-            attempts[label] = error
-            if error <= limit:
-                chosen, cfg, parts, err = label, trial_cfg, trial, error
-                break
-            del trial
-        if parts is None:
-            parts = {"packed": w.contiguous()}
-        group = groups.setdefault(chosen, {"indices": [], "parts": {}, "config": cfg,
-                                           "errors": [], "attempts": []})
-        group["indices"].append(i)
-        group["errors"].append(err)
-        group["attempts"].append(attempts)
-        for suffix, tensor in parts.items():
-            if suffix == "weight_codebook":
-                existing = group["parts"].get(suffix)
-                if existing is not None and not torch.equal(existing, tensor):
-                    raise RuntimeError("Nonuniform codebook in native expert bank")
-                group["parts"][suffix] = tensor
-            else:
-                group["parts"].setdefault(suffix, []).append(tensor)
+                parts, recovered = _grouped_quantize(flat, bits, codebook(bits))
+                cfg = grouped_config(bits)
+            errors = _relative_errors(flat, recovered, len(pending))
+            accepted = []
+            rejected = []
+            for j, idx in enumerate(pending):
+                err = errors[j]
+                attempts[idx][label] = err
+                if err <= limit:
+                    accepted.append((j, idx, err))
+                else:
+                    rejected.append(idx)
+            # Transfer only accepted packed components. A single contiguous
+            # transfer per component when all pass, otherwise compact slices.
+            if accepted:
+                cpu = {}
+                for suffix, tensor in parts.items():
+                    if suffix == "weight_codebook":
+                        cpu[suffix] = tensor.cpu()
+                    else:
+                        view = tensor.reshape(len(pending), n, *tensor.shape[1:])
+                        if len(accepted) == len(pending):
+                            cpu[suffix] = view.cpu()
+                        else:
+                            # float8 index_select is not supported on every build;
+                            # use ordinary slices and concatenate on CPU instead.
+                            cpu[suffix] = torch.cat([view[j:j + 1].cpu()
+                                                     for j, _, _ in accepted])
+                for row, (_, idx, err) in enumerate(accepted):
+                    selected_parts = {suffix: value if suffix == "weight_codebook" else value[row]
+                                      for suffix, value in cpu.items()}
+                    chosen.append((idx, label, cfg, selected_parts, err, attempts[idx]))
+            pending = rejected
+            del parts, recovered, selected, flat
+        for idx in pending:
+            chosen.append((idx, "original", None, {"packed": original[idx].contiguous()},
+                           0.0, attempts[idx]))
+        return sorted(chosen, key=lambda item: item[0])
+
+    first = 0
+    with torch.no_grad():
+        while first < e:
+            if interrupt:
+                interrupt()
+            last = min(first + batch, e)
+            failed = False
+            try:
+                results = run_batch(first, last)
+            except torch.cuda.OutOfMemoryError:
+                if batch <= 1 or not str(device).startswith("cuda"):
+                    raise
+                failed = True
+            if failed:
+                # The exception and its traceback have been released here.
+                torch.cuda.empty_cache()
+                batch = max(1, batch // 2)
+                print(f"  {name}: CUDA OOM, retrying with {batch} experts/batch", flush=True)
+                continue
+            for idx, label, cfg, parts, err, attempts in results:
+                group = groups.setdefault(label, {"indices": [], "parts": {}, "config": cfg,
+                                                   "errors": [], "attempts": []})
+                group["indices"].append(first + idx)
+                group["errors"].append(err)
+                group["attempts"].append(attempts)
+                for suffix, tensor in parts.items():
+                    if suffix == "weight_codebook":
+                        existing = group["parts"].get(suffix)
+                        if existing is not None and not torch.equal(existing, tensor):
+                            raise RuntimeError("Nonuniform codebook in native expert bank")
+                        group["parts"][suffix] = tensor
+                    else:
+                        group["parts"].setdefault(suffix, []).append(tensor)
+            del results
+            first = last
+    elapsed = max(time.perf_counter() - started, 1e-9)
+    print(f"  {name}: {e} experts in {elapsed:.2f}s ({e / elapsed:.1f} experts/s), batch={batch}", flush=True)
     return groups
 
 
@@ -441,8 +564,10 @@ def write_bank(writer, name, meta, groups):
         tensors = {}
         for suffix, values in group["parts"].items():
             key = prefix + (".weight" if suffix == "packed" else "." + suffix)
-            value = values if suffix == "weight_codebook" else torch.stack(values)
-            writer.tensor(key, value)
+            if suffix == "weight_codebook":
+                writer.tensor(key, values)
+            else:
+                writer.tensor_chunks(key, values)
             tensors[suffix] = key
         if cfg is not None:
             key = prefix + ".comfy_quant"
@@ -493,25 +618,27 @@ def validate_bank(record, header):
 
 
 def quantize_head(reader, name, shape, device, interrupt=None):
-    """Use the existing INT8 ConvRot recipe in bounded output-row chunks."""
+    """Bounded GPU chunks; preallocate CPU output and reuse device-side norms."""
     import torch
     n, k = shape
     rows = max(1, min(8192, (8 << 20) // k))
     source = reader.get_slice(name)
-    chunks = []
-    scales = []
-    se = sw = 0.0
-    for start in range(0, n, rows):
-        if interrupt:
-            interrupt()
-        w = source[start:start + rows]
-        parts, cfg, err = quantize_int8(w, device)
-        norm_sq = w.float().square().sum(dtype=torch.float64).item()
-        se += (err / 100) ** 2 * norm_sq
-        sw += norm_sq
-        chunks.append(parts["packed"])
-        scales.append(parts["weight_scale"])
-    return {"packed": torch.cat(chunks), "weight_scale": torch.cat(scales)}, cfg, math.sqrt(se / max(sw, 1e-30)) * 100
+    packed = torch.empty((n, k), dtype=torch.int8, device="cpu")
+    scales = torch.empty((n, 1), dtype=torch.float32, device="cpu")
+    sums = []
+    with torch.no_grad():
+        for start in range(0, n, rows):
+            if interrupt:
+                interrupt()
+            stop = min(n, start + rows)
+            w = source[start:stop].to(device).float()
+            parts, cfg, recovered = _int8_quantize(w)
+            sums.append(chunk_error_sums(w, recovered))
+            packed[start:stop].copy_(parts["packed"])
+            scales[start:stop].copy_(parts["weight_scale"])
+    se = math.fsum(pair[0] for pair in sums)
+    sw = math.fsum(pair[1] for pair in sums)
+    return {"packed": packed, "weight_scale": scales}, cfg, math.sqrt(se / max(sw, 1e-30)) * 100
 
 
 def quantize_record(reader, name, meta, mode, device, interrupt=None):
@@ -538,6 +665,41 @@ def write_quantized(writer, name, parts, cfg):
     writer.tensor(key, torch.tensor(list(json.dumps(cfg).encode("utf-8")), dtype=torch.uint8))
     names["metadata"] = key
     return names
+
+
+def batch_preflight(device):
+    """Compare real backend batch output with single-expert output.
+
+    Weight codebooks are fixed. If the installed quantizer's batch behavior
+    differs, use the conservative single-expert path instead.
+    """
+    import torch
+    rng = torch.Generator().manual_seed(42)
+    weights = torch.randn((3, 64, 256), generator=rng, dtype=torch.bfloat16).to(device)
+    with torch.no_grad():
+        for bits in (3, 4):
+            seed, _ = _grouped_quantize(weights[0], bits)
+            table = seed["weight_codebook"]
+            batched, reconstructed = _grouped_quantize(weights.reshape(-1, 256), bits, table)
+            errors = _relative_errors(weights, reconstructed, 3)
+            for i in range(3):
+                single, deq = _grouped_quantize(weights[i], bits, table)
+                for key in ("packed", "weight_s_rel", "weight_s_channel"):
+                    a = batched[key][i * 64:(i + 1) * 64]
+                    b = single[key]
+                    # Exact bytes, including float8 scales.
+                    if not torch.equal(a.contiguous().view(torch.uint8),
+                                       b.contiguous().view(torch.uint8)):
+                        raise ValueError(f"W{bits}A8 batched {key} differs from single expert")
+                if abs(errors[i] - _relative_errors(weights[i], deq)[0]) > 0.001:
+                    raise ValueError("Batched error metric differs")
+        parts, _, reconstructed = _int8_quantize(weights.reshape(-1, 256))
+        for i in range(3):
+            single, _, _ = _int8_quantize(weights[i])
+            for key in ("packed", "weight_scale"):
+                if not torch.equal(parts[key][i * 64:(i + 1) * 64], single[key]):
+                    raise ValueError(f"INT8 batched {key} differs from single expert")
+    print("Batched expert backend compatibility preflight passed", flush=True)
 
 
 def native_preflight(device):
@@ -604,15 +766,18 @@ def native_preflight(device):
         print(f"Native MoEExperts preflight passed: {label}", flush=True)
 
 
-def convert(src, dst, records, device, max_error, progress=None, interrupt=None, require_native=False, restart_partial=False):
+def convert(src, dst, records, device, max_error, progress=None, interrupt=None, require_native=False, restart_partial=False, max_experts=16):
     with destination_lock(dst):
         return _convert_locked(src, dst, records, device, max_error, progress, interrupt,
-                               require_native, restart_partial)
+                               require_native, restart_partial, max_experts)
 
 
-def _convert_locked(src, dst, records, device, max_error, progress, interrupt, require_native, restart_partial):
+def _convert_locked(src, dst, records, device, max_error, progress, interrupt, require_native, restart_partial, max_experts):
     import torch
     from safetensors import safe_open
+    started = time.perf_counter()
+    if not 1 <= max_experts <= 64:
+        raise ValueError("max_experts must be between 1 and 64")
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable in this Python environment")
     if dst.suffix.lower() != ".safetensors":
@@ -629,6 +794,13 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
         sample_parts, _ = quantize_matrix(sample, device, bits=bits)
         quantize_matrix(sample, device, bits=bits, codebook=sample_parts["weight_codebook"])
     quantize_int8(sample, device)
+    # Confirm batching is numerically compatible with the actual installed backend.
+    if max_experts > 1 and device.startswith("cuda"):
+        try:
+            batch_preflight(device)
+        except (RuntimeError, ValueError) as exc:
+            print(f"Expert batching disabled: {exc}", flush=True)
+            max_experts = 1
     if require_native:
         try:
             native_preflight(device)
@@ -641,7 +813,7 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
         kitchen_version = importlib.metadata.version("comfy-kitchen")
     except importlib.metadata.PackageNotFoundError:
         kitchen_version = str(getattr(comfy_kitchen, "__version__", "unknown"))
-    settings = {"format": FORMAT, "max_error": max_error, "device": device,
+    settings = {"format": FORMAT, "max_error": max_error, "device": device, "max_experts": max_experts,
                 "torch": str(torch.__version__), "kitchen": kitchen_version,
                 "cuda": torch.version.cuda,
                 "gpu": torch.cuda.get_device_name(device) if device.startswith("cuda") else None}
@@ -676,6 +848,7 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
         else:
             print(f"Resuming after {completed}/{len(records)} tensors", flush=True)
         last = None
+        timings = Counter()
         from contextlib import ExitStack
         with ExitStack() as stack:
             for i, (path, base, name, meta, mode) in enumerate(records[completed:], completed + 1):
@@ -688,20 +861,23 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
                     reader = stack.enter_context(safe_open(str(path), framework="pt", device="cpu"))
                     last = path
                     print(f"Shard {path.name}", flush=True)
+                tick = time.perf_counter()
                 if mode == "copy":
                     writer.copy(path, base, name, meta, interrupt)
                     manifest["copied_count"] += 1
+                    timings[mode] += time.perf_counter() - tick
                     if i % 16 == 0 or i == len(records):
                         save_journal(stage, writer, manifest, i, identity)
                     continue
                 if mode.startswith("expert-"):
-                    groups = quantize_bank(reader, name, meta, mode, device, max_error, interrupt)
+                    groups = quantize_bank(reader, name, meta, mode, device, max_error, interrupt, max_experts)
                     entry = write_bank(writer, name, meta, groups)
                     validate_bank(entry, writer.header)
                     manifest["expert_banks"][name] = entry
                     summary = ", ".join(f"{g['precision']}={len(g['expert_indices'])}" for g in entry["groups"])
                     print(f"  {i}/{len(records)} {name}: {summary}", flush=True)
                     del groups
+                    timings[mode] += time.perf_counter() - tick
                     save_journal(stage, writer, manifest, i, identity)
                     continue
                 parts, cfg, err = quantize_record(reader, name, meta, mode, device, interrupt)
@@ -720,6 +896,7 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
                         "config": cfg, "tensors": names, "relative_error_pct": err}
                     print(f"  {i}/{len(records)} {mode} {name}: error={err:.3f}%", flush=True)
                 del parts
+                timings[mode] += time.perf_counter() - tick
                 if mode == "embedding-int8" or i % 16 == 0 or i == len(records):
                     save_journal(stage, writer, manifest, i, identity)
         # Last committed state precedes bundling; interruption during final validation
@@ -739,7 +916,9 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
         if progress:
             progress(len(records), len(records) + 1)
         print("Verifying output payload checksums", flush=True)
+        tick = time.perf_counter()
         writer.verify_payload(interrupt)
+        timings["checksum_readback"] += time.perf_counter() - tick
         with safe_open(str(temporary_file), framework="pt", device="cpu") as check:
             if read_manifest(check) != manifest:
                 raise RuntimeError("Embedded manifest failed validation")
@@ -777,7 +956,9 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
             writer.close()
         print(f"Partial conversion retained at {stage}; queue again with unchanged settings to resume.", flush=True)
         raise
-    print(f"Complete: {dst}")
+    elapsed = time.perf_counter() - started
+    print("Conversion timings (this run, seconds): " + ", ".join(f"{k}={v:.2f}" for k, v in sorted(timings.items())), flush=True)
+    print(f"Complete: {dst}; elapsed {elapsed:.2f}s; output {dst.stat().st_size / 1e9:.2f} GB")
     print("Native Qwen4 inference and MTP runtime are still under development.")
 
 
@@ -791,6 +972,7 @@ def main(argv=None):
                         help="opt-in rowwise INT8 PLE/token embeddings; requires future runtime support")
     parser.add_argument("--mtp-w4a8", action="store_true", help="opt-in W4A8 for MTP experts only")
     parser.add_argument("--int8-output-head", action="store_true", help="INT8 ConvRot for an explicitly untied output head")
+    parser.add_argument("--max-experts", type=int, default=16, choices=range(1, 65), metavar="1..64", help="maximum experts per GPU batch; 1 disables batching")
     parser.add_argument("--restart-partial", action="store_true", help="discard any partial conversion for this destination")
     parser.add_argument("--require-native", action="store_true", help="exercise installed ComfyUI native MoE loader first (ComfyUI must be on PYTHONPATH)")
     parser.add_argument("--max-error", type=float, default=20.0,
@@ -815,7 +997,7 @@ def main(argv=None):
     print("Estimated placement: " + format_placement(estimate["placement"]))
     print(f"Destination: {dst}")
     if not args.dry_run:
-        convert(src, dst, records, args.device, args.max_error, require_native=args.require_native, restart_partial=args.restart_partial)
+        convert(src, dst, records, args.device, args.max_error, require_native=args.require_native, restart_partial=args.restart_partial, max_experts=args.max_experts)
     return 0
 
 

@@ -95,6 +95,14 @@ class ConverterTests(unittest.TestCase):
                 f.seek(offset)
                 self.assertEqual(f.read(), payload)
 
+    def test_adaptive_batch_capacity(self):
+        from qwen4.convert_w3a8 import batch_capacity
+        self.assertEqual(batch_capacity((256, 1024, 2048), None), 1)
+        self.assertEqual(batch_capacity((256, 1024, 2048), 24 << 30), 16)
+        self.assertEqual(batch_capacity((256, 1024, 2048), 24 << 30, 4), 4)
+        self.assertEqual(batch_capacity((256, 1024, 2048), 128 << 20), 1)
+        self.assertEqual(batch_capacity((2, 1024, 2048), 24 << 30), 2)
+
     def test_output_head_opt_in(self):
         self.assertEqual(classify("lm_head.weight", (248320, 2048), "BF16"), "copy")
         self.assertEqual(classify("lm_head.weight", (248320, 2048), "BF16", True, True, True), "head-int8")
