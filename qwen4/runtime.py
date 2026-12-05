@@ -152,6 +152,10 @@ def report_experts(model):
                 counts["grouped_" + kind] += 1
             for kind in module._grouped_failed:
                 counts["fallback_" + kind] += 1
+            for kind in module._staged_reported:
+                counts["staged_" + kind] += 1
+            for kind in module._reference_reported:
+                counts["reference_" + kind] += 1
     LOG.info("Qwen4 optimized expert dispatch (layer counts): %s", dict(counts))
 
 
@@ -230,6 +234,8 @@ class RoutedExperts(nn.Module):
         self.execution = "auto"
         self._grouped_failed = set()
         self._grouped_reported = set()
+        self._staged_reported = set()
+        self._reference_reported = set()
 
     def staged(self, hidden_states, top_k_index, top_k_weights):
         result = torch.zeros_like(hidden_states)
@@ -288,13 +294,18 @@ class RoutedExperts(nn.Module):
                                          top_k_index, top_k_weights, self.act_fn)
                     self._grouped_reported.add(kind)
                     return out
-                except (ImportError, RuntimeError, AssertionError, ValueError, AttributeError) as exc:
-                    if isinstance(exc, torch.OutOfMemoryError):
+                except Exception as exc:
+                    # Triton compilation/resource errors are not necessarily
+                    # RuntimeError subclasses. Do not mask a poisoned CUDA context.
+                    from .kernel_errors import fatal_cuda_error
+                    if fatal_cuda_error(exc):
                         raise
                     self._grouped_failed.add(kind)
                     LOG.warning("Qwen4 grouped %s unavailable; using staged native experts: %s", kind, exc)
         if self.execution != "reference":
+            self._staged_reported.add(kind)
             return self.staged(hidden_states, top_k_index, top_k_weights)
+        self._reference_reported.add(kind)
         return self.reference_forward(hidden_states, top_k_index, top_k_weights)
 
     def reference_forward(self, hidden_states, top_k_index, top_k_weights):
