@@ -144,6 +144,17 @@ class PackedBank(nn.Module):
             yield
 
 
+def report_experts(model):
+    counts = Counter()
+    for module in model.modules():
+        if isinstance(module, RoutedExperts):
+            for kind in module._grouped_reported:
+                counts["grouped_" + kind] += 1
+            for kind in module._grouped_failed:
+                counts["fallback_" + kind] += 1
+    LOG.info("Qwen4 optimized expert dispatch (layer counts): %s", dict(counts))
+
+
 def report_quantization(model):
     modes = Counter()
     for module in model.modules():
@@ -217,7 +228,8 @@ class RoutedExperts(nn.Module):
         self.act_fn = act
         self.num_experts = num_experts
         self.execution = "auto"
-        self._grouped_failed = False
+        self._grouped_failed = set()
+        self._grouped_reported = set()
 
     def staged(self, hidden_states, top_k_index, top_k_weights):
         result = torch.zeros_like(hidden_states)
@@ -264,21 +276,23 @@ class RoutedExperts(nn.Module):
         return result
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
-        if self.execution == "auto" and hidden_states.is_cuda and hidden_states.shape[0] <= 8 and not self._grouped_failed:
+        kind = "gemv" if hidden_states.shape[0] <= 8 else "gemm"
+        # Small page layouts would otherwise fault every page during decode,
+        # even when only a few routed experts are needed.
+        page_ok = kind == "gemm" or max(len(self.gate_up_proj.banks), len(self.down_proj.banks)) <= 4
+        if self.execution == "auto" and hidden_states.is_cuda and page_ok and kind not in self._grouped_failed:
             from .grouped_experts import eligible, grouped_decode
             if eligible(self.gate_up_proj, hidden_states) and eligible(self.down_proj, hidden_states):
                 try:
                     out = grouped_decode(self.gate_up_proj, self.down_proj, hidden_states,
                                          top_k_index, top_k_weights, self.act_fn)
-                    if not getattr(self, "_grouped_reported", False):
-                        LOG.info("Qwen4 grouped packed GPU decode enabled for expert layer")
-                        self._grouped_reported = True
+                    self._grouped_reported.add(kind)
                     return out
                 except (ImportError, RuntimeError, AssertionError, ValueError, AttributeError) as exc:
                     if isinstance(exc, torch.OutOfMemoryError):
                         raise
-                    self._grouped_failed = True
-                    LOG.warning("Qwen4 grouped decode unavailable; using staged native experts: %s", exc)
+                    self._grouped_failed.add(kind)
+                    LOG.warning("Qwen4 grouped %s unavailable; using staged native experts: %s", kind, exc)
         if self.execution != "reference":
             return self.staged(hidden_states, top_k_index, top_k_weights)
         return self.reference_forward(hidden_states, top_k_index, top_k_weights)
@@ -603,11 +617,19 @@ class Qwen4TextEncoder(nn.Module):
         self.prefill_chunk_size = int(settings.get("prefill_chunk_size", 256))
         self.mtp_override = settings.get("mtp_override", "node")
         self.expert_execution = settings.get("expert_execution", "auto")
+        self.ple_convolution = settings.get("ple_convolution", "auto")
+        self.qsa_attention = settings.get("qsa_attention", "eager")
+        self.layer_prefetch = settings.get("layer_prefetch", False)
         for module in model.modules():
             if isinstance(module, RoutedExperts):
                 module.execution = self.expert_execution
         from .ple_conv import install_ple
-        install_ple(model, settings.get("ple_convolution", "auto"))
+        install_ple(model, self.ple_convolution)
+        if self.qsa_attention == "sdpa":
+            config._attn_implementation = "sdpa"
+        if self.layer_prefetch:
+            from .prefetch import install_prefetch
+            install_prefetch(model.layers)
         self.disable_offload = mode != "dynamic"
         self.host_embedding_bytes = embedding_backing_bytes(model)
         self.generation_lock = threading.RLock()
@@ -670,7 +692,8 @@ class Qwen4TextEncoder(nn.Module):
         dynamic = patcher.is_dynamic()
         assert_execution_ready(self, device, dynamic)
         report_quantization(self)
-        LOG.info("Qwen4 expert execution: %s", self.expert_execution)
+        LOG.info("Qwen4 execution: experts=%s PLE=%s QSA=%s prefetch=%s",
+                 self.expert_execution, self.ple_convolution, self.qsa_attention, self.layer_prefetch)
         ids = token_ids(tokens)
         state = self.options.get("model_state")
         # Fail closed on continuation: concatenating complete chat templates is incorrect.
@@ -721,7 +744,9 @@ class Qwen4TextEncoder(nn.Module):
                             raise RuntimeError("Transformers cache lacks speculative rollback")
                         candidate = self.mtp_source.build(device, dynamic=dynamic,
                                                           page_size=self.expert_page_size,
-                                                          execution=self.expert_execution)
+                                                          execution=self.expert_execution,
+                                                          attention=self.qsa_attention,
+                                                          layer_prefetch=self.layer_prefetch)
                         draft = auxiliary.enter_context(managed_auxiliary(candidate, patcher, scratch,
                                                                            joint=True))
                     except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
@@ -769,6 +794,7 @@ class Qwen4TextEncoder(nn.Module):
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
             prefill_seconds = decode_started - prefill_started
+            report_experts(self)
             log_cache_storage("prefill", cache)
             LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
@@ -805,6 +831,7 @@ class Qwen4TextEncoder(nn.Module):
                     cache = out.cache
                     logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
             finished = clock()
+            report_experts(self)
             log_cache_storage("final", cache)
             elapsed = finished - decode_started
             LOG.info("Qwen4 decode complete: %d tokens in %.3fs (%.2f tokens/s); inference total %.3fs",
