@@ -34,6 +34,11 @@ class RuntimeTests(unittest.TestCase):
             "audio": None, "audios": (),
         }), [])
         self.assertEqual(nonempty_media_inputs({"image": torch.empty(0)}), [])
+        self.assertEqual(nonempty_media_inputs({
+            "images": {"image1": None, "image2": None},
+            "videos": {"video1": []},
+            "audios": {"audio1": {"waveform": None}},
+        }), [])
 
     def test_real_media_is_identified_without_silently_dropping_it(self):
         from qwen4.runtime import nonempty_media_inputs
