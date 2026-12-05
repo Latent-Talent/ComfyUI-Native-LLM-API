@@ -1,0 +1,180 @@
+"""Experimental Qwen4 image/video preprocessing and native vision prefill.
+
+Only the published Hugging Face compatibility processor is used. No model-repo
+Python is executed, no duplicate language model is loaded.
+"""
+import logging
+from types import SimpleNamespace
+
+import torch
+
+LOG = logging.getLogger("native_llm_api.qwen4.media")
+PROCESSOR_REPO = "huggingface/Qwen4-35B-A3B-processor"
+PROCESSOR_REVISION = "97188f0"
+MEDIA_KEY = "_qwen4_media"
+
+
+def _frames(value, video=False):
+    """Comfy IMAGE is BHWC float [0,1]; a video is a batch of frames."""
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [x for item in value.values() for x in _frames(item, video)]
+    if isinstance(value, (list, tuple)):
+        return [x for item in value for x in _frames(item, video)]
+    if not isinstance(value, torch.Tensor):
+        raise TypeError("Qwen4 media requires ComfyUI IMAGE tensors")
+    if not value.numel():
+        return []
+    if value.ndim == 3:
+        value = value.unsqueeze(0)
+    if value.ndim != 4 or value.shape[-1] not in (1, 3, 4):
+        raise ValueError("Qwen4 expected HWC or BHWC image/video frames")
+    if value.is_floating_point():
+        value = (value.detach().cpu().clamp(0, 1) * 255).round().to(torch.uint8)
+    elif value.dtype == torch.uint8:
+        value = value.detach().cpu()
+    else:
+        raise TypeError("Qwen4 media requires float [0,1] or uint8 frames")
+    if value.shape[-1] == 1:
+        value = value.expand(*value.shape[:-1], 3)
+    value = value[..., :3].contiguous()
+    return [value] if video else list(value.unbind(0))
+
+
+def collect_media(kwargs):
+    images = _frames(kwargs.get("image")) + _frames(kwargs.get("images"))
+    videos = _frames(kwargs.get("video"), True) + _frames(kwargs.get("videos"), True)
+    return images, videos
+
+
+def load_processor():
+    from transformers import Qwen3VLProcessor
+    return Qwen3VLProcessor.from_pretrained(
+        PROCESSOR_REPO, revision=PROCESSOR_REVISION, trust_remote_code=False)
+
+
+def prepare_media(processor, config, text, kwargs, return_word_ids=False):
+    images, videos = collect_media(kwargs)
+    if not images and not videos:
+        raise ValueError("Qwen4 media request has no frames")
+    if kwargs.get("skip_template"):
+        raise ValueError("Qwen4 multimodal requests require the default chat template")
+    for name in ("image", "video"):
+        if getattr(processor, name + "_token_id") != config[name + "_token_id"]:
+            raise ValueError("Qwen4 compatibility processor token ID mismatch: " + name)
+    content = [{"type": "image"} for _ in images] + [{"type": "video"} for _ in videos]
+    content.append({"type": "text", "text": text})
+    messages = []
+    if kwargs.get("system_prompt"):
+        messages.append({"role": "system", "content": kwargs["system_prompt"]})
+    messages.append({"role": "user", "content": content})
+    rendered = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True,
+        enable_thinking=bool(kwargs.get("thinking")),
+        reasoning_effort="high" if kwargs.get("thinking") else "none")
+    # Input images are already decoded. ComfyUI video sockets supply frames
+    # at an assumed 24 FPS; use upstream sampling and timestamp generation.
+    options = {"text": [rendered], "return_tensors": "pt",
+               "add_special_tokens": False, "return_mm_token_type_ids": True}
+    if images:
+        options["images"] = [x.numpy() for x in images]
+        options["images_kwargs"] = {"size": {"shortest_edge": 65536, "longest_edge": 1048576}}
+    if videos:
+        options["videos"] = [x.numpy() for x in videos]
+        options["videos_kwargs"] = {"do_sample_frames": True, "fps": 2,
+                                    "video_metadata": [{"fps": 24.0, "total_num_frames": len(x)}
+                                                       for x in videos],
+                                    "max_frames": 128}
+    batch = processor(**options)
+    ids = batch["input_ids"]
+    if ids.ndim != 2 or ids.shape[0] != 1:
+        raise ValueError("Qwen4 accepts one multimodal prompt at a time")
+    types = batch.get("mm_token_type_ids")
+    if types is None or types.shape != ids.shape:
+        raise ValueError("Qwen4 compatibility processor omitted multimodal token types")
+    for name, values, modality in (("image", images, 1), ("video", videos, 2)):
+        if values and not torch.any(types == modality):
+            raise ValueError("Qwen4 processor omitted " + name + " tokens")
+    tokens = [(i, 1.0, j) if return_word_ids else (i, 1.0)
+              for j, i in enumerate(ids[0].tolist())]
+    # Keep qwen4 first for native Generate Text's prompt decoding.
+    payload = {k: batch[k].cpu() for k in ("mm_token_type_ids", "pixel_values",
+               "pixel_values_videos", "image_grid_thw", "video_grid_thw") if k in batch}
+    return {"qwen4": [tokens], MEDIA_KEY: payload}
+
+
+def replace_embeddings(embeds, ids, token_id, features):
+    mask = ids == token_id
+    if features.ndim != 2 or features.shape[-1] != embeds.shape[-1]:
+        raise ValueError("Qwen4 vision feature width mismatch")
+    if int(mask.sum()) != features.shape[0]:
+        raise ValueError("Qwen4 media token/feature count mismatch")
+    return embeds.masked_scatter(mask.unsqueeze(-1), features.to(embeds))
+
+
+def positions(config, ids, payload):
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
+    proxy = SimpleNamespace(config=config)
+    proxy.get_vision_position_ids = Qwen4MoeModel.get_vision_position_ids.__get__(proxy)
+    # Upstream get_rope_index is stateless and does not require a second text model.
+    return Qwen4MoeModel.get_rope_index(
+        proxy, ids, payload["mm_token_type_ids"].to(ids.device),
+        image_grid_thw=payload.get("image_grid_thw"),
+        video_grid_thw=payload.get("video_grid_thw"))
+
+
+class VisionSource:
+    """Lazy source-precision vision model; never registered in text patcher."""
+    def __init__(self, path, config, dtype):
+        from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeConfig
+        self.path = path
+        self.config = Qwen4MoeConfig.from_dict(config)
+        self.dtype = dtype
+
+    def weight_bytes(self):
+        from safetensors import safe_open
+        with safe_open(str(self.path), framework="pt", device="cpu") as reader:
+            # Conservative BF16 estimate from header slices, without reading weights.
+            import math
+            return sum(math.prod(reader.get_slice(k).get_shape()) * 2
+                       for k in reader.keys() if k.startswith("model.visual."))
+
+    @torch.no_grad()
+    def encode(self, model, ids, payload, device):
+        from safetensors import safe_open
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
+        import comfy.model_management as mm
+        # Instantiate on CPU to initialize nonpersistent rotary buffers correctly.
+        cfg = self.config.vision_config
+        cfg._attn_implementation = "sdpa"
+        tower = Qwen4MoeVisionModel(cfg).eval()
+        prefix = "model.visual."
+        try:
+            with safe_open(str(self.path), framework="pt", device="cpu") as reader:
+                state = {k[len(prefix):]: reader.get_tensor(k)
+                         for k in reader.keys() if k.startswith(prefix)}
+                if not state:
+                    raise ValueError("Qwen4 checkpoint has no preserved vision weights")
+                tower.load_state_dict(state, strict=True, assign=True)
+                del state
+            tower.to(device=device, dtype=self.dtype)
+            # Keep prompt embeddings on CPU between vision and chunked text prefill.
+            embeds = model.embed_tokens(ids)
+            for key, grid, token in (("pixel_values", "image_grid_thw", self.config.image_token_id),
+                                     ("pixel_values_videos", "video_grid_thw", self.config.video_token_id)):
+                if key not in payload:
+                    if torch.any(ids == token):
+                        raise ValueError("Qwen4 media placeholder without pixel data")
+                    continue
+                mm.throw_exception_if_processing_interrupted()
+                features = tower(payload[key].to(device=device, dtype=self.dtype),
+                                 grid_thw=payload[grid].to(device)).pooler_output
+                embeds = replace_embeddings(embeds, ids, token, features)
+                del features
+            pos, delta = positions(self.config, ids, payload)
+            return embeds.cpu(), pos, delta
+        finally:
+            del tower
+            if device.type == "cuda":
+                mm.soft_empty_cache()
