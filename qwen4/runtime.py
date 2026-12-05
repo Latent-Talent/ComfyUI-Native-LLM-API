@@ -627,6 +627,9 @@ class Qwen4TextEncoder(nn.Module):
         install_ple(model, self.ple_convolution)
         if self.qsa_attention == "sdpa":
             config._attn_implementation = "sdpa"
+        elif self.qsa_attention == "sparse":
+            from .qsa import install_sparse_attention
+            install_sparse_attention(model)
         if self.layer_prefetch:
             from .prefetch import install_prefetch
             install_prefetch(model.layers)
