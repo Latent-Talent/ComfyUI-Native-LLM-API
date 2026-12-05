@@ -70,6 +70,7 @@ class SharedClipCache:
         self._installed_module = None
         self._wrapper = None
         self._original = None
+        self._custom_loader = None  # optional checkpoint-specific dispatcher
         self._unload_module = None
         self._unload_wrapper = None
         self._loaded = 0
@@ -171,6 +172,20 @@ class SharedClipCache:
                         clip_type if isinstance(clip_type, str) else None)
         return None
 
+    def register_custom_loader(self, loader):
+        """Register an optional model-specific loader before new CLIP loads.
+
+        The caller handles only positively identified checkpoints and returns
+        None for all others. The shared cache remains the sole comfy.sd.load_clip
+        hook so its install status and weight reuse are not disrupted.
+        """
+        if not callable(loader):
+            raise TypeError("custom CLIP loader must be callable")
+        with self._lock:
+            if self._custom_loader is not None and self._custom_loader is not loader:
+                raise RuntimeError("a custom CLIP loader is already registered")
+            self._custom_loader = loader
+
     def install(self, sd_module):
         """Wrap the original ComfyUI load_clip API only once per installation."""
         with self._lock:
@@ -186,6 +201,7 @@ class SharedClipCache:
 
             @functools.wraps(original)
             def shared_load_clip(*args, **kwargs):
+                bound = None
                 try:
                     bound = signature.bind(*args, **kwargs)
                     bound.apply_defaults()
@@ -193,8 +209,15 @@ class SharedClipCache:
                 except (TypeError, ValueError, OSError):
                     key = None
 
-                if key is None:
+                def load_uncached():
+                    if bound is not None and self._custom_loader is not None:
+                        custom_result = self._custom_loader(bound.arguments)
+                        if custom_result is not None:
+                            return custom_result
                     return original(*args, **kwargs)
+
+                if key is None:
+                    return load_uncached()
 
                 with self._lock:
                     cached = self._hot_clip if self._hot_key == key else self._clips.get(key)
@@ -213,7 +236,7 @@ class SharedClipCache:
                         self._reused += 1
                         LOG.info("Native LLM API: sharing existing ComfyUI CLIP weights")
                         return clone
-                    clip = original(*args, **kwargs)
+                    clip = load_uncached()
                     try:
                         self._clips[key] = clip
                         self._hot_clip = clip.clone()
@@ -283,6 +306,10 @@ class SharedClipCache:
 
 
 shared_clip_cache = SharedClipCache()
+
+
+def register_custom_loader(loader):
+    return shared_clip_cache.register_custom_loader(loader)
 
 
 def install():
