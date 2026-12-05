@@ -148,8 +148,22 @@ def positions(config, ids, payload):
         video_grid_thw=payload.get("video_grid_thw"))
 
 
+class Qwen4CLIPVisionEncoder(torch.nn.Module):
+    """Independently managed vision model; name matches the viewer's slot type."""
+    def __init__(self, tower):
+        super().__init__()
+        self.tower = tower
+
+    def get_dynamic_vram__units(self):
+        return [self.tower.patch_embed, self.tower.pos_embed, *self.tower.blocks,
+                self.tower.merger], []
+
+    def forward(self, pixels, grid_thw):
+        return self.tower(pixels, grid_thw=grid_thw)
+
+
 class VisionSource:
-    """Lazy source-precision vision model; never registered in text patcher."""
+    """Lazy, independently managed source-precision vision weights."""
     def __init__(self, path, config, dtype):
         from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeConfig
         self.path = path
@@ -165,7 +179,7 @@ class VisionSource:
                        for k in reader.keys() if k.startswith("model.visual."))
 
     @torch.no_grad()
-    def encode(self, model, ids, payload, device):
+    def encode(self, model, ids, payload, device, text_patcher, scratch):
         from safetensors import safe_open
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
         import comfy.model_management as mm
@@ -174,16 +188,22 @@ class VisionSource:
         cfg._attn_implementation = "sdpa"
         tower = Qwen4MoeVisionModel(cfg).eval()
         prefix = "model.visual."
-        try:
-            with safe_open(str(self.path), framework="pt", device="cpu") as reader:
-                state = {k[len(prefix):]: reader.get_tensor(k)
-                         for k in reader.keys() if k.startswith(prefix)}
-                if not state:
-                    raise ValueError("Qwen4 checkpoint has no preserved vision weights")
-                tower.load_state_dict(state, strict=True, assign=True)
-                del state
-            tower.to(device=device, dtype=self.dtype)
-            # Keep prompt embeddings on CPU between vision and chunked text prefill.
+        from .residency import managed_auxiliary, castable_vision_linears
+        with safe_open(str(self.path), framework="pt", device="cpu") as reader:
+            state = {k[len(prefix):]: reader.get_tensor(k)
+                     for k in reader.keys() if k.startswith(prefix)}
+            if not state:
+                raise ValueError("Qwen4 checkpoint has no preserved vision weights")
+            tower.load_state_dict(state, strict=True, assign=True)
+            del state
+        # Preserve the original runtime's source-to-compute dtype conversion
+        # but let ComfyUI perform the device placement and eviction.
+        tower.to(dtype=self.dtype)
+        if text_patcher.is_dynamic():
+            castable_vision_linears(tower, self.dtype)
+        vision = Qwen4CLIPVisionEncoder(tower).eval()
+        with managed_auxiliary(vision, text_patcher, scratch, joint=False) as active:
+            # Embedding lookup only uses the deliberately host-resident table.
             embeds = model.embed_tokens(ids)
             for key, grid, token in (("pixel_values", "image_grid_thw", self.config.image_token_id),
                                      ("pixel_values_videos", "video_grid_thw", self.config.video_token_id)):
@@ -192,13 +212,9 @@ class VisionSource:
                         raise ValueError("Qwen4 media placeholder without pixel data")
                     continue
                 mm.throw_exception_if_processing_interrupted()
-                features = tower(payload[key].to(device=device, dtype=self.dtype),
-                                 grid_thw=payload[grid].to(device)).pooler_output
+                features = active(payload[key].to(device=device, dtype=self.dtype),
+                                  grid_thw=payload[grid].to(device)).pooler_output
                 embeds = replace_embeddings(embeds, ids, token, features)
                 del features
             pos, delta = positions(self.config, ids, payload)
             return embeds.cpu(), pos, delta
-        finally:
-            del tower
-            if device.type == "cuda":
-                mm.soft_empty_cache()
