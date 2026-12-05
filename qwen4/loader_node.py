@@ -46,6 +46,7 @@ class Qwen4CLIPLoader:
             "ple_convolution": (["auto", "torch", "reference"], {"default": "auto", "tooltip": "Auto uses the fused dilated PLE kernel when available. Torch uses direct PyTorch convolution; reference retains upstream dispatch."}),
             "qsa_attention": (["eager", "sdpa", "sparse"], {"default": "eager", "tooltip": "SDPA uses PyTorch fused attention with the reference mask. Sparse gathers selected KV rows at long context during small-batch decoding, with reference fallback. Benchmark separately."}),
             "layer_prefetch": ("BOOLEAN", {"default": False, "tooltip": "Experimental native AIMDO resident-layer prefetch. Only leases fully resident VBAR groups; falls back to ordinary casts on misses. Benchmark separately."}),
+            "hyper_fusion": ("BOOLEAN", {"default": False, "tooltip": "Experimental fused HyperConnection mixing and reinjection. Keeps ComfyUI projections and checks numerical parity before use."}),
         }}
 
     RETURN_TYPES = ("CLIP",)
@@ -63,12 +64,12 @@ class Qwen4CLIPLoader:
 
     def load_clip(self, clip_name, vram_mode, cache_mode, expert_page_size,
                   mtp_override, prefill_chunk_size, profile_decode, expert_execution="auto",
-                  ple_convolution="auto", qsa_attention="eager", layer_prefetch=False):
+                  ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
                                      mtp_override, prefill_chunk_size, profile_decode,
-                                     expert_execution, ple_convolution, qsa_attention, layer_prefetch)
+                                     expert_execution, ple_convolution, qsa_attention, layer_prefetch, hyper_fusion)
         path = checkpoint_path(folder_paths, clip_name)
         # Explicit test settings must not reuse the stock loader's hot model.
         # The normal node execution cache reuses unchanged workflow outputs.
