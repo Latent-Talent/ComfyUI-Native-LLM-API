@@ -275,3 +275,29 @@ text generation output still returns normally. Other missing dependencies
 continue to raise actual errors, rather than being suppressed.
 
 These compatibility changes do not enable Qwen4 vision, audio, or MTP.
+
+
+## Experimental MTP decoding
+
+Select **auto** or **2** in Generate Text to request one draft token per
+two-token verification pass. **off** retains ordinary decoding. Other depth
+and tree modes are not implemented yet. This first path supports text-only
+requests; image/video requests and QWEN4_PROFILE_DECODE=1 use ordinary decoding.
+
+The draft layer loads its preserved or packed weights from the existing v2
+checkpoint on demand, shares the target's embeddings and output head, and is
+released after generation. It consumes the original pre-mixer residual
+streams. The draft proposes its argmax; only the main model's selected token
+is emitted. The main model checks both tokens in one forward, and its
+rollback-capable DynamicCache removes the rejected suffix including recurrent
+and QSA/PLE state. Sampling is still performed with the target sampler, not
+with draft logits. Batched verification may introduce numerical differences
+relative to one-token execution. The deterministic proposal policy is a
+correctness-first starting point rather than optimal sampled acceptance.
+
+The runtime logs accepted/proposed tokens, acceptance percentage and decode
+throughput. If the head cannot be loaded or free VRAM is insufficient it logs
+the reason and falls back before generation starts. No checkpoint conversion
+is required if the existing v2 file contains MTP weights. GPU inference,
+acceptance and throughput remain unverified; compare the same prompt using
+off versus 2 before relying on speculative decoding.
