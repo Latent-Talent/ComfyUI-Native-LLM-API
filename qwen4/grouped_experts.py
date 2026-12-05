@@ -1,4 +1,4 @@
-"""GPU-routed grouped W3A8/W4A8 prefill and decode on canonical Comfy Kitchen banks.
+"""GPU-routed grouped W3A8/W4A8/INT8 prefill and decode on canonical Comfy Kitchen banks.
 
 Uses Kitchen's native activation ConvRot/INT8 quantizer and canonical packed
 weights. No checkpoint changes and no dense expert expansion. Only compatible
@@ -37,17 +37,20 @@ if triton is not None:
                 c = start * BLOCK_K + kr
                 mask = (rows[:, None] < N) & (c[None, :] < K)
                 base = r[:, None] * ROW_BYTES
-                if BITS == 3:
-                    lo = tl.load(W + base + c[None, :] // 4, mask, 0).to(tl.int32)
-                    hi = tl.load(W + base + K // 4 + c[None, :] // 8, mask, 0).to(tl.int32)
-                    code = ((lo >> (2 * (c[None, :] % 4))) & 3) | (((hi >> (c[None, :] % 8)) & 1) << 2)
+                if BITS == 8:
+                    qw = tl.load(W + base + c[None, :], mask, 0).to(tl.int32)
                 else:
-                    byte = tl.load(W + base + c[None, :] // 2, mask, 0).to(tl.int32)
-                    code = (byte >> (4 * (c[None, :] % 2))) & 15
-                rel = tl.load(SR + r[:, None] * (K // GROUP_SIZE) + c[None, :] // GROUP_SIZE,
-                              mask, 0).to(tl.float32)
-                level = tl.load(CB + code).to(tl.float32)
-                qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int32)
+                    if BITS == 3:
+                        lo = tl.load(W + base + c[None, :] // 4, mask, 0).to(tl.int32)
+                        hi = tl.load(W + base + K // 4 + c[None, :] // 8, mask, 0).to(tl.int32)
+                        code = ((lo >> (2 * (c[None, :] % 4))) & 3) | (((hi >> (c[None, :] % 8)) & 1) << 2)
+                    else:
+                        byte = tl.load(W + base + c[None, :] // 2, mask, 0).to(tl.int32)
+                        code = (byte >> (4 * (c[None, :] % 2))) & 15
+                    rel = tl.load(SR + r[:, None] * (K // GROUP_SIZE) + c[None, :] // GROUP_SIZE,
+                                  mask, 0).to(tl.float32)
+                    level = tl.load(CB + code).to(tl.float32)
+                    qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int32)
                 qx = tl.load(X + src * K + c, c < K, 0).to(tl.int32)
                 acc += qw * qx[None, :]
             total = tl.sum(acc, 1).to(tl.float32)
@@ -87,17 +90,20 @@ if triton is not None:
                                 valid[:, None] & (c[None, :] < K), 0).to(tl.int8)
                     mask = (rows[None, :] < N) & (c[:, None] < K)
                     base = r[None, :] * ROW_BYTES
-                    if BITS == 3:
-                        lo = tl.load(W + base + c[:, None] // 4, mask, 0).to(tl.int32)
-                        hi = tl.load(W + base + K // 4 + c[:, None] // 8, mask, 0).to(tl.int32)
-                        code = ((lo >> (2 * (c[:, None] % 4))) & 3) | (((hi >> (c[:, None] % 8)) & 1) << 2)
+                    if BITS == 8:
+                        qw = tl.load(W + base + c[:, None], mask, 0).to(tl.int8)
                     else:
-                        byte = tl.load(W + base + c[:, None] // 2, mask, 0).to(tl.int32)
-                        code = (byte >> (4 * (c[:, None] % 2))) & 15
-                    rel = tl.load(SR + r[None, :] * (K // GROUP_SIZE) + c[:, None] // GROUP_SIZE,
-                                  mask, 0).to(tl.float32)
-                    level = tl.load(CB + code).to(tl.float32)
-                    qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int8)
+                        if BITS == 3:
+                            lo = tl.load(W + base + c[:, None] // 4, mask, 0).to(tl.int32)
+                            hi = tl.load(W + base + K // 4 + c[:, None] // 8, mask, 0).to(tl.int32)
+                            code = ((lo >> (2 * (c[:, None] % 4))) & 3) | (((hi >> (c[:, None] % 8)) & 1) << 2)
+                        else:
+                            byte = tl.load(W + base + c[:, None] // 2, mask, 0).to(tl.int32)
+                            code = (byte >> (4 * (c[:, None] % 2))) & 15
+                        rel = tl.load(SR + r[None, :] * (K // GROUP_SIZE) + c[:, None] // GROUP_SIZE,
+                                      mask, 0).to(tl.float32)
+                        level = tl.load(CB + code).to(tl.float32)
+                        qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int8)
                     acc = tl.dot(x, qw, acc)
                 sc = tl.load(SC + r, rows < N, 0).to(tl.float32)
                 xs = tl.load(XS + src, valid, 0).to(tl.float32)
@@ -129,25 +135,36 @@ def _geometry(weight, bank):
     q = getattr(weight, "_qdata", None)
     if p is None or q is None or getattr(bank, "_full_precision_mm", True):
         return None
-    if getattr(bank, "quant_format", None) not in ("w3a8_int8", "w4a8_int8"):
+    fmt = getattr(bank, "quant_format", None)
+    if fmt not in ("w3a8_int8", "asym_w4a8_int8", "w4a8_int8", "int8_tensorwise"):
         return None
-    if getattr(p, "mma_packed", False) or getattr(p, "transposed", False) or getattr(p, "correction", None) is not None:
+    if (getattr(p, "mma_packed", False) or getattr(p, "transposed", False)
+            or getattr(p, "tiled", False) or getattr(p, "correction", None) is not None):
         return None
     k, n = bank.in_features, bank.out_features
-    if q.ndim != 2 or q.shape[0] != bank.num_experts * n or not q.is_contiguous():
+    if (q.ndim != 2 or q.shape[0] != bank.num_experts * n or not q.is_contiguous()
+            or q.dtype != torch.int8 or k % 256 or getattr(p, "convrot_groupsize", None) != 256
+            or getattr(bank, "bias", None) is not None):
         return None
+    if fmt == "int8_tensorwise":
+        scale = getattr(p, "scale", None)
+        if (not getattr(p, "convrot", False) or q.shape[1] != k
+                or scale is None or scale.numel() != q.shape[0] or not scale.is_contiguous()):
+            return None
+        # The unused SR/CB arguments in the BITS=8 specialization are
+        # placeholders; only the per-output-channel INT8 scale is consumed.
+        return k, n, 8, 16, scale, scale, scale
     bits = q.shape[1] * 8 // k
     cb, rel, channel = (getattr(p, "codebook", None), getattr(p, "scale", None),
                         getattr(p, "s_channel", None))
     if (bits not in (3, 4) or q.shape[1] * 8 != k * bits
-            or p.group_size != 16 or p.convrot_groupsize != 256 or k % 256
+            or getattr(p, "group_size", None) != 16
             or cb is None or cb.numel() != 2 ** bits or channel is None or rel is None
-            or rel.shape != (q.shape[0], k // p.group_size)
+            or rel.shape != (q.shape[0], k // 16)
             or channel.numel() != q.shape[0]
-            or any(not t.is_contiguous() for t in (cb, rel, channel))
-            or getattr(bank, "bias", None) is not None):
+            or any(not t.is_contiguous() for t in (cb, rel, channel))):
         return None
-    return k, n, bits, p
+    return k, n, bits, 16, rel, channel, cb
 
 
 def eligible(packed, x):
@@ -162,20 +179,20 @@ def eligible(packed, x):
 
 
 def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=None):
-    k, n, bits, p = _geometry(weight, bank)
+    k, n, bits, group_size, rel, channel, cb = _geometry(weight, bank)
     if plan is not None:
         order, offsets, starts, tile_expert = plan
         _grouped_gemm[(tile_expert.numel(), triton.cdiv(n, 32))](
-            xq, xs, weight._qdata, p.scale, p.s_channel, p.codebook,
+            xq, xs, weight._qdata, rel, channel, cb,
             route, order, offsets, starts, tile_expert, output,
-            K=k, N=n, ROW_BYTES=k * bits // 8, GROUP_SIZE=p.group_size,
+            K=k, N=n, ROW_BYTES=k * bits // 8, GROUP_SIZE=group_size,
             BITS=bits, GROUP=group, TOPK=topk, FIRST=first, E=route.shape[0],
             BM=16, BN=32, BK=64, num_warps=4)
         return
     _grouped_gemv[(ids.numel(), triton.cdiv(n, 4))](
-        xq, xs, weight._qdata, p.scale, p.s_channel, p.codebook,
+        xq, xs, weight._qdata, rel, channel, cb,
         route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
-        GROUP_SIZE=p.group_size, BITS=bits, GROUP=group, TOPK=topk,
+        GROUP_SIZE=group_size, BITS=bits, GROUP=group, TOPK=topk,
         FIRST=first, BLOCK_N=4, BLOCK_K=256, num_warps=4)
 
 
