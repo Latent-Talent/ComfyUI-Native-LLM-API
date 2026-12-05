@@ -191,3 +191,14 @@ class OptimizationTests(unittest.TestCase):
         self.assertTrue(should_disable_mtp(1,10,.5,15,1,10))
         self.assertTrue(fatal_cuda_error(RuntimeError("CUDA error: illegal memory access")))
         self.assertFalse(fatal_cuda_error(RuntimeError("Triton compilation failed")))
+
+    def test_hyper_math(self):
+        from qwen4.hyper import mix, inject, reference_mix, reference_inject, triton
+        for device in ["cpu"]+(["cuda"] if torch.cuda.is_available() and triton is not None else []):
+            for n in (1,2,65):
+                x=torch.randn(1,n,4*128,device=device,dtype=torch.bfloat16)
+                g=torch.randn_like(x)
+                y=mix(x,g,4,128)
+                torch.testing.assert_close(y,reference_mix(x,g,4,128),rtol=.015,atol=.008)
+                w=torch.rand(1,n,4,device=device,dtype=x.dtype)*2
+                torch.testing.assert_close(inject(x,y,w),reference_inject(x,y,w),rtol=.015,atol=.008)
