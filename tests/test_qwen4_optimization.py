@@ -147,3 +147,21 @@ class OptimizationTests(unittest.TestCase):
                 expected=model.reference_forward(x,ids,scores)
                 result=grouped_decode(g,d,x,ids,scores,model.act_fn)
                 torch.testing.assert_close(result,expected,rtol=.06,atol=.05)
+
+    def test_sparse_attention_selection_and_duplicates(self):
+        from qwen4.qsa import selected_attention
+        import torch.nn.functional as F
+        torch.manual_seed(7)
+        q=torch.randn(1,4,3,16)
+        k=torch.randn(1,2,31,16)
+        v=torch.randn_like(k)
+        ids=torch.tensor([[[0,3,3,7,12,-1,31],[5,8,1,2,2,-1,31],[10,11,12,15,17,17,-1]]])
+        mask=torch.zeros(1,1,3,31,dtype=torch.bool)
+        for i,row in enumerate(ids[0]):
+            for token in row.tolist():
+                if 0<=token<31:
+                    mask[0,0,i,token]=True
+        expected=F.scaled_dot_product_attention(q,k.repeat_interleave(2,dim=1),
+                v.repeat_interleave(2,dim=1),attn_mask=mask,scale=.25).transpose(1,2)
+        torch.testing.assert_close(selected_attention(q,k,v,ids,.25),expected,rtol=1e-5,atol=1e-6)
+        self.assertIsNone(selected_attention(q,k,v,torch.full_like(ids,-1),.25))
