@@ -103,6 +103,30 @@ class PackedBank(nn.Module):
         group, local = self.route[expert]
         return self.banks[group].expert_linear(x, local)
 
+    def staged_project(self, inputs, experts):
+        """Execute a projection with one native cast lease per active bank.
+
+        Gate and down stages are separate so fallback transfer buffers cannot
+        alias. Returned outputs retain assignment order, never weight views.
+        """
+        groups = defaultdict(list)
+        for j, expert in enumerate(experts):
+            group, local = self.route[expert]
+            groups[group].append((j, local))
+        outputs = [None] * len(experts)
+        for group, assignments in groups.items():
+            bank = self.banks[group]
+            cast = getattr(bank, "_cast_bank", None)
+            impl = getattr(bank, "_expert_linear_impl", None)
+            if callable(cast) and callable(impl):
+                with cast(inputs[assignments[0][0]]) as (weight, bias):
+                    for j, local in assignments:
+                        outputs[j] = impl(inputs[j], weight, bias, local)
+            else:
+                for j, local in assignments:
+                    outputs[j] = bank.expert_linear(inputs[j], local)
+        return outputs
+
     @contextmanager
     def resident_groups(self, x, experts):
         # Reuse ComfyUI's native cast context for active packed banks. Avoid
@@ -192,8 +216,74 @@ class RoutedExperts(nn.Module):
         self.down_proj = down
         self.act_fn = act
         self.num_experts = num_experts
+        self.execution = "auto"
+        self._grouped_failed = False
+
+    def staged(self, hidden_states, top_k_index, top_k_weights):
+        result = torch.zeros_like(hidden_states)
+        if hidden_states.shape[0] == 1:
+            assignments = sorted(enumerate(top_k_index[0].tolist()), key=lambda p: p[1])
+            experts = [expert for _, expert in assignments]
+            if any(not 0 <= e < self.num_experts for e in experts):
+                raise RuntimeError("Unexpected routed expert")
+            first = self.gate_up_proj.staged_project([hidden_states] * len(experts), experts)
+            middle = []
+            for y in first:
+                gate, up = y.chunk(2, dim=-1)
+                middle.append(self.act_fn(gate) * up)
+            values = self.down_proj.staged_project(middle, experts)
+            for (slot, _), y in zip(assignments, values):
+                result.add_((y * top_k_weights[0, slot]).to(result.dtype))
+            return result
+        token_ids = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+        token_ids = token_ids[:, None].expand_as(top_k_index).reshape(-1)
+        experts = top_k_index.reshape(-1)
+        weights = top_k_weights.reshape(-1)
+        order = experts.argsort(stable=True)
+        experts, token_ids, weights = experts[order], token_ids[order], weights[order]
+        unique, counts = experts.unique_consecutive(return_counts=True)
+        assignments = torch.stack((unique, counts), dim=1).tolist()
+        active = [e for e, _ in assignments]
+        if any(not 0 <= e < self.num_experts for e in active):
+            raise RuntimeError("Unexpected routed expert")
+        ranges = []
+        start = 0
+        for _, count in assignments:
+            end = start + count
+            ranges.append((start, end))
+            start = end
+        inputs = [hidden_states.index_select(0, token_ids[a:b]) for a, b in ranges]
+        first = self.gate_up_proj.staged_project(inputs, active)
+        middle = []
+        for y in first:
+            gate, up = y.chunk(2, dim=-1)
+            middle.append(self.act_fn(gate) * up)
+        values = self.down_proj.staged_project(middle, active)
+        for (a, b), y in zip(ranges, values):
+            result.index_add_(0, token_ids[a:b], (y * weights[a:b, None]).to(result.dtype))
+        return result
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
+        if self.execution == "auto" and hidden_states.is_cuda and hidden_states.shape[0] <= 8 and not self._grouped_failed:
+            from .grouped_experts import eligible, grouped_decode
+            if eligible(self.gate_up_proj, hidden_states) and eligible(self.down_proj, hidden_states):
+                try:
+                    out = grouped_decode(self.gate_up_proj, self.down_proj, hidden_states,
+                                         top_k_index, top_k_weights, self.act_fn)
+                    if not getattr(self, "_grouped_reported", False):
+                        LOG.info("Qwen4 grouped packed GPU decode enabled for expert layer")
+                        self._grouped_reported = True
+                    return out
+                except (ImportError, RuntimeError, AssertionError, ValueError, AttributeError) as exc:
+                    if isinstance(exc, torch.OutOfMemoryError):
+                        raise
+                    self._grouped_failed = True
+                    LOG.warning("Qwen4 grouped decode unavailable; using staged native experts: %s", exc)
+        if self.execution != "reference":
+            return self.staged(hidden_states, top_k_index, top_k_weights)
+        return self.reference_forward(hidden_states, top_k_index, top_k_weights)
+
+    def reference_forward(self, hidden_states, top_k_index, top_k_weights):
         result = torch.zeros_like(hidden_states)
         if hidden_states.shape[0] == 1:
             # Decode: one D2H synchronization, no argsort/unique/index_select/
@@ -512,6 +602,12 @@ class Qwen4TextEncoder(nn.Module):
         self.profile_decode = settings.get("profile_decode", os.environ.get("QWEN4_PROFILE_DECODE") == "1")
         self.prefill_chunk_size = int(settings.get("prefill_chunk_size", 256))
         self.mtp_override = settings.get("mtp_override", "node")
+        self.expert_execution = settings.get("expert_execution", "auto")
+        for module in model.modules():
+            if isinstance(module, RoutedExperts):
+                module.execution = self.expert_execution
+        from .ple_conv import install_ple
+        install_ple(model, settings.get("ple_convolution", "auto"))
         self.disable_offload = mode != "dynamic"
         self.host_embedding_bytes = embedding_backing_bytes(model)
         self.generation_lock = threading.RLock()
@@ -574,6 +670,7 @@ class Qwen4TextEncoder(nn.Module):
         dynamic = patcher.is_dynamic()
         assert_execution_ready(self, device, dynamic)
         report_quantization(self)
+        LOG.info("Qwen4 expert execution: %s", self.expert_execution)
         ids = token_ids(tokens)
         state = self.options.get("model_state")
         # Fail closed on continuation: concatenating complete chat templates is incorrect.
@@ -623,7 +720,8 @@ class Qwen4TextEncoder(nn.Module):
                         if not callable(getattr(cache, "activate_past_recording", None)):
                             raise RuntimeError("Transformers cache lacks speculative rollback")
                         candidate = self.mtp_source.build(device, dynamic=dynamic,
-                                                          page_size=self.expert_page_size)
+                                                          page_size=self.expert_page_size,
+                                                          execution=self.expert_execution)
                         draft = auxiliary.enter_context(managed_auxiliary(candidate, patcher, scratch,
                                                                            joint=True))
                     except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
