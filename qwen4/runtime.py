@@ -6,6 +6,8 @@ CPU embedding tables are intentionally outside the registered parameter set.
 """
 import logging
 import math
+from contextlib import ExitStack, contextmanager
+from time import perf_counter
 import re
 from types import SimpleNamespace
 
@@ -92,6 +94,18 @@ class PackedBank(nn.Module):
         group, local = self.route[expert]
         return self.banks[group].expert_linear(x, local)
 
+    @contextmanager
+    def resident_groups(self, x, experts):
+        # Reuse ComfyUI's native cast context for active packed banks. Avoid
+        # bank_resident in full-precision mode: it can expand an entire bank.
+        with ExitStack() as stack:
+            for group in sorted({self.route[e][0] for e in experts}):
+                bank = self.banks[group]
+                resident = getattr(bank, "bank_resident", None)
+                if callable(resident) and getattr(bank, "_full_precision_mm", True) is False:
+                    stack.enter_context(resident(x))
+            yield
+
 
 class RoutedExperts(nn.Module):
     """Reference expert routing math; only the selected matrices are executed."""
@@ -104,6 +118,21 @@ class RoutedExperts(nn.Module):
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
         result = torch.zeros_like(hidden_states)
+        if hidden_states.shape[0] == 1:
+            # Decode: one D2H synchronization, no argsort/unique/index_select/
+            # index_add CUDA kernels. Preserve the original sorted expert order
+            # and per-contribution rounding, including duplicate assignments.
+            assignments = sorted(enumerate(top_k_index[0].tolist()), key=lambda p: p[1])
+            experts = [e for _, e in assignments]
+            if any(not 0 <= e < self.num_experts for e in experts):
+                raise RuntimeError("Unexpected routed expert")
+            with self.gate_up_proj.resident_groups(hidden_states, experts), \
+                 self.down_proj.resident_groups(hidden_states, experts):
+                for slot, expert in assignments:
+                    gate, up = self.gate_up_proj.expert_linear(hidden_states, expert).chunk(2, dim=-1)
+                    x = self.down_proj.expert_linear(self.act_fn(gate) * up, expert)
+                    result.add_((x * top_k_weights[0, slot]).to(result.dtype))
+            return result
         # Sort assignments instead of allocating a [tokens, top_k, experts] mask.
         token_ids = torch.arange(hidden_states.shape[0], device=hidden_states.device)
         token_ids = token_ids[:, None].expand_as(top_k_index).reshape(-1)
@@ -114,17 +143,21 @@ class RoutedExperts(nn.Module):
         token_ids = token_ids[order]
         weights = weights[order]
         unique, counts = experts.unique_consecutive(return_counts=True)
+        assignments = torch.stack((unique, counts), dim=1).tolist()
+        active = [e for e, _ in assignments]
+        if any(not 0 <= e < self.num_experts for e in active):
+            raise RuntimeError("Unexpected routed expert")
         start = 0
-        for expert, count in zip(unique.tolist(), counts.tolist()):
-            end = start + count
-            if not 0 <= expert < self.num_experts:
-                raise RuntimeError(f"Unexpected routed expert {expert}")
-            ids = token_ids[start:end]
-            x = hidden_states.index_select(0, ids)
-            gate, up = self.gate_up_proj.expert_linear(x, expert).chunk(2, dim=-1)
-            x = self.down_proj.expert_linear(self.act_fn(gate) * up, expert)
-            result.index_add_(0, ids, (x * weights[start:end, None]).to(result.dtype))
-            start = end
+        with self.gate_up_proj.resident_groups(hidden_states, active), \
+             self.down_proj.resident_groups(hidden_states, active):
+            for expert, count in assignments:
+                end = start + count
+                ids = token_ids[start:end]
+                x = hidden_states.index_select(0, ids)
+                gate, up = self.gate_up_proj.expert_linear(x, expert).chunk(2, dim=-1)
+                x = self.down_proj.expert_linear(self.act_fn(gate) * up, expert)
+                result.index_add_(0, ids, (x * weights[start:end, None]).to(result.dtype))
+                start = end
         return result
 
 
@@ -432,11 +465,21 @@ class TextRuntime(nn.Module):
         from .media import MEDIA_KEY
         media = tokens.get(MEDIA_KEY) if isinstance(tokens, dict) else None
         embeds = pos = delta = None
+        def clock():
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            return perf_counter()
+        started = clock()
+        LOG.info("Qwen4 generation: prompt_tokens=%d max_new_tokens=%d media=%s device=%s",
+                 len(history), max_length, media is not None, device)
         if media is not None:
             if self.vision_source is None:
                 raise ValueError("Qwen4 vision source unavailable")
             all_ids = torch.tensor([history], dtype=torch.long, device=device)
             embeds, pos, delta = self.vision_source.encode(self.transformer, all_ids, media, device)
+        prefill_started = clock()
+        if media is not None:
+            LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
         # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
         for start in range(0, len(history), 256):
             mm.throw_exception_if_processing_interrupted()
@@ -450,6 +493,10 @@ class TextRuntime(nn.Module):
             cache = out.cache
         del embeds, pos
         logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+        decode_started = clock()
+        prefill_seconds = decode_started - prefill_started
+        LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
+                 len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
         generated = []
         for _ in range(max_length):
             mm.throw_exception_if_processing_interrupted()
@@ -459,6 +506,10 @@ class TextRuntime(nn.Module):
                 break
             generated.append(nxt)
             report_generated_tokens(generated)
+            if len(generated) % 32 == 0:
+                elapsed = perf_counter() - decode_started
+                LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s",
+                         len(generated), len(generated) / max(elapsed, 1e-9))
             if len(generated) >= max_length:
                 break
             decode_position = None
@@ -469,6 +520,10 @@ class TextRuntime(nn.Module):
                                    position_ids=decode_position, cache=cache, use_cache=True)
             cache = out.cache
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+        finished = clock()
+        elapsed = finished - decode_started
+        LOG.info("Qwen4 decode complete: %d tokens in %.3fs (%.2f tokens/s); inference total %.3fs",
+                 len(generated), elapsed, len(generated) / max(elapsed, 1e-9), finished - started)
         if state is not None:
             state.metadata["qwen4_checkpoint"] = self.identity
             state.metadata["qwen4_ids"] = history + generated
