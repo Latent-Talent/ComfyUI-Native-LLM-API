@@ -155,15 +155,18 @@ class NativeLLMAPIOutput:
 
 
 from .qwen4.converter_node import Qwen4W3A8Converter
+from .qwen4.loader_node import Qwen4CLIPLoader
 
 
 NODE_CLASS_MAPPINGS = {
     "Qwen4W3A8Converter": Qwen4W3A8Converter,
+    "Qwen4CLIPLoader": Qwen4CLIPLoader,
     "NativeLLMAPITextGenerate": NativeLLMAPITextGenerate,
     "NativeLLMAPIOutput": NativeLLMAPIOutput,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Qwen4W3A8Converter": "Qwen4 W3A8 Converter",
+    "Qwen4CLIPLoader": "Qwen4 CLIP Loader",
     "NativeLLMAPITextGenerate": "Native LLM API Generate Text",
     "NativeLLMAPIOutput": "Native LLM API Output",
 }
