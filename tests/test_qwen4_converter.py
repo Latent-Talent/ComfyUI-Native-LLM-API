@@ -7,7 +7,7 @@ import unittest
 
 from qwen4.convert_w3a8 import classify, read_header, StreamWriter
 from qwen4.converter_node import model_paths
-from qwen4.bundle import write_bundle, PREFIX, MANIFEST
+from qwen4.bundle import write_bundle, PREFIX as BUNDLE_PREFIX, MANIFEST
 
 PREFIX = "model.language_model.layers.0."
 
@@ -85,7 +85,7 @@ class ConverterTests(unittest.TestCase):
             offset, header = read_header(dst)
             with dst.open("rb") as f:
                 for name, data in files.items():
-                    a, b = header[PREFIX + "asset/" + name]["data_offsets"]
+                    a, b = header[BUNDLE_PREFIX + "asset/" + name]["data_offsets"]
                     f.seek(offset + a)
                     self.assertEqual(f.read(b - a), data)
                 a, b = header[MANIFEST]["data_offsets"]
