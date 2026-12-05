@@ -1,0 +1,88 @@
+# Qwen4 native ComfyUI support — development branch
+
+**Status: phase 1 (checkpoint recognition and dispatch) implemented.
+Qwen4 inference is not implemented.** All other models remain on ComfyUI's
+existing loader path. No ComfyUI base files are changed.
+
+## Intended integration
+
+1. Stock **Load CLIP** calls `comfy.sd.load_clip`.
+2. The existing `shared_clip_cache` intercepts that call once.
+3. The Qwen4 dispatcher probes the safetensors **header, not tensor bytes**.
+   Unknown models go straight to ComfyUI.
+4. Once inference is implemented, this dispatcher will create a standard
+   `comfy.sd.CLIP` backed by Qwen4 PyTorch, tokenizer and ModelPatcher.
+5. Stock **Generate Text**, the API, and both chat interfaces can then
+   reuse the CLIP model through the shared cache.
+
+The first milestone deliberately **raises a clear "implementation pending"
+error** when attempting to load Qwen4. Returning a dummy CLIP before
+implementing the model would only move the failure into Generate Text.
+
+## Inspect a checkpoint without GPU or ComfyUI imports
+
+From the repository directory:
+
+    python -m qwen4.checkpoint /path/to/model.safetensors
+
+The command reads only the safetensors JSON header and an optional adjacent
+`config.json`. It reports evidence, number of layers, hidden dimensions and
+the available MoE, PLE, sparse, vision and MTP indicators.
+
+For a distributed checkpoint, pass **all** shards for analysis:
+
+    python -m qwen4.checkpoint /path/to/model-*.safetensors
+
+The stock single `Load CLIP` node does not automatically assemble a
+Hugging Face `model.safetensors.index.json`. For normal node loading, use
+a consolidated ComfyUI checkpoint (such as the planned W3A8 conversion).
+Multi-shard classification is provided for diagnostics and future loaders.
+
+The sidecar is used only when `model_type` is `qwen4_moe` and
+`text_config.model_type` is `qwen4_moe_text`. Filename or config alone
+never triggers interception.
+
+## Detection markers
+
+The signature requires BOTH HyperConnection paths (attention and MLP),
+a MoE router/expert weight, AND one of DeltaNet, QSA or PLE.
+Qwen3.8 also has DeltaNet but lacks this combination.
+
+Official Qwen4-35B-A3B examples:
+
+- `model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight`
+- `model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight`
+- `model.language_model.layers.0.linear_attn.A_log`
+- `model.language_model.layers.0.mlp.experts.gate_up_proj`
+- `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight`
+- `model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight`
+
+Tensor names must be preserved through conversion for this probe.
+Compressed expert `*.qweight` patterns are recognized if the distinct
+HyperConnection and routing signatures remain.
+W3A8 matrix operations are not tested or implemented by this milestone.
+
+## Milestones
+
+- [x] `qwen4-dev` isolated from `main`
+- [x] Inspect safetensors header without loading any tensor data
+- [x] Infer model signature and safely read compatible sidecar settings
+- [x] Register optional custom loader with the existing single CLIP hook
+- [x] Do not intercept other architectures or disturb shared caching
+- [x] Raise an explicit pending-inference exception for recognized Qwen4
+- [x] Detection, sharding and loader-cache regression tests
+- [ ] Implement native PyTorch Qwen4 MoE, PLE, QSA, HyperConnections
+- [ ] Build tokenizer and token-ID-aware prefill/decode/cache
+- [ ] Construct a genuine ComfyUI CLIP and ModelPatcher
+- [ ] Verify standard Load CLIP → Generate Text
+- [ ] Test converted W3A8 checkpoints and offloading
+- [ ] Integrate correct Qwen4 chat formatting, vision and MTP
+- [ ] Compare numerical output to Transformers reference on real hardware
+
+## Reference
+
+- [Official config](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json)
+- [Official safetensors index](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/model.safetensors.index.json)
+- [Transformers Qwen4-Exp PyTorch architecture](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_exp/modular_qwen4_exp.py)
+- [Transformers Qwen4-MoE model](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
+- [ComfyUI native Qwen3.5 conventions](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/text_encoders/qwen35.py)
