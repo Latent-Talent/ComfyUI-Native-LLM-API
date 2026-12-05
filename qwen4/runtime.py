@@ -665,8 +665,13 @@ class Qwen4TextEncoder(nn.Module):
         if mode == "resident":
             yield cache
             return
+        if mode == "preallocated":
+            from .resident_cache import preallocated_cache
+            with preallocated_cache(cache, config, capacity) as managed:
+                yield managed
+            return
         if mode != "paged":
-            raise ValueError("QWEN4_CACHE_MODE must be resident or paged")
+            raise ValueError("Qwen4 cache mode must be resident, preallocated or paged")
         ref = self.options.get("qwen4_patcher")
         patcher = ref() if ref is not None else None
         if patcher is None or not patcher.is_dynamic() or device.type != "cuda":
