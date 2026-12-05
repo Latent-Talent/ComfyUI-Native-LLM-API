@@ -280,6 +280,7 @@ class Qwen4Tokenizer:
     def __init__(self, reader, manifest, config_json=None):
         self.media_config = config_json
         self.media_processor = None
+        self.media_path = None
         from tokenizers import Tokenizer
         from transformers import PreTrainedTokenizerFast
         import json
@@ -308,7 +309,7 @@ class Qwen4Tokenizer:
             if self.media_config is None or not self.media_config.get("vision_config"):
                 raise ValueError("Qwen4 checkpoint is missing vision configuration")
             if self.media_processor is None:
-                self.media_processor = load_processor()
+                self.media_processor = load_processor(self.media_path, self.backend)
             return prepare_media(self.media_processor, self.media_config, text, kwargs, return_word_ids)
         if kwargs.get("skip_template"):
             ids = self.backend.encode(text, add_special_tokens=False)
@@ -497,6 +498,7 @@ def build_clip(path, arguments):
         config = refs.config.from_dict(config_json["text_config"])
         config._attn_implementation = "eager"
         tokenizer = Qwen4Tokenizer(reader, manifest, config_json)
+        tokenizer.media_path = path
         # Instantiate only shape placeholders, never allocate full BF16 weights.
         with torch.device("meta"):
             model = refs.model(config)
