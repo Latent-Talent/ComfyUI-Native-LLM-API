@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from .bundle import CONFIG_META, read_manifest, read_asset, expert_group_state_dict
+from .streaming_compat import get_token_reporter
 from .memory import CPUEmbeddingTable, ShardedCPUEmbedding
 
 LOG = logging.getLogger("native_llm_api.qwen4.runtime")
@@ -250,6 +251,31 @@ class WeightReader:
                 setattr(module, name, value)
 
 
+def nonempty_media_inputs(inputs):
+    """Find actual media, not empty optional containers passed by TextGenerateV2.
+
+    ComfyUI's Generate Text passes images/videos/audios as empty lists when
+    disconnected; media tensors or nonempty collections must still be rejected
+    until the actual Qwen4 visual/audio encoder is implemented.
+    """
+    active = []
+    for name in ("image", "images", "video", "videos", "audio", "audios"):
+        value = inputs.get(name)
+        if value is None:
+            continue
+        if isinstance(value, (dict, list, tuple, str, bytes)):
+            present = len(value) > 0
+        elif isinstance(value, torch.Tensor):
+            present = value.numel() > 0
+        else:
+            # Unknown non-None objects are treated as real media; do not
+            # silently drop unsupported input types or model information.
+            present = True
+        if present:
+            active.append(name)
+    return active
+
+
 class Qwen4Tokenizer:
     """Use embedded official compatibility tokenizer and template; no remote code."""
     def __init__(self, reader, manifest):
@@ -273,9 +299,14 @@ class Qwen4Tokenizer:
         self.backend.chat_template = template
 
     def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
-        if any(kwargs.get(k) is not None and (not isinstance(kwargs[k], (list, tuple, dict)) or len(kwargs[k]))
-               for k in ("image", "images", "video", "videos", "audio", "audios")):
-            raise NotImplementedError("Qwen4 text runtime: image/video/audio input is not implemented")
+        active_media = nonempty_media_inputs(kwargs)
+        if active_media:
+            raise NotImplementedError(
+                "Qwen4 currently supports text-only generation. Connected "
+                "media inputs: " + ", ".join(active_media) +
+                ". Disconnect the listed image/video/audio inputs or select "
+                "a model with implemented multimodal support."
+            )
         if kwargs.get("skip_template"):
             ids = self.backend.encode(text, add_special_tokens=False)
         else:
@@ -367,7 +398,7 @@ class TextRuntime(nn.Module):
                  top_p=.95, min_p=0., repetition_penalty=1., seed=None,
                  presence_penalty=0., mtp=True):
         import comfy.model_management as mm
-        from comfy.text_encoders.token_stream import report_generated_tokens
+        report_generated_tokens = get_token_reporter()
         device = torch.device(self.options["execution_device"])
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
