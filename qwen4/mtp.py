@@ -61,7 +61,7 @@ class MTPSource:
     def __init__(self, path, config, refs, dtype):
         self.path, self.config, self.refs, self.dtype = path, config, refs, dtype
 
-    def build(self, device, dynamic=False, page_size=None, execution="auto", attention="eager", layer_prefetch=False):
+    def build(self, device, dynamic=False, page_size=None, execution="auto", attention="eager", layer_prefetch=False, hyper_fusion=False):
         from safetensors import safe_open
         import comfy.ops
         from .bundle import read_manifest
@@ -108,6 +108,9 @@ class MTPSource:
         for module in draft.modules():
             if isinstance(module, RoutedExperts):
                 module.execution = execution
+        if hyper_fusion:
+            from .hyper import install_hyper
+            install_hyper(draft)
         if attention == "sparse":
             from .qsa import install_sparse_attention
             install_sparse_attention(draft)
