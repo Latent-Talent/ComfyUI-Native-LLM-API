@@ -779,7 +779,8 @@ class Qwen4TextEncoder(nn.Module):
                             return sample_token(scores, seen, gen, do_sample, temperature, top_k,
                                                 top_p, min_p, repetition_penalty, presence_penalty)
                         generated = run_mtp(self, draft, history, max_length, device, sample,
-                                            report_generated_tokens, mm.throw_exception_if_processing_interrupted)
+                                            report_generated_tokens, mm.throw_exception_if_processing_interrupted,
+                                            adaptive=mode == "auto")
                         if state is not None:
                             state.metadata["qwen4_checkpoint"] = self.identity
                             state.metadata["qwen4_ids"] = history + generated
