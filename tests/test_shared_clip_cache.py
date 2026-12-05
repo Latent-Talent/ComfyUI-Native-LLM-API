@@ -197,6 +197,52 @@ class TestSharedCLIPCache(unittest.TestCase):
         self.assertTrue(status["installed"])
         self.assertNotIn(str(self.ckpt), str(status))
 
+    def test_optional_native_loader_runs_only_on_first_cache_miss(self):
+        called = []
+        def optional_loader(args):
+            called.append(tuple(args["ckpt_paths"]))
+            return FakeClip(object())
+        self.cache.register_custom_loader(optional_loader)
+        a = self.clip()
+        b = self.clip()
+        self.assertEqual(len(called), 1)
+        self.assertEqual(self.load_count, 0)
+        self.assertIs(a.cond_stage_model, b.cond_stage_model)
+        self.assertTrue(self.cache.stats()["installed"])
+
+    def test_optional_loader_returns_none_and_standard_load_still_works(self):
+        calls = []
+        def qwen4_only(args):
+            calls.append(args["ckpt_paths"])
+            return None
+        self.cache.register_custom_loader(qwen4_only)
+        ordinary = self.clip()
+        subsequent = self.clip()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.load_count, 1)
+        self.assertIs(ordinary.cond_stage_model, subsequent.cond_stage_model)
+
+    def test_optional_loader_propagates_errors_without_caching_failure(self):
+        def failing_loader(args):
+            raise RuntimeError("Qwen4 detected; implementation pending")
+        self.cache.register_custom_loader(failing_loader)
+        with self.assertRaisesRegex(RuntimeError, "Qwen4 detected"):
+            self.clip()
+        self.assertEqual(self.load_count, 0)
+        self.assertFalse(self.cache.stats()["hot_clip_retained"])
+
+    def test_optional_loader_validates_callable_and_does_not_double_register(self):
+        def first(args):
+            return None
+        def second(args):
+            return None
+        self.cache.register_custom_loader(first)
+        self.cache.register_custom_loader(first)
+        with self.assertRaisesRegex(TypeError, "callable"):
+            self.cache.register_custom_loader(None)
+        with self.assertRaisesRegex(RuntimeError, "already registered"):
+            self.cache.register_custom_loader(second)
+
     def test_comfyui_api_uses_standard_loader_for_sharing(self):
         source = (ROOT / "api.py").read_text()
         startup = (ROOT / "__init__.py").read_text()
