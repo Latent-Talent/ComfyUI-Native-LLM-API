@@ -27,13 +27,13 @@ class Qwen4W3A8Converter:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
-            "source_directory": ("STRING", {"default": "Qwen4-35B-A3B-Uncensored"}),
-            "output_filename": ("STRING", {"default": "Qwen4-35B-A3B-Uncensored-W3A8.safetensors"}),
-            "int8_embeddings": ("BOOLEAN", {"default": True}),
-            "mtp_w4a8": ("BOOLEAN", {"default": False}),
-            "max_error_pct": ("FLOAT", {"default": 20.0, "min": 0.1, "max": 100.0, "step": 0.5}),
-            "dry_run": ("BOOLEAN", {"default": False}),
-            "restart_partial": ("BOOLEAN", {"default": False}),
+            "source_directory": ("STRING", {"default": "Qwen4-35B-A3B-Uncensored", "tooltip": "Original Hugging Face model folder containing config.json, the safetensors index, and all weight shards. Relative to ComfyUI/models/LLM, or an absolute path. Source files are never modified."}),
+            "output_filename": ("STRING", {"default": "Qwen4-35B-A3B-Uncensored-W3A8.safetensors", "tooltip": "Name of the single self-contained checkpoint saved in ComfyUI/models/LLM. The .safetensors extension is added if omitted. Existing files are never overwritten."}),
+            "int8_embeddings": ("BOOLEAN", {"default": True, "tooltip": "Quantize token embeddings and PLE n-gram tables to rowwise INT8 to reduce disk and memory usage. Disable to keep their original precision. Vision and MTP weights are not affected."}),
+            "mtp_w4a8": ("BOOLEAN", {"default": False, "tooltip": "Optionally quantize only MTP routed experts to W4A8 ConvRot, with INT8 or original-precision fallback. Off preserves all MTP weights exactly and is recommended for initial testing. Speculative decoding quality is not yet validated."}),
+            "max_error_pct": ("FLOAT", {"default": 20.0, "min": 0.1, "max": 100.0, "step": 0.5, "tooltip": "Maximum relative L2 weight reconstruction error (%) for W3A8 experts. Experts above this limit fall back individually to W4A8 (at most 10%), INT8 (at most 2%), then original precision. Lower values may increase checkpoint size. This is not a measure of generation quality."}),
+            "dry_run": ("BOOLEAN", {"default": False, "tooltip": "Inspect source headers and required assets and estimate output size. Does not unload models, quantize weights, write files, or discard partial conversions. The estimate excludes higher-precision fallbacks and some overhead."}),
+            "restart_partial": ("BOOLEAN", {"default": False, "tooltip": "Off automatically resumes an interrupted conversion using identical source, settings and compatible software. Turn on only to discard the existing unfinished conversion for this output filename and start over. Never deletes the original model or a completed checkpoint."}),
         }}
 
     RETURN_TYPES = ("STRING",)
@@ -41,6 +41,7 @@ class Qwen4W3A8Converter:
     FUNCTION = "run"
     CATEGORY = "Native LLM API/Qwen4"
     OUTPUT_NODE = True
+    DESCRIPTION = "Convert an original Qwen4 Hugging Face checkpoint into a single mixed-precision W3A8 safetensors file. Unloads ComfyUI models before conversion, supports automatic resume, and preserves vision and MTP by default."
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):

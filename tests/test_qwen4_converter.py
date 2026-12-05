@@ -95,6 +95,14 @@ class ConverterTests(unittest.TestCase):
                 f.seek(offset)
                 self.assertEqual(f.read(), payload)
 
+    def test_converter_settings_have_tooltips(self):
+        from qwen4.converter_node import Qwen4W3A8Converter
+        fields = Qwen4W3A8Converter.INPUT_TYPES()["required"]
+        for name, (_, options) in fields.items():
+            with self.subTest(setting=name):
+                self.assertTrue(options.get("tooltip", "").strip())
+        self.assertIn("discard", fields["restart_partial"][1]["tooltip"])
+
     def test_node_paths(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "LLM"
