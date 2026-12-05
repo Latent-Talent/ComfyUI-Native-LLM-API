@@ -61,7 +61,7 @@ class MTPSource:
     def __init__(self, path, config, refs, dtype):
         self.path, self.config, self.refs, self.dtype = path, config, refs, dtype
 
-    def build(self, device, dynamic=False, page_size=None, execution="auto"):
+    def build(self, device, dynamic=False, page_size=None, execution="auto", attention="eager", layer_prefetch=False):
         from safetensors import safe_open
         import comfy.ops
         from .bundle import read_manifest
@@ -76,7 +76,7 @@ class MTPSource:
         cfg.number_of_conv_states = 1
         cfg.num_mtp_layers = None
         cfg.mtp_layer_types = None
-        cfg._attn_implementation = "eager"
+        cfg._attn_implementation = attention
         with safe_open(str(self.path), framework="pt", device="cpu") as reader:
             keys = [k for k in reader.keys() if k.startswith("mtp.")]
             if not keys:
@@ -108,6 +108,9 @@ class MTPSource:
         for module in draft.modules():
             if isinstance(module, RoutedExperts):
                 module.execution = execution
+        if layer_prefetch:
+            from .prefetch import install_prefetch
+            install_prefetch(draft.layers)
         return draft.eval()
 
 
@@ -169,13 +172,17 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             return draft(wide, model.embed_tokens(tokens), draft_cache, readout=readout)
 
         started = clock()
+        target_prefill = draft_prefill = 0.0
         with use_quantized_matmul(draft, device), capture_wide(model) as captured:
             last = None
             chunk_size = runtime.prefill_chunk_size
             for start in range(0, len(history), chunk_size):
                 interrupt()
                 chunk = history[start:start+chunk_size]
+                t0 = clock()
                 out = target(chunk)
+                t1 = clock()
+                target_prefill += t1 - t0
                 wide = captured[0]
                 if last is None:
                     if len(chunk) > 1:
@@ -183,10 +190,12 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                 else:
                     advance(torch.cat((last, wide[:, :-1]), dim=1), ids(chunk))
                 last = wide[:, -1:].clone()
+                draft_prefill += clock() - t1
             logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
             log_cache_storage("MTP target prefill", cache)
             log_cache_storage("MTP draft prefill", draft_cache)
+            LOG.info("Qwen4 MTP prefill breakdown: target %.3fs; draft %.3fs", target_prefill, draft_prefill)
             LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), decode_started - started,
                      len(history) / max(decode_started - started, 1e-9))
@@ -228,6 +237,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                              100 * accepted_count / proposed_count,
                              len(generated) / max(perf_counter() - decode_started, 1e-9))
         elapsed = clock() - decode_started
+        from .runtime import report_experts
+        report_experts(runtime)
+        report_experts(draft)
         log_cache_storage('MTP target final', cache)
         log_cache_storage('MTP draft final', draft_cache)
         LOG.info("Qwen4 MTP complete: %d tokens in %.3fs (%.2f tokens/s), accepted=%d/%d",
