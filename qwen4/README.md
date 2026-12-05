@@ -198,3 +198,33 @@ References:
 **Qwen4 inference remains unimplemented.** Vision and MTP are preserved
 by default; working image/video and speculative decoding require runtime
 implementation and validation.
+
+
+## Low-VRAM conversion and runtime foundations
+
+New nodes default to int8_embeddings=true, mtp_w4a8=true and
+int8_output_head=true. Existing workflow values are not forcibly changed;
+missing optional arguments preserve the earlier behavior. CLI opts into these
+with --int8-embeddings --mtp-w4a8 --int8-output-head. Only an explicitly
+untied, eligible language-model head is quantized (INT8 ConvRot); its output
+rows are processed in bounded chunks. A failed INT8 error check preserves
+the original head. All vision and non-expert MTP weights remain original.
+For a quality-first comparison disable MTP/output-head quantization.
+
+Dry run reports a proposed 18 GiB GPU weight budget and separate estimates
+for CPU PLE/token tables, core text weights, MTP and on-demand vision. Actual
+packed weight byte counts after fallbacks are recorded in memory_plan in the
+embedded manifest. These are weight-only estimates, not actual GPU allocations
+or a guarantee of fit: cache, scratch, allocator and unrelated GPU usage are
+not included.
+
+qwen4.memory.CPUEmbeddingTable provides CPU/mmap-backed original or rowwise
+INT8 embedding lookup, dequantizing and transferring only selected rows in
+bounded chunks. ShardedCPUEmbedding routes contiguous global IDs to explicit
+ordered shards. They are deliberately not nn.Modules so model.to(cuda) cannot
+implicitly move their tables. The actual Qwen4 n-gram hashing and ID layout
+must come from the native architecture, not be inferred from shard filenames.
+These building blocks are not yet wired into a working inference engine.
+Vision lazy loading, selective packed-expert offloading and INT8 KV caching
+remain runtime tasks. No claimed VRAM reduction is measured until inference
+is implemented and benchmarked.

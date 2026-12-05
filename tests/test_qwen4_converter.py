@@ -95,6 +95,11 @@ class ConverterTests(unittest.TestCase):
                 f.seek(offset)
                 self.assertEqual(f.read(), payload)
 
+    def test_output_head_opt_in(self):
+        self.assertEqual(classify("lm_head.weight", (248320, 2048), "BF16"), "copy")
+        self.assertEqual(classify("lm_head.weight", (248320, 2048), "BF16", True, True, True), "head-int8")
+        self.assertEqual(classify("mtp.lm_head.weight", (248320, 2048), "BF16", True, True, True), "copy")
+
     def test_converter_settings_have_tooltips(self):
         from qwen4.converter_node import Qwen4W3A8Converter
         fields = Qwen4W3A8Converter.INPUT_TYPES()["required"]

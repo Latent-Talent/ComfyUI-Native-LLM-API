@@ -22,6 +22,7 @@ import tempfile
 from .checkpoint import probe
 from .bundle import PREFIX, asset_files, write_bundle, read_manifest, read_asset
 from .resume import destination_lock, stage_path, save_journal, load_journal, fingerprint, sync_directory
+from .memory import HEAD, component, placement_report, format_placement, exact_component_sizes
 
 FORMAT = "qwen4-comfy-w3a8-v2"
 MTP_CORE = re.compile(r"^(?:(?:model\.)?(?:language_model\.)?)mtp\.layers\.\d+\.")
@@ -40,12 +41,15 @@ DTYPE_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "I16": 2, "U16": 2,
 MAX_HEADER = 64 * 1024 * 1024
 
 
-def classify(name, shape, dtype, int8_embeddings=False, mtp_w4a8=False):
+def classify(name, shape, dtype, int8_embeddings=False, mtp_w4a8=False, int8_output_head=False):
     """Default-deny: only explicit main-language projections are quantized."""
     if dtype not in FLOATS:
         return "copy"
     if int8_embeddings and len(shape) == 2 and EMBED.fullmatch(name):
         return "embedding-int8"
+    if (int8_output_head and HEAD.fullmatch(name) and len(shape) == 2
+            and shape[0] >= 64 and shape[1] > 0 and shape[1] % 16 == 0):
+        return "head-int8"
     m = CORE.match(name)
     mtp = MTP_CORE.match(name) if mtp_w4a8 else None
     if not m and not mtp:
@@ -87,13 +91,19 @@ def read_header(path):
     return 8 + size, header
 
 
-def source_plan(src, int8_embeddings=False, mtp_w4a8=False):
+def source_plan(src, int8_embeddings=False, mtp_w4a8=False, int8_output_head=False):
     asset_files(src)
     config = json.loads((src / "config.json").read_text("utf-8"))
     if config.get("model_type") != "qwen4_moe":
         raise ValueError("Expected a Qwen4 MoE HF checkpoint")
     if config.get("quantization_config"):
         raise ValueError("Source is already quantized; use the original BF16 checkpoint")
+    # Tied/unknown output heads are deliberately not converted separately.
+    text_config = config.get("text_config", {})
+    if int8_output_head and (text_config.get("tie_word_embeddings", config.get("tie_word_embeddings")) is not False
+                             or config.get("tie_word_embeddings") is True):
+        print("Keeping output head original: config does not explicitly establish untied weights", flush=True)
+        int8_output_head = False
     index = json.loads((src / "model.safetensors.index.json").read_text("utf-8"))
     weight_map = index["weight_map"]
     if not weight_map:
@@ -113,7 +123,7 @@ def source_plan(src, int8_embeddings=False, mtp_w4a8=False):
             if name in seen or weight_map.get(name) != filename:
                 raise ValueError(f"Duplicate or inconsistent HF index tensor: {name}")
             seen.add(name)
-            mode = classify(name, meta["shape"], meta["dtype"], int8_embeddings, mtp_w4a8)
+            mode = classify(name, meta["shape"], meta["dtype"], int8_embeddings, mtp_w4a8, int8_output_head)
             records.append((path, base, name, meta, mode))
     if seen != set(weight_map):
         raise ValueError("HF index contains missing tensors")
@@ -341,11 +351,12 @@ def native_bank_prefix(name, label=None):
     return base if label is None else base + ".qwen4_groups." + label
 
 
-def estimate_plan(records):
+def estimate_plan(records, weight_budget_gib=18.0):
     """Weight payload estimate excluding assets and headers, before fallbacks."""
     estimated = upper = 0
     counts = Counter()
-    for _, _, _, meta, mode in records:
+    components = Counter()
+    for _, _, name, meta, mode in records:
         a, b = meta["data_offsets"]
         original = b - a
         upper += original
@@ -354,14 +365,16 @@ def estimate_plan(records):
         if mode.startswith("expert-"):
             e, n, k = s
             bits = 3 if mode == "expert-w3a8" else 4
-            estimated += e * n * (k * bits // 8 + k // 16 + 4) + (2 ** bits) * 4
-        elif mode in ("linear-int8", "embedding-int8"):
+            size = e * n * (k * bits // 8 + k // 16 + 4) + (2 ** bits) * 4
+        elif mode in ("linear-int8", "embedding-int8", "head-int8"):
             n, k = s
-            estimated += n * (k + 4)
+            size = n * (k + 4)
         else:
-            estimated += original
+            size = original
+        estimated += size
+        components[component(name)] += size
     return {"counts": dict(sorted(counts.items())), "estimated_bytes": estimated,
-            "original_bytes": upper}
+            "original_bytes": upper, "placement": placement_report(components, weight_budget_gib)}
 
 
 def quantize_bank(reader, name, meta, mode, device, max_error, interrupt=None):
@@ -479,11 +492,35 @@ def validate_bank(record, header):
         raise ValueError("Expert coverage is incomplete or contains duplicates")
 
 
+def quantize_head(reader, name, shape, device, interrupt=None):
+    """Use the existing INT8 ConvRot recipe in bounded output-row chunks."""
+    import torch
+    n, k = shape
+    rows = max(1, min(8192, (8 << 20) // k))
+    source = reader.get_slice(name)
+    chunks = []
+    scales = []
+    se = sw = 0.0
+    for start in range(0, n, rows):
+        if interrupt:
+            interrupt()
+        w = source[start:start + rows]
+        parts, cfg, err = quantize_int8(w, device)
+        norm_sq = w.float().square().sum(dtype=torch.float64).item()
+        se += (err / 100) ** 2 * norm_sq
+        sw += norm_sq
+        chunks.append(parts["packed"])
+        scales.append(parts["weight_scale"])
+    return {"packed": torch.cat(chunks), "weight_scale": torch.cat(scales)}, cfg, math.sqrt(se / max(sw, 1e-30)) * 100
+
+
 def quantize_record(reader, name, meta, mode, device, interrupt=None):
     shape = meta["shape"]
     if mode == "embedding-int8":
         parts, err = quantize_embeddings(reader, name, shape, device, interrupt)
         return parts, {"format": "int8_tensorwise"}, err
+    if mode == "head-int8":
+        return quantize_head(reader, name, shape, device, interrupt)
     if mode == "linear-int8":
         return quantize_int8(reader.get_tensor(name), device)
     raise ValueError(f"Unsupported non-bank mode: {mode}")
@@ -598,6 +635,7 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
         except Exception as exc:
             raise RuntimeError(f"Native ComfyUI MoE preflight failed; no output was written: {exc}") from exc
     plan = estimate_plan(records)
+    print("Estimated placement: " + format_placement(plan["placement"]), flush=True)
     import comfy_kitchen
     try:
         kitchen_version = importlib.metadata.version("comfy-kitchen")
@@ -694,6 +732,8 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
         totals = Counter(g["precision"] for b in manifest["expert_banks"].values() for g in b["groups"] for _ in g["expert_indices"])
         manifest["expert_precision_counts"] = dict(totals)
         print(f"Expert matrices by precision: {dict(totals)}", flush=True)
+        manifest["memory_plan"] = placement_report(exact_component_sizes(records, manifest, writer.header))
+        print("Actual checkpoint placement estimate: " + format_placement(manifest["memory_plan"]), flush=True)
         assets = write_bundle(writer, src, manifest)
         writer.finish()
         if progress:
@@ -750,6 +790,7 @@ def main(argv=None):
     parser.add_argument("--int8-embeddings", action="store_true",
                         help="opt-in rowwise INT8 PLE/token embeddings; requires future runtime support")
     parser.add_argument("--mtp-w4a8", action="store_true", help="opt-in W4A8 for MTP experts only")
+    parser.add_argument("--int8-output-head", action="store_true", help="INT8 ConvRot for an explicitly untied output head")
     parser.add_argument("--restart-partial", action="store_true", help="discard any partial conversion for this destination")
     parser.add_argument("--require-native", action="store_true", help="exercise installed ComfyUI native MoE loader first (ComfyUI must be on PYTHONPATH)")
     parser.add_argument("--max-error", type=float, default=20.0,
@@ -761,7 +802,7 @@ def main(argv=None):
         parser.error("Destination must be a .safetensors file outside the source directory")
     if not math.isfinite(args.max_error) or args.max_error <= 0:
         parser.error("--max-error must be positive and finite")
-    records = source_plan(src, args.int8_embeddings, args.mtp_w4a8)
+    records = source_plan(src, args.int8_embeddings, args.mtp_w4a8, args.int8_output_head)
     counts = Counter(r[-1] for r in records)
     sizes = Counter()
     for _, _, _, meta, mode in records:
@@ -771,6 +812,7 @@ def main(argv=None):
         print(f"{mode:16s} {count:5d} tensors {sizes[mode] / 1e9:8.2f} GB input")
     estimate = estimate_plan(records)
     print(f"Estimated weight payload: {estimate['estimated_bytes'] / 1e9:.2f} GB (fallbacks may increase it)")
+    print("Estimated placement: " + format_placement(estimate["placement"]))
     print(f"Destination: {dst}")
     if not args.dry_run:
         convert(src, dst, records, args.device, args.max_error, require_native=args.require_native, restart_partial=args.restart_partial)
