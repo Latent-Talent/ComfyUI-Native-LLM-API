@@ -141,8 +141,16 @@ def verify_pair(cache, forward, first, proposed, sample_next):
     return actual, accepted, out
 
 
+def should_disable_mtp(baseline_seconds, baseline_tokens, spec_seconds, spec_tokens, accepted, proposed):
+    if min(baseline_tokens, spec_tokens, proposed) <= 0:
+        return False
+    baseline = baseline_seconds / baseline_tokens
+    speculative = spec_seconds / spec_tokens
+    return speculative > baseline * 1.10 or accepted / proposed < 0.20
+
+
 @torch.no_grad()
-def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt):
+def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt, adaptive=False):
     """One-token deterministic proposal; target sampling remains authoritative.
 
     At the start of each iteration the target has processed every emitted
@@ -203,6 +211,16 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                      len(history), decode_started - started,
                      len(history) / max(decode_started - started, 1e-9))
             pending = sample(logits, history)
+            # Auto mode measures ordinary target decode before trying MTP.
+            # Prime the draft cache with the real shifted target residuals
+            # during the baseline; the target cache never needs to restart.
+            tune = adaptive and max_length >= 96
+            baseline_seconds = 0.0
+            baseline_tokens = 0
+            spec_started = None
+            spec_tokens = 0
+            spec_accepted = 0
+            disabled = False
             while len(generated) < max_length:
                 interrupt()
                 if pending in runtime.stop_ids:
@@ -211,6 +229,26 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                 report(generated)
                 if len(generated) >= max_length:
                     break
+                if disabled or (tune and len(generated) <= 8):
+                    t0 = clock() if not disabled else None
+                    out = target([pending])
+                    logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
+                    next_token = sample(logits, history + generated)
+                    if not disabled:
+                        elapsed = clock() - t0
+                        if len(generated) > 2:
+                            baseline_seconds += elapsed
+                            baseline_tokens += 1
+                        advance(last, ids([pending]))
+                        last = captured[0][:,-1:].clone()
+                        if len(generated) == 8:
+                            LOG.info("Qwen4 MTP auto target baseline: %.2f tokens/s",
+                                     baseline_tokens / max(baseline_seconds, 1e-9))
+                    elif len(generated) % 32 == 0:
+                        LOG.info("Qwen4 MTP auto ordinary decode: %d tokens, %.2f tokens/s",
+                                 len(generated), len(generated) / max(perf_counter()-decode_started,1e-9))
+                    pending = next_token
+                    continue
                 draft_hidden = advance(last, ids([pending]), readout=True)
                 proposal = int(runtime.lm_head(draft_hidden[:, -1, :])[0].argmax().item())
                 actual, accepted, out = verify_pair(
@@ -234,6 +272,19 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                 else:
                     last = wide[:, :1].clone()
                     pending = actual
+                if tune and proposed_count == 4:
+                    # Exclude initial GEMV compilation and per-bank checks.
+                    spec_started = clock()
+                    spec_tokens = len(generated)
+                    spec_accepted = accepted_count
+                elif tune and proposed_count == 20 and spec_started is not None:
+                    elapsed = clock()-spec_started
+                    emitted = len(generated)-spec_tokens
+                    disabled = should_disable_mtp(baseline_seconds, baseline_tokens, elapsed,
+                                                  emitted, accepted_count-spec_accepted,16)
+                    LOG.info("Qwen4 MTP auto: measured speculative %.2f vs ordinary %.2f tokens/s; %s",
+                             emitted/max(elapsed,1e-9), baseline_tokens/max(baseline_seconds,1e-9),
+                             "switching to ordinary decode" if disabled else "retaining MTP")
                 if proposed_count % 16 == 0:
                     LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
                              len(generated), accepted_count, proposed_count,
