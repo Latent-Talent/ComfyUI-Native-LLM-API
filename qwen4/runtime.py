@@ -492,7 +492,7 @@ def sample_token(logits, history, generator, do_sample, temperature, top_k, top_
 
 class Qwen4TextEncoder(nn.Module):
     """ComfyUI cond_stage_model backed by the upstream text architecture."""
-    def __init__(self, model, head, refs, config, dtype, stop_ids, identity, mode="full"):
+    def __init__(self, model, head, refs, config, dtype, stop_ids, identity, mode="full", settings=None):
         super().__init__()
         self.transformer = model
         self.lm_head = head
@@ -506,6 +506,12 @@ class Qwen4TextEncoder(nn.Module):
         self.vision_source = None
         self.mtp_source = None
         self.vram_mode = mode
+        settings = settings or {}
+        self.cache_mode = settings.get("cache_mode", os.environ.get("QWEN4_CACHE_MODE", "resident")).lower()
+        self.expert_page_size = expert_chunk_size(mode, settings.get("expert_page_size"))
+        self.profile_decode = settings.get("profile_decode", os.environ.get("QWEN4_PROFILE_DECODE") == "1")
+        self.prefill_chunk_size = int(settings.get("prefill_chunk_size", 256))
+        self.mtp_override = settings.get("mtp_override", "node")
         self.disable_offload = mode != "dynamic"
         self.host_embedding_bytes = embedding_backing_bytes(model)
         self.generation_lock = threading.RLock()
@@ -534,7 +540,7 @@ class Qwen4TextEncoder(nn.Module):
     @contextmanager
     def cache_context(self, config, capacity, device, layers, cache=None):
         cache = self.refs.cache(config=config) if cache is None else cache
-        mode = os.environ.get("QWEN4_CACHE_MODE", "resident").lower()
+        mode = self.cache_mode
         if mode == "resident":
             yield cache
             return
@@ -594,14 +600,16 @@ class Qwen4TextEncoder(nn.Module):
         scratch = self.memory_estimation_function(tokens, device, max_length,
                                                    speculative=mtp not in (False, None, "off")
                                                    and media is None and self.mtp_source is not None)
-        LOG.info("Qwen4 generation: prompt_tokens=%d max_new_tokens=%d media=%s device=%s residency=%s scratch=%.2f GiB",
+        LOG.info("Qwen4 generation: prompt_tokens=%d max_new_tokens=%d media=%s device=%s residency=%s scratch=%.2f GiB cache=%s expert_page=%s prefill_chunk=%d mtp=%s profile=%s",
                  len(history), max_length, media is not None, device,
-                 "dynamic" if dynamic else "full", scratch / (1 << 30))
+                 "dynamic" if dynamic else "full", scratch / (1 << 30),
+                 self.cache_mode, self.expert_page_size or "whole", self.prefill_chunk_size,
+                 mtp, self.profile_decode)
         if mtp not in (False, None, "off"):
             mode = "auto" if mtp is True else str(mtp)
             if media is not None:
                 LOG.info("Qwen4 MTP: multimodal requests currently use ordinary decoding")
-            elif os.environ.get("QWEN4_PROFILE_DECODE") == "1":
+            elif self.profile_decode:
                 LOG.info("Qwen4 MTP: disabled for single-token decode profiling")
             elif max_length < 2 or self.mtp_source is None:
                 LOG.info("Qwen4 MTP: head unavailable or request too short; ordinary decoding")
@@ -614,7 +622,8 @@ class Qwen4TextEncoder(nn.Module):
                     try:
                         if not callable(getattr(cache, "activate_past_recording", None)):
                             raise RuntimeError("Transformers cache lacks speculative rollback")
-                        candidate = self.mtp_source.build(device, dynamic=dynamic)
+                        candidate = self.mtp_source.build(device, dynamic=dynamic,
+                                                          page_size=self.expert_page_size)
                         draft = auxiliary.enter_context(managed_auxiliary(candidate, patcher, scratch,
                                                                            joint=True))
                     except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
@@ -647,14 +656,15 @@ class Qwen4TextEncoder(nn.Module):
             if media is not None:
                 LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
             # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
-            for start in range(0, len(history), 256):
+            chunk_size = self.prefill_chunk_size
+            for start in range(0, len(history), chunk_size):
                 mm.throw_exception_if_processing_interrupted()
-                x = torch.tensor([history[start:start+256]], dtype=torch.long, device=device)
+                x = torch.tensor([history[start:start+chunk_size]], dtype=torch.long, device=device)
                 if embeds is None:
                     out = self.transformer(input_ids=x, cache=cache, use_cache=True)
                 else:
-                    out = self.transformer(inputs_embeds=embeds[:, start:start+256].to(device),
-                                           ple_input_ids=x, position_ids=pos[:, :, start:start+256],
+                    out = self.transformer(inputs_embeds=embeds[:, start:start+chunk_size].to(device),
+                                           ple_input_ids=x, position_ids=pos[:, :, start:start+chunk_size],
                                            cache=cache, use_cache=True)
                 cache = out.cache
             del embeds, pos
@@ -685,7 +695,7 @@ class Qwen4TextEncoder(nn.Module):
                                                   device=device, dtype=torch.long) + delta.to(device))
                 # One diagnostic token only, outside the regular steady-state
                 # path. Never synchronize per layer unless explicitly requested.
-                if os.environ.get("QWEN4_PROFILE_DECODE") == "1" and len(generated) == 8:
+                if self.profile_decode and len(generated) == 8:
                     with profile_decode_step(self, device):
                         out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
                                                position_ids=decode_position, cache=cache, use_cache=True)
@@ -730,9 +740,15 @@ def build_clip(path, arguments, force_full=False):
     ops = comfy.ops.mixed_precision_ops(compute_dtype=dtype)
     if not hasattr(ops, "MoEExperts"):
         raise RuntimeError("Installed ComfyUI lacks native mixed-precision MoEExperts support")
-    requested = "full" if force_full or arguments.get("disable_dynamic") else options.pop("qwen4_vram_mode", None)
-    mode = select_mode(load_device, ops, requested)
-    page_size = expert_chunk_size(mode)
+    from .loader_settings import resolve_settings
+    requested = options.pop("qwen4_vram_mode", None)
+    explicit = options.pop("qwen4_settings", None)
+    if explicit is not None:
+        requested = explicit["vram_mode"]
+    forced = force_full or arguments.get("disable_dynamic")
+    mode = select_mode(load_device, ops, "full" if forced else requested)
+    settings = resolve_settings(explicit, mode, forced=forced)
+    page_size = expert_chunk_size(mode, settings.get("expert_page_size"))
     with safe_open(str(path), framework="pt", device="cpu") as reader:
         manifest = read_manifest(reader)
         if manifest["format"] != "qwen4-comfy-w3a8-v2":
@@ -773,7 +789,7 @@ def build_clip(path, arguments, force_full=False):
         if mode == "dynamic":
             adapt_text_direct_modules(model)
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
-                                   mode=mode).eval()
+                                   mode=mode, settings=settings).eval()
         if getattr(config, "num_mtp_layers", None) and any(k.startswith("mtp.") for k in weights.keys):
             from .mtp import MTPSource
             runtime.mtp_source = MTPSource(path, config, refs, dtype)
@@ -795,8 +811,10 @@ def build_clip(path, arguments, force_full=False):
             runtime = self.cond_stage_model
             # CLIP clones may share the same runtime/options; serialize generation.
             with runtime.generation_lock:
+                from .loader_settings import override_mtp
+                args, kwargs = override_mtp(args, kwargs, runtime.mtp_override)
                 self._qwen4_max_length = kwargs.get("max_length", args[1] if len(args) > 1 else 256)
-                self._qwen4_speculative = kwargs.get("mtp", args[9] if len(args) > 9 else True) not in (False, None, "off")
+                self._qwen4_speculative = kwargs.get("mtp", args[9] if len(args) > 9 else True) not in (False, None, "off") and not runtime.profile_decode
                 try:
                     return super().generate(tokens, *args, **kwargs)
                 finally:
@@ -827,6 +845,7 @@ def build_clip(path, arguments, force_full=False):
     attach_host_accounting(clip.patcher)
     # Required for native non-dynamic delegates and independently rebuilt clones.
     clip.patcher.cached_patcher_init = (rebuild_text_patcher, (path, dict(arguments)))
-    LOG.info("Qwen4 text encoder: residency=%s expert_page_size=%s CPU embedding backing=%.2f GiB",
-             mode, page_size or "whole bank", runtime.host_embedding_bytes / (1 << 30))
+    LOG.info("Qwen4 text encoder: residency=%s expert_page_size=%s cache=%s mtp=%s prefill_chunk=%d profile=%s CPU embedding backing=%.2f GiB",
+             mode, page_size or "whole bank", runtime.cache_mode, runtime.mtp_override,
+             runtime.prefill_chunk_size, runtime.profile_decode, runtime.host_embedding_bytes / (1 << 30))
     return clip
