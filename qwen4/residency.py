@@ -55,10 +55,10 @@ def select_mode(device, ops, requested=None):
     return mode
 
 
-def expert_chunk_size(mode):
+def expert_chunk_size(mode, requested=None):
     if mode != "dynamic":
         return 0
-    count = int(os.environ.get("QWEN4_EXPERT_PAGE_SIZE", "16"))
+    count = int(os.environ.get("QWEN4_EXPERT_PAGE_SIZE", "16") if requested is None else requested)
     if not 1 <= count <= 256:
         raise ValueError("QWEN4_EXPERT_PAGE_SIZE must be between 1 and 256")
     return count
