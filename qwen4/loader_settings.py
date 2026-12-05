@@ -5,7 +5,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                       expert_execution="auto", ple_convolution="auto", qsa_attention="eager", layer_prefetch=False):
     if vram_mode not in ("auto", "dynamic", "full"):
         raise ValueError("Invalid Qwen4 VRAM mode")
-    if cache_mode not in ("resident", "paged"):
+    if cache_mode not in ("resident", "preallocated", "paged"):
         raise ValueError("Invalid Qwen4 cache mode")
     if vram_mode == "full" and cache_mode == "paged":
         raise ValueError("Paged cache requires dynamic VRAM mode")
