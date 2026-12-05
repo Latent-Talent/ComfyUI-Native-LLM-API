@@ -258,3 +258,20 @@ want subsequent interruptions to resume.
 The v2 checkpoint loads through stock CLIPLoader into an actual ComfyUI CLIP/ModelPatcher. The installed official Transformers Qwen4-MoE PyTorch classes supply HyperConnections, QSA, DeltaNet, PLE hashing and DynamicCache. No Transformers pipeline, from_pretrained, accelerate device map, remote Python execution or separate server is used. ComfyUI mixed_precision_ops handles linears and MoEExperts with per-group original-ID routing. PLE/token embeddings stay on CPU; only selected rows are moved. The loader fails closed on missing or extra text tensors and shape mismatches. It uses embedded tokenizer-compat assets. Full GPU text residency is required in this first runtime; partial offload is not implemented. Vision, MTP, diffusion conditioning and persistent GPU cache snapshots are not implemented. Stock Generate Text uses ordinary autoregressive decoding, seeded sampling and token streaming. ModelState continuation is explicitly unsupported until correct chat history formatting and cache reuse are implemented. Requires an installed official Transformers build that exposes transformers.models.qwen4_moe and its DynamicCache API. Existing v2 files do not need conversion again. No full-checkpoint inference has been run by CI.
 
 A CPU reference parity CI job on qwen4-dev installs the official Transformers source at commit 08641c5b43aff7e606734299c606e3a62171bc5f and exercises a tiny Qwen4 model with sharded PLE, mixed routing groups, prefill and recurrent decode. This does not test CUDA/ComfyUI quantized kernels.
+
+## Qwen4 Generate Text compatibility (experimental)
+
+The native runtime currently supports **text input only**. The standard and
+LatentTalentEnhancedGenerateText nodes may expose optional image, video and
+audio sockets. Empty/disconnected sockets (including named None entries in
+Autogrow dictionaries) are ignored. If actual media is connected, the loader
+reports which inputs are present and refuses inference rather than silently
+discarding the media. To test text generation, disconnect all media inputs.
+
+Some ComfyUI builds lack `comfy.text_encoders.token_stream`. Qwen4 now uses
+that progress reporter when available, checks legacy `llama` exports, and
+falls back to **no incremental text preview** when neither exists. The final
+text generation output still returns normally. Other missing dependencies
+continue to raise actual errors, rather than being suppressed.
+
+These compatibility changes do not enable Qwen4 vision, audio, or MTP.
