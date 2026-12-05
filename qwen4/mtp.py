@@ -143,87 +143,88 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     """
     from comfy.ops import use_quantized_matmul
     from .residency import log_cache_storage
-    cache = runtime.refs.cache(config=runtime.config)
-    draft_cache = runtime.refs.cache(config=draft.config)
-    if not callable(getattr(cache, "activate_past_recording", None)):
-        raise RuntimeError("Qwen4 MTP requires rollback-capable Transformers DynamicCache")
-    model = runtime.transformer
-    generated = []
-    proposed_count = accepted_count = 0
-    def clock():
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        return perf_counter()
-    def ids(values):
-        return torch.tensor([values], dtype=torch.long, device=device)
-    def target(values):
-        nonlocal cache
-        out = model(input_ids=ids(values), cache=cache, use_cache=True)
-        cache = out.cache
-        return out
-    def advance(wide, tokens, readout=False):
-        return draft(wide, model.embed_tokens(tokens), draft_cache, readout=readout)
+    capacity = len(history) + max_length
+    with runtime.cache_context(runtime.config, capacity, device, runtime.transformer.layers) as cache, \
+         runtime.cache_context(draft.config, capacity, device, draft.layers) as draft_cache:
+        if not callable(getattr(cache, "activate_past_recording", None)):
+            raise RuntimeError("Qwen4 MTP requires rollback-capable Transformers DynamicCache")
+        model = runtime.transformer
+        generated = []
+        proposed_count = accepted_count = 0
+        def clock():
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            return perf_counter()
+        def ids(values):
+            return torch.tensor([values], dtype=torch.long, device=device)
+        def target(values):
+            nonlocal cache
+            out = model(input_ids=ids(values), cache=cache, use_cache=True)
+            cache = out.cache
+            return out
+        def advance(wide, tokens, readout=False):
+            return draft(wide, model.embed_tokens(tokens), draft_cache, readout=readout)
 
-    started = clock()
-    with use_quantized_matmul(draft, device), capture_wide(model) as captured:
-        last = None
-        for start in range(0, len(history), 256):
-            interrupt()
-            chunk = history[start:start+256]
-            out = target(chunk)
-            wide = captured[0]
-            if last is None:
-                if len(chunk) > 1:
-                    advance(wide[:, :-1], ids(chunk[1:]))
-            else:
-                advance(torch.cat((last, wide[:, :-1]), dim=1), ids(chunk))
-            last = wide[:, -1:].clone()
-        logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
-        decode_started = clock()
-        log_cache_storage("MTP target prefill", cache)
-        log_cache_storage("MTP draft prefill", draft_cache)
-        LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs", len(history), decode_started - started)
-        pending = sample(logits, history)
-        while len(generated) < max_length:
-            interrupt()
-            if pending in runtime.stop_ids:
-                break
-            generated.append(pending)
-            report(generated)
-            if len(generated) >= max_length:
-                break
-            draft_hidden = advance(last, ids([pending]), readout=True)
-            proposal = int(runtime.lm_head(draft_hidden[:, -1, :])[0].argmax().item())
-            actual, accepted, out = verify_pair(
-                cache, target, pending, proposal,
-                lambda result, i: sample(runtime.lm_head(result.last_hidden_state[:, i, :])[0],
-                                         history + generated))
-            proposed_count += 1
-            wide = captured[0]
-            if accepted:
-                accepted_count += 1
-                if actual in runtime.stop_ids:
+        started = clock()
+        with use_quantized_matmul(draft, device), capture_wide(model) as captured:
+            last = None
+            for start in range(0, len(history), 256):
+                interrupt()
+                chunk = history[start:start+256]
+                out = target(chunk)
+                wide = captured[0]
+                if last is None:
+                    if len(chunk) > 1:
+                        advance(wide[:, :-1], ids(chunk[1:]))
+                else:
+                    advance(torch.cat((last, wide[:, :-1]), dim=1), ids(chunk))
+                last = wide[:, -1:].clone()
+            logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
+            decode_started = clock()
+            log_cache_storage("MTP target prefill", cache)
+            log_cache_storage("MTP draft prefill", draft_cache)
+            LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs", len(history), decode_started - started)
+            pending = sample(logits, history)
+            while len(generated) < max_length:
+                interrupt()
+                if pending in runtime.stop_ids:
                     break
-                generated.append(actual)
+                generated.append(pending)
                 report(generated)
                 if len(generated) >= max_length:
                     break
-                advance(wide[:, :1], ids([actual]))
-                last = wide[:, 1:2].clone()
-                pending = sample(runtime.lm_head(out.last_hidden_state[:, 1, :])[0],
-                                 history + generated)
-            else:
-                last = wide[:, :1].clone()
-                pending = actual
-            if proposed_count % 16 == 0:
-                LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
-                         len(generated), accepted_count, proposed_count,
-                         100 * accepted_count / proposed_count,
-                         len(generated) / max(perf_counter() - decode_started, 1e-9))
-    elapsed = clock() - decode_started
-    log_cache_storage('MTP target final', cache)
-    log_cache_storage('MTP draft final', draft_cache)
-    LOG.info("Qwen4 MTP complete: %d tokens in %.3fs (%.2f tokens/s), accepted=%d/%d",
-             len(generated), elapsed, len(generated) / max(elapsed, 1e-9),
-             accepted_count, proposed_count)
-    return generated
+                draft_hidden = advance(last, ids([pending]), readout=True)
+                proposal = int(runtime.lm_head(draft_hidden[:, -1, :])[0].argmax().item())
+                actual, accepted, out = verify_pair(
+                    cache, target, pending, proposal,
+                    lambda result, i: sample(runtime.lm_head(result.last_hidden_state[:, i, :])[0],
+                                             history + generated))
+                proposed_count += 1
+                wide = captured[0]
+                if accepted:
+                    accepted_count += 1
+                    if actual in runtime.stop_ids:
+                        break
+                    generated.append(actual)
+                    report(generated)
+                    if len(generated) >= max_length:
+                        break
+                    advance(wide[:, :1], ids([actual]))
+                    last = wide[:, 1:2].clone()
+                    pending = sample(runtime.lm_head(out.last_hidden_state[:, 1, :])[0],
+                                     history + generated)
+                else:
+                    last = wide[:, :1].clone()
+                    pending = actual
+                if proposed_count % 16 == 0:
+                    LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
+                             len(generated), accepted_count, proposed_count,
+                             100 * accepted_count / proposed_count,
+                             len(generated) / max(perf_counter() - decode_started, 1e-9))
+        elapsed = clock() - decode_started
+        log_cache_storage('MTP target final', cache)
+        log_cache_storage('MTP draft final', draft_cache)
+        LOG.info("Qwen4 MTP complete: %d tokens in %.3fs (%.2f tokens/s), accepted=%d/%d",
+                 len(generated), elapsed, len(generated) / max(elapsed, 1e-9),
+                 accepted_count, proposed_count)
+        return generated
