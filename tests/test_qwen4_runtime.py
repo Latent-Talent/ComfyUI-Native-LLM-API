@@ -227,6 +227,27 @@ class RuntimeTests(unittest.TestCase):
             self.assertNotIn("update", vars(paged.layers[1]))
             self.assertFalse(any(layer._forward_pre_hooks for layer in model.layers))
 
+            from qwen4.resident_cache import preallocated_cache
+            ordinary = refs.cache(config=cfg)
+            reserved = refs.cache(config=cfg)
+            with preallocated_cache(reserved,cfg,32):
+                for tokens in ([[3,4,5,6,7]], [[8]], [[9,10]]):
+                    ids = torch.tensor(tokens)
+                    ra=model(input_ids=ids,cache=ordinary,use_cache=True)
+                    rb=model(input_ids=ids,cache=reserved,use_cache=True)
+                    torch.testing.assert_close(ra.last_hidden_state,rb.last_hidden_state,rtol=1e-4,atol=1e-5)
+                original_pointer=reserved.layers[1].keys.untyped_storage().data_ptr()
+                for cache in (ordinary,reserved):
+                    cache.activate_past_recording(recurrent_states_to_keep=1)
+                    model(input_ids=torch.tensor([[11,12]]),cache=cache,use_cache=True)
+                    cache.crop(-1)
+                ra=model(input_ids=torch.tensor([[13]]),cache=ordinary,use_cache=True)
+                rb=model(input_ids=torch.tensor([[13]]),cache=reserved,use_cache=True)
+                torch.testing.assert_close(ra.last_hidden_state,rb.last_hidden_state,rtol=1e-4,atol=1e-5)
+                self.assertEqual(original_pointer,reserved.layers[1].keys.untyped_storage().data_ptr())
+                self.assertEqual(int(ordinary.get_seq_length()),int(reserved.get_seq_length()))
+            self.assertNotIn("update",vars(reserved.layers[1]))
+
             # Adapt reference direct-access modules using a tiny mock of
             # Comfy's cast interface; resident CPU math must remain identical.
             import sys
