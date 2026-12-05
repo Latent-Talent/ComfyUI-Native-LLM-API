@@ -115,7 +115,7 @@ class OptimizationTests(unittest.TestCase):
             def __init__(self, e,n,k,bits):
                 super().__init__()
                 self.num_experts,self.out_features,self.in_features = e,n,k
-                self.quant_format = "w3a8_int8" if bits == 3 else "w4a8_int8"
+                self.quant_format = "w3a8_int8" if bits == 3 else "asym_w4a8_int8"
                 self._full_precision_mm = False
                 self.bias = None
                 q,p = AsymW4A8Int8Layout.quantize(
@@ -165,3 +165,29 @@ class OptimizationTests(unittest.TestCase):
                 v.repeat_interleave(2,dim=1),attn_mask=mask,scale=.25).transpose(1,2)
         torch.testing.assert_close(selected_attention(q,k,v,ids,.25),expected,rtol=1e-5,atol=1e-6)
         self.assertIsNone(selected_attention(q,k,v,torch.full_like(ids,-1),.25))
+
+    def test_native_format_geometry_and_mtp_auto_policy(self):
+        from qwen4.grouped_experts import _geometry
+        from qwen4.mtp import should_disable_mtp
+        from qwen4.kernel_errors import fatal_cuda_error
+        for bits, fmt in ((3,"w3a8_int8"),(4,"asym_w4a8_int8")):
+            bank=SimpleNamespace(num_experts=2,in_features=256,out_features=16,
+                                 _full_precision_mm=False,bias=None,quant_format=fmt)
+            weight=SimpleNamespace(_qdata=torch.zeros(32,256*bits//8,dtype=torch.int8),
+                   _params=SimpleNamespace(scale=torch.ones(32,16),s_channel=torch.ones(32),
+                                          codebook=torch.ones(2**bits),group_size=16,
+                                          convrot_groupsize=256))
+            self.assertEqual(_geometry(weight,bank)[:4],(256,16,bits,16))
+            weight._params.codebook=None
+            self.assertIsNone(_geometry(weight,bank))
+        bank.quant_format="int8_tensorwise"
+        weight=SimpleNamespace(_qdata=torch.zeros(32,256,dtype=torch.int8),
+              _params=SimpleNamespace(scale=torch.ones(32,1),convrot=True,convrot_groupsize=256))
+        self.assertEqual(_geometry(weight,bank)[:4],(256,16,8,16))
+        weight._params.convrot=False
+        self.assertIsNone(_geometry(weight,bank))
+        self.assertFalse(should_disable_mtp(1,10,1,15,8,10))
+        self.assertTrue(should_disable_mtp(1,10,2,15,8,10))
+        self.assertTrue(should_disable_mtp(1,10,.5,15,1,10))
+        self.assertTrue(fatal_cuda_error(RuntimeError("CUDA error: illegal memory access")))
+        self.assertFalse(fatal_cuda_error(RuntimeError("Triton compilation failed")))
