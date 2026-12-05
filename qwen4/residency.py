@@ -197,8 +197,13 @@ def cache_storage_bytes(cache):
 
 def log_cache_storage(label, cache):
     sizes = cache_storage_bytes(cache)
-    LOG.info("Qwen4 %s cache storage (MiB): %s", label,
+    LOG.info("Qwen4 %s ordinary cache storage (MiB): %s", label,
              {k: round(v / (1 << 20), 2) for k, v in sizes.items()})
+    backing = getattr(cache, "_qwen4_managed_backing", None)
+    if backing is not None:
+        LOG.info("Qwen4 %s writable cache: %.2f/%.2f MiB resident/capacity",
+                 label, backing.patcher.loaded_size() / (1 << 20),
+                 backing.patcher.model_size() / (1 << 20))
 
 
 def assert_execution_ready(model, device, dynamic):
