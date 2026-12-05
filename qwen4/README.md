@@ -1,6 +1,6 @@
 # Qwen4 native ComfyUI support — development branch
 
-**Status: experimental native text runtime implemented; real-checkpoint GPU validation pending.** All other models remain on ComfyUI's
+**Status: experimental native text, media, MTP and dynamic VRAM runtime implemented; real-checkpoint GPU validation pending.** All other models remain on ComfyUI's
 existing loader path. No ComfyUI base files are changed.
 
 ## Intended integration
@@ -9,14 +9,12 @@ existing loader path. No ComfyUI base files are changed.
 2. The existing `shared_clip_cache` intercepts that call once.
 3. The Qwen4 dispatcher probes the safetensors **header, not tensor bytes**.
    Unknown models go straight to ComfyUI.
-4. Once inference is implemented, this dispatcher will create a standard
+4. The dispatcher creates a standard
    `comfy.sd.CLIP` backed by Qwen4 PyTorch, tokenizer and ModelPatcher.
-5. Stock **Generate Text**, the API, and both chat interfaces can then
+5. Stock **Generate Text**, the API, and both chat interfaces can
    reuse the CLIP model through the shared cache.
 
-The first milestone deliberately **raises a clear "implementation pending"
-error** when attempting to load Qwen4. Returning a dummy CLIP before
-implementing the model would only move the failure into Generate Text.
+Recognized checkpoints must satisfy the native v2 runtime contract; incompatible formats fail with a clear error rather than returning a dummy CLIP.
 
 ## Inspect a checkpoint without GPU or ComfyUI imports
 
@@ -59,7 +57,7 @@ Official Qwen4-35B-A3B examples:
 Tensor names must be preserved through conversion for this probe.
 Compressed expert `*.qweight` patterns are recognized if the distinct
 HyperConnection and routing signatures remain.
-W3A8 matrix operations are not tested or implemented by this milestone.
+W3A8 inference uses the installed ComfyUI/Comfy Kitchen native quantized operations.
 
 ## Milestones
 
@@ -68,14 +66,15 @@ W3A8 matrix operations are not tested or implemented by this milestone.
 - [x] Infer model signature and safely read compatible sidecar settings
 - [x] Register optional custom loader with the existing single CLIP hook
 - [x] Do not intercept other architectures or disturb shared caching
-- [x] Raise an explicit pending-inference exception for recognized Qwen4
 - [x] Detection, sharding and loader-cache regression tests
-- [ ] Implement native PyTorch Qwen4 MoE, PLE, QSA, HyperConnections
-- [ ] Build tokenizer and token-ID-aware prefill/decode/cache
-- [ ] Construct a genuine ComfyUI CLIP and ModelPatcher
+- [x] Implement native PyTorch Qwen4 MoE, PLE, QSA, HyperConnections
+- [x] Build tokenizer and token-ID-aware prefill/decode/cache
+- [x] Construct a genuine ComfyUI CLIP and ModelPatcher
 - [ ] Verify standard Load CLIP → Generate Text
 - [ ] Test converted W3A8 checkpoints and offloading
-- [ ] Integrate correct Qwen4 chat formatting, vision and MTP
+- [x] Implement chat formatting, experimental vision and single-draft MTP
+- [x] Integrate native dynamic model patching, expert paging and optional writable caches
+- [ ] Validate AIMDO weight/cache paging on real CUDA hardware
 - [ ] Compare numerical output to Transformers reference on real hardware
 
 ## Reference
@@ -180,7 +179,7 @@ their expert dimension. Mixed precision banks have separate
 .qwen4_groups.<precision> prefixes. The manifest maps every original bank
 to its sub-bank prefixes and expert_indices, original shape/dtype and
 reconstruction errors. qwen4.bundle.expert_group_state_dict exposes native
-group keys. The future runtime must map routing IDs to group/local indices.
+group keys. The runtime maps routing IDs to group/local indices.
 Version 1 manifests remain readable but their stacked per-expert codebooks
 are not a native bank layout.
 
@@ -194,9 +193,7 @@ References:
 - https://github.com/Comfy-Org/comfy-kitchen/blob/main/comfy_kitchen/tensor/w4a8_int8.py
 - https://github.com/Comfy-Org/comfy-model-tools/blob/main/quant_int8_convrot.py
 
-**Qwen4 inference remains unimplemented.** Vision and MTP are preserved
-by default; working image/video and speculative decoding require runtime
-implementation and validation.
+Vision and MTP are preserved by default and used by the experimental runtime; full-checkpoint GPU validation remains necessary.
 
 
 ## Low-VRAM conversion and runtime foundations
@@ -223,10 +220,7 @@ bounded chunks. ShardedCPUEmbedding routes contiguous global IDs to explicit
 ordered shards. They are deliberately not nn.Modules so model.to(cuda) cannot
 implicitly move their tables. The actual Qwen4 n-gram hashing and ID layout
 must come from the native architecture, not be inferred from shard filenames.
-These building blocks are not yet wired into a working inference engine.
-Vision lazy loading, selective packed-expert offloading and INT8 KV caching
-remain runtime tasks. No claimed VRAM reduction is measured until inference
-is implemented and benchmarked.
+These building blocks are used by the native runtime. Vision lazy loading, packed-expert paging and optional native writable caches are implemented. INT8 KV quantization remains separate future work. No VRAM reduction or speedup is claimed until measured on real hardware.
 
 
 ## Conversion throughput
@@ -253,29 +247,83 @@ code changed; disable that option again after the new run starts if you
 want subsequent interruptions to resume.
 
 
-## Experimental native text generation
+## Experimental native generation
 
-The v2 checkpoint loads through stock CLIPLoader into an actual ComfyUI CLIP/ModelPatcher. The installed official Transformers Qwen4-MoE PyTorch classes supply HyperConnections, QSA, DeltaNet, PLE hashing and DynamicCache. No Transformers pipeline, from_pretrained, accelerate device map, remote Python execution or separate server is used. ComfyUI mixed_precision_ops handles linears and MoEExperts with per-group original-ID routing. PLE/token embeddings stay on CPU; only selected rows are moved. The loader fails closed on missing or extra text tensors and shape mismatches. It uses embedded tokenizer-compat assets. Full GPU text residency is required in this first runtime; partial offload is not implemented. Vision, MTP, diffusion conditioning and persistent GPU cache snapshots are not implemented. Stock Generate Text uses ordinary autoregressive decoding, seeded sampling and token streaming. ModelState continuation is explicitly unsupported until correct chat history formatting and cache reuse are implemented. Requires an installed official Transformers build that exposes transformers.models.qwen4_moe and its DynamicCache API. Existing v2 files do not need conversion again. No full-checkpoint inference has been run by CI.
+The v2 checkpoint loads through stock CLIPLoader into an actual ComfyUI
+CLIP/ModelPatcher. Official Transformers Qwen4-MoE PyTorch classes provide
+HyperConnections, QSA, DeltaNet, PLE hashing and DynamicCache. ComfyUI
+mixed_precision_ops handles linears and MoEExperts with original-ID routing.
+CPU token/PLE tables transfer only selected rows. There is no separate
+inference service, remote Python execution or modification of ComfyUI core.
 
-A CPU reference parity CI job on qwen4-dev installs the official Transformers source at commit 08641c5b43aff7e606734299c606e3a62171bc5f and exercises a tiny Qwen4 model with sharded PLE, mixed routing groups, prefill and recurrent decode. This does not test CUDA/ComfyUI quantized kernels.
+Text and image/video input are supported experimentally. Empty media sockets
+are ignored; unsupported audio is rejected explicitly. Diffusion conditioning
+and persistent ModelState continuation remain unsupported. Token streaming
+uses the installed ComfyUI reporter where available and otherwise returns
+the final text without incremental preview. Existing v2 checkpoints do not
+require reconversion.
 
-## Qwen4 Generate Text compatibility (experimental)
+## Native dynamic VRAM management
 
-The native runtime currently supports **text input only**. The standard and
-LatentTalentEnhancedGenerateText nodes may expose optional image, video and
-audio sockets. Empty/disconnected sockets (including named None entries in
-Autogrow dictionaries) are ignored. If actual media is connected, the loader
-reports which inputs are present and refuses inference rather than silently
-discarding the media. To test text generation, disconnect all media inputs.
+Default `QWEN4_VRAM_MODE=auto` selects the dynamic CoreModelPatcher when
+CUDA, active AIMDO and cast-aware native MoEExperts are available; otherwise
+it selects full residency. Explicit dynamic mode fails clearly if those
+capabilities are missing. Start ComfyUI with the following environment
+variables (stop the previous instance first):
 
-Some ComfyUI builds lack `comfy.text_encoders.token_stream`. Qwen4 now uses
-that progress reporter when available, checks legacy `llama` exports, and
-falls back to **no incremental text preview** when neither exists. The final
-text generation output still returns normally. Other missing dependencies
-continue to raise actual errors, rather than being suppressed.
+```bash
+cd ~/ComfyUI
+QWEN4_VRAM_MODE=dynamic QWEN4_CACHE_MODE=resident .venv/bin/python main.py
+```
 
-These compatibility changes do not enable Qwen4 vision, audio, or MTP.
+- Dynamic weights use native cast/prefetch/VBAR machinery. Experts are
+  divided at load time into pages of 16 experts by default, retaining the
+  original checkpoint's codebooks and expert IDs. Set
+  `QWEN4_EXPERT_PAGE_SIZE=8` or another value from 1 to 256 to experiment
+  with transfer granularity; this is not a conversion option.
+- RMSNorm and router modules use native weight casting. Direct-access
+  convolution kernels, recurrent coefficients and buffers stay resident
+  rather than being unsafely offloaded.
+- CPU embeddings remain outside the pageable GPU model. The patcher reports
+  logical host backing bytes separately from GPU model size. Mapped bytes
+  are not a measurement of physical RAM residency.
+- Vision and MTP have independent ModelPatchers, loaded on demand and
+  released through ComfyUI memory management.
+- Kijai MemoryVisualization identifies the registered model classes as
+  Qwen4TextEncoder, Qwen4CLIPVisionEncoder and Qwen4MTPTextEncoder.
+  Native VBAR residency is available for the dynamic patchers.
 
+The default resident cache keeps the reference DynamicCache and reserves
+memory for the requested context, recurrent state and MTP rollback. To test
+native writable AIMDO allocation for the large indexed-attention K/V and
+DeltaNet recurrent matrices, use:
+
+```bash
+cd ~/ComfyUI
+QWEN4_VRAM_MODE=dynamic QWEN4_CACHE_MODE=paged .venv/bin/python main.py
+```
+
+The paged cache is experimental and request-scoped. QSA compressed indices,
+PLE convolution and token context, counters and small rollback history remain
+ordinary execution-device tensors. Kijai deliberately excludes writable
+cache models from its individual model list; their allocations contribute to
+overall VRAM and Qwen4 logs report cache capacity and residency. No saved
+conversation state or cross-request cache continuation is introduced.
+
+Full-residency fallback:
+
+```bash
+cd ~/ComfyUI
+QWEN4_VRAM_MODE=full QWEN4_CACHE_MODE=resident .venv/bin/python main.py
+```
+
+CPU CI tests cover expert page routing, accounting, native loading policy,
+reference numerical parity, incremental cache updates and rejected-token
+rollback using a CPU backing for the paged-cache adapter. They do not execute
+CUDA kernels or actual AIMDO paging. Test identical seeded prompts in full and
+dynamic modes, then try paged caching separately; compare generated tokens,
+prefill and decode timing, and VRAM. Dynamic paging can reduce pressure but
+may be slower if weights are repeatedly transferred.
 
 ## Experimental MTP decoding
 
