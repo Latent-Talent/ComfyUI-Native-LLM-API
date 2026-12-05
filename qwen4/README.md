@@ -1,7 +1,6 @@
 # Qwen4 native ComfyUI support — development branch
 
-**Status: phase 1 (checkpoint recognition and dispatch) implemented.
-Qwen4 inference is not implemented.** All other models remain on ComfyUI's
+**Status: experimental native text runtime implemented; real-checkpoint GPU validation pending.** All other models remain on ComfyUI's
 existing loader path. No ComfyUI base files are changed.
 
 ## Intended integration
@@ -252,3 +251,8 @@ No asynchronous transfer pipeline or new kernels are introduced.
 Previous partial checkpoints require restart_partial because the converter
 code changed; disable that option again after the new run starts if you
 want subsequent interruptions to resume.
+
+
+## Experimental native text generation
+
+The v2 checkpoint loads through stock CLIPLoader into an actual ComfyUI CLIP/ModelPatcher. The installed official Transformers Qwen4-MoE PyTorch classes supply HyperConnections, QSA, DeltaNet, PLE hashing and DynamicCache. No Transformers pipeline, from_pretrained, accelerate device map, remote Python execution or separate server is used. ComfyUI mixed_precision_ops handles linears and MoEExperts with per-group original-ID routing. PLE/token embeddings stay on CPU; only selected rows are moved. The loader fails closed on missing or extra text tensors and shape mismatches. It uses embedded tokenizer-compat assets. Full GPU text residency is required in this first runtime; partial offload is not implemented. Vision, MTP, diffusion conditioning and persistent GPU cache snapshots are not implemented. Stock Generate Text uses ordinary autoregressive decoding, seeded sampling and token streaming. ModelState continuation replays token history; this is not optimized chat history handling. Requires an installed official Transformers build that exposes transformers.models.qwen4_moe and its DynamicCache API. Existing v2 files do not need conversion again. No full-checkpoint inference has been run by CI.

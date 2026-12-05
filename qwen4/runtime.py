@@ -1,0 +1,495 @@
+"""Qwen4 text inference using the upstream PyTorch architecture with Comfy ops.
+
+No Transformers from_pretrained, device_map, pipeline, remote code or second
+inference service. ComfyUI owns the registered packed weights via ModelPatcher.
+CPU embedding tables are intentionally outside the registered parameter set.
+"""
+import logging
+import math
+import re
+from types import SimpleNamespace
+
+import torch
+from torch import nn
+
+from .bundle import CONFIG_META, read_manifest, read_asset, expert_group_state_dict
+from .memory import CPUEmbeddingTable, ShardedCPUEmbedding
+
+LOG = logging.getLogger("native_llm_api.qwen4.runtime")
+
+
+def reference_classes():
+    try:
+        from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+            Qwen4MoeTextModel, Qwen4MoeTextRotaryEmbedding, Qwen4MoeTextNGramEmbedding,
+            Qwen4MoeTextExperts, _build_layer_multipliers)
+        from transformers.cache_utils import DynamicCache
+    except ImportError as exc:
+        raise RuntimeError(
+            "Qwen4 requires a Transformers build containing transformers.models.qwen4_moe "
+            "and its QSA/PLE DynamicCache implementation. Install a compatible official "
+            "Transformers release in the ComfyUI environment; no checkpoint reconversion is needed."
+        ) from exc
+    return SimpleNamespace(config=Qwen4MoeTextConfig, model=Qwen4MoeTextModel,
+                           rotary=Qwen4MoeTextRotaryEmbedding, ngram=Qwen4MoeTextNGramEmbedding,
+                           experts=Qwen4MoeTextExperts, multipliers=_build_layer_multipliers,
+                           cache=DynamicCache)
+
+
+class CPUEmbedding(nn.Module):
+    """Adapter for reference embedding calls, with no registered large weights."""
+    def __init__(self, table, dtype):
+        super().__init__()
+        self.table = table
+        self.dtype = dtype
+        self.num_embeddings = table.ends[-1] if isinstance(table, ShardedCPUEmbedding) else table.rows
+        self.embedding_dim = table.width
+
+    @property
+    def weight(self):
+        # Reference n-gram code only uses weight.device to select lookup device.
+        # Expose an empty CPU sentinel rather than concatenating enormous shards.
+        return torch.empty(0, device="cpu", dtype=self.dtype)
+
+    def forward(self, ids):
+        return self.table.lookup(ids, ids.device, self.dtype)
+
+
+def ordered_shard_names(keys, base):
+    found = []
+    pattern = re.compile(re.escape(base) + r"\.shard_(\d+)\.weight$")
+    for name in keys:
+        match = pattern.fullmatch(name)
+        if match:
+            found.append((int(match.group(1)), name))
+    found.sort()
+    if not found or [i for i, _ in found] != list(range(len(found))):
+        raise ValueError(f"Missing or noncontiguous n-gram shard IDs: {base}")
+    return [name for _, name in found]
+
+
+def routing_map(groups, experts):
+    route = [None] * experts
+    for group_idx, group in enumerate(groups):
+        for local, original in enumerate(group["expert_indices"]):
+            if type(original) is not int or not 0 <= original < experts or route[original] is not None:
+                raise ValueError("Invalid or duplicate original expert ID")
+            route[original] = (group_idx, local)
+    if any(x is None for x in route):
+        raise ValueError("Incomplete expert bank coverage")
+    return route
+
+
+class PackedBank(nn.Module):
+    def __init__(self, banks, route):
+        super().__init__()
+        self.banks = nn.ModuleList(banks)
+        self.route = route
+
+    def expert_linear(self, x, expert):
+        group, local = self.route[expert]
+        return self.banks[group].expert_linear(x, local)
+
+
+class RoutedExperts(nn.Module):
+    """Reference expert routing math; only the selected matrices are executed."""
+    def __init__(self, gate_up, down, act, num_experts):
+        super().__init__()
+        self.gate_up_proj = gate_up
+        self.down_proj = down
+        self.act_fn = act
+        self.num_experts = num_experts
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        result = torch.zeros_like(hidden_states)
+        # Sort assignments instead of allocating a [tokens, top_k, experts] mask.
+        token_ids = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+        token_ids = token_ids[:, None].expand_as(top_k_index).reshape(-1)
+        experts = top_k_index.reshape(-1)
+        weights = top_k_weights.reshape(-1)
+        order = experts.argsort(stable=True)
+        experts = experts[order]
+        token_ids = token_ids[order]
+        weights = weights[order]
+        unique, counts = experts.unique_consecutive(return_counts=True)
+        start = 0
+        for expert, count in zip(unique.tolist(), counts.tolist()):
+            end = start + count
+            if not 0 <= expert < self.num_experts:
+                raise RuntimeError(f"Unexpected routed expert {expert}")
+            ids = token_ids[start:end]
+            x = hidden_states.index_select(0, ids)
+            gate, up = self.gate_up_proj.expert_linear(x, expert).chunk(2, dim=-1)
+            x = self.down_proj.expert_linear(self.act_fn(gate) * up, expert)
+            result.index_add_(0, ids, (x * weights[start:end, None]).to(result.dtype))
+            start = end
+        return result
+
+
+class WeightReader:
+    """Strictly load each source tensor once, never materialize a dense MoE bank."""
+    def __init__(self, reader, manifest, ops, dtype):
+        self.reader, self.manifest, self.ops, self.dtype = reader, manifest, ops, dtype
+        self.keys = set(reader.keys())
+        self.used = set()
+
+    def tensor(self, name, shape=None):
+        if name not in self.keys:
+            raise ValueError(f"Missing Qwen4 weight: {name}")
+        value = self.reader.get_tensor(name)
+        if shape is not None and tuple(value.shape) != tuple(shape):
+            raise ValueError(f"Qwen4 shape mismatch: {name}: {tuple(value.shape)} != {tuple(shape)}")
+        self.used.add(name)
+        return value
+
+    def embedding(self, name):
+        entry = self.manifest.get("quantized", {}).get(name)
+        if entry:
+            self.used.update(entry["tensors"].values())
+        else:
+            self.used.add(name)
+        return CPUEmbeddingTable.from_checkpoint(self.reader, self.manifest, name)
+
+    def linear(self, name, old):
+        weight_name = name + ".weight"
+        entry = self.manifest.get("quantized", {}).get(weight_name)
+        module = self.ops.Linear(old.in_features, old.out_features, bias=old.bias is not None, device="cpu")
+        if entry:
+            if tuple(entry["original_shape"]) != (old.out_features, old.in_features):
+                raise ValueError(f"Quantized linear shape mismatch: {name}")
+            state = expert_group_state_dict(self.reader, entry)
+            self.used.update(entry["tensors"].values())
+        else:
+            state = {"weight": self.tensor(weight_name, (old.out_features, old.in_features))}
+        if old.bias is not None:
+            state["bias"] = self.tensor(name + ".bias", old.bias.shape)
+        module.load_state_dict(state, strict=True)
+        if module.weight is None:
+            raise ValueError(f"Native linear failed to load: {name}")
+        return module
+
+    def bank(self, name, shape):
+        e, n, k = shape
+        records = self.manifest["expert_banks"]
+        entry = records.get(name) or records.get(name + ".weight")
+        if entry is None:
+            # Original-precision bank is valid for ineligible source dimensions.
+            key = name if name in self.keys else name + ".weight"
+            value = self.tensor(key, shape)
+            bank = self.ops.MoEExperts(e, k, n, bias=False, device="cpu")
+            bank.load_state_dict({"weight": value}, strict=True)
+            return PackedBank([bank], [(0, i) for i in range(e)])
+        if tuple(entry["original_shape"]) != tuple(shape):
+            raise ValueError(f"Expert bank shape mismatch: {name}")
+        groups = entry["groups"]
+        route = routing_map(groups, e)
+        banks = []
+        for group in groups:
+            state = expert_group_state_dict(self.reader, group)
+            self.used.update(group["tensors"].values())
+            module = self.ops.MoEExperts(len(group["expert_indices"]), k, n, bias=False, device="cpu")
+            module.load_state_dict(state, strict=True)
+            if module.weight is None:
+                raise ValueError(f"Native expert group failed to load: {name}")
+            banks.append(module)
+        return PackedBank(banks, route)
+
+    def populate(self, module, prefix, refs):
+        """Replace all heavyweight reference modules before loading parameters."""
+        for child_name, child in list(module.named_children()):
+            key = prefix + "." + child_name if prefix else child_name
+            if isinstance(child, refs.experts):
+                gate_up = self.bank(key + ".gate_up_proj", tuple(child.gate_up_proj.shape))
+                down = self.bank(key + ".down_proj", tuple(child.down_proj.shape))
+                setattr(module, child_name, RoutedExperts(gate_up, down, child.act_fn, child.num_experts))
+            elif isinstance(child, nn.Linear):
+                setattr(module, child_name, self.linear(key, child))
+            elif isinstance(child, refs.ngram):
+                base = key + ".ngram_embedding"
+                names = ordered_shard_names(self.keys, base)
+                shards = ShardedCPUEmbedding([self.embedding(n) for n in names])
+                expected = child.ngram_embedding
+                if shards.ends[-1] != expected.num_embeddings or shards.width != expected.embedding_dim:
+                    raise ValueError(f"PLE table shape mismatch: {base}")
+                child.ngram_embedding = CPUEmbedding(shards, self.dtype)
+                # Reference-computed deterministic buffers may be absent from HF weights.
+                for buf_name, val in {
+                    "layer_multipliers": refs.multipliers(child.unigram_vocab_size, child.ngram_size,
+                                                          child.ple_layer_index, child.seed),
+                    "ngram_heads_vocab_sizes": torch.tensor(child.head_vocab_sizes, dtype=torch.long),
+                    "ngram_heads_offsets": torch.tensor(child.head_offsets, dtype=torch.long)
+                }.items():
+                    full = key + "." + buf_name
+                    if full in self.keys:
+                        saved = self.tensor(full, val.shape)
+                        if not torch.equal(saved, val):
+                            raise ValueError(f"PLE hashing buffer mismatch: {full}")
+                    setattr(child, buf_name, val)
+            elif isinstance(child, refs.rotary):
+                setattr(module, child_name, refs.rotary(child.config))
+            elif isinstance(child, nn.Embedding):
+                table = self.embedding(key + ".weight")
+                if (table.rows, table.width) != (child.num_embeddings, child.embedding_dim):
+                    raise ValueError(f"Embedding shape mismatch: {key}")
+                setattr(module, child_name, CPUEmbedding(table, self.dtype))
+            else:
+                self.populate(child, key, refs)
+        # Reference direct parameters (norms, routers, DeltaNet convolution etc).
+        for name, param in list(module.named_parameters(recurse=False)):
+            if param.device.type == "meta":
+                value = self.tensor(prefix + "." + name, param.shape)
+                if value.is_floating_point():
+                    # Preserve recurrent coefficients in their original precision.
+                    if name not in ("A_log", "dt_bias"):
+                        value = value.to(self.dtype)
+                setattr(module, name, nn.Parameter(value, requires_grad=False))
+        for name, buf in list(module.named_buffers(recurse=False)):
+            if buf.device.type == "meta":
+                value = self.tensor(prefix + "." + name, buf.shape)
+                setattr(module, name, value)
+
+
+class Qwen4Tokenizer:
+    """Use embedded official compatibility tokenizer and template; no remote code."""
+    def __init__(self, reader, manifest):
+        from tokenizers import Tokenizer
+        from transformers import PreTrainedTokenizerFast
+        import json
+        assets = manifest["assets"]
+        root = "tokenizer-compat/" if "tokenizer-compat/tokenizer.json" in assets else ""
+        def asset(name):
+            return read_asset(reader, root + name, manifest).decode("utf-8")
+        if root + "tokenizer.json" not in assets:
+            raise RuntimeError("Qwen4 checkpoint is missing the embedded tokenizer-compat/tokenizer.json")
+        cfg = json.loads(asset("tokenizer_config.json")) if root + "tokenizer_config.json" in assets else {}
+        options = {k: cfg[k] for k in ("bos_token", "eos_token", "pad_token", "unk_token",
+                                      "additional_special_tokens") if k in cfg}
+        # Tokenizers JSON already contains the exact special token IDs.
+        self.backend = PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(asset("tokenizer.json")), **options)
+        template = asset("chat_template.jinja") if root + "chat_template.jinja" in assets else cfg.get("chat_template")
+        if not isinstance(template, str) or not template:
+            raise RuntimeError("Missing Qwen4 compatibility chat template")
+        self.backend.chat_template = template
+
+    def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
+        if any(kwargs.get(k) is not None and (not isinstance(kwargs[k], (list, tuple, dict)) or len(kwargs[k]))
+               for k in ("image", "images", "video", "videos", "audio", "audios")):
+            raise NotImplementedError("Qwen4 text runtime: image/video/audio input is not implemented")
+        if kwargs.get("skip_template"):
+            ids = self.backend.encode(text, add_special_tokens=False)
+        else:
+            messages = []
+            if kwargs.get("system_prompt"):
+                messages.append({"role": "system", "content": kwargs["system_prompt"]})
+            messages.append({"role": "user", "content": text})
+            rendered = self.backend.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True,
+                enable_thinking=bool(kwargs.get("thinking")),
+                reasoning_effort="high" if kwargs.get("thinking") else "none")
+            ids = self.backend.encode(rendered, add_special_tokens=False)
+        if not ids:
+            raise ValueError("Qwen4 prompt tokenized to zero tokens")
+        return {"qwen4": [[(i, 1.0, j) if return_word_ids else (i, 1.0) for j, i in enumerate(ids)]]}
+
+    def decode(self, ids, skip_special_tokens=True):
+        return self.backend.decode(list(ids), skip_special_tokens=skip_special_tokens)
+
+    def state_dict(self):
+        return {}
+
+
+def token_ids(tokens):
+    if isinstance(tokens, dict):
+        tokens = tokens["qwen4"]
+    if tokens and isinstance(tokens[0], list):
+        if len(tokens) != 1:
+            raise ValueError("Qwen4 currently accepts one prompt at a time")
+        tokens = tokens[0]
+    return [int(t[0] if isinstance(t, tuple) else t) for t in tokens]
+
+
+def sample_token(logits, history, generator, do_sample, temperature, top_k, top_p,
+                 min_p, repetition_penalty, presence_penalty):
+    scores = logits.float().clone()
+    if history:
+        ids = torch.tensor(sorted(set(history)), device=scores.device, dtype=torch.long)
+        vals = scores[ids]
+        if repetition_penalty > 0 and repetition_penalty != 1:
+            vals = torch.where(vals < 0, vals * repetition_penalty, vals / repetition_penalty)
+        scores[ids] = vals - presence_penalty
+    if not do_sample:
+        return int(scores.argmax().item())
+    scores /= max(float(temperature), 1e-5)
+    if top_k > 0 and top_k < scores.numel():
+        cutoff = scores.topk(top_k).values[-1]
+        scores.masked_fill_(scores < cutoff, -torch.inf)
+    if min_p > 0:
+        scores.masked_fill_(scores < scores.max() + math.log(min(min_p, 1.0)), -torch.inf)
+    if top_p < 1.0:
+        sorted_scores, indices = scores.sort(descending=True)
+        probs = sorted_scores.softmax(-1)
+        mask = probs.cumsum(-1) - probs > max(0.0, top_p)
+        scores[indices[mask]] = -torch.inf
+    return int(torch.multinomial(scores.softmax(-1), 1, generator=generator).item())
+
+
+class TextRuntime(nn.Module):
+    """ComfyUI cond_stage_model backed by the upstream text architecture."""
+    disable_offload = True  # plain ModelPatcher; initial runtime requires full text residency
+    def __init__(self, model, head, refs, config, dtype, stop_ids, identity):
+        super().__init__()
+        self.transformer = model
+        self.lm_head = head
+        self.refs = refs
+        self.config = config
+        self.dtypes = {dtype}
+        self.dtype = dtype
+        self.stop_ids = set(stop_ids)
+        self.identity = identity
+        self.options = {}
+
+    def reset_clip_options(self):
+        self.options = {}
+
+    def set_clip_options(self, options):
+        self.options.update(options)
+
+    def memory_estimation_function(self, tokens, device=None):
+        # Keep room for recurrent state, QSA caches and bounded prefill scratch.
+        return 3 << 30
+
+    def encode_token_weights(self, tokens):
+        raise NotImplementedError("Qwen4 currently supports Generate Text, not diffusion conditioning")
+
+    @torch.no_grad()
+    def generate(self, tokens, do_sample=True, max_length=256, temperature=1., top_k=50,
+                 top_p=.95, min_p=0., repetition_penalty=1., seed=None,
+                 presence_penalty=0., mtp=True):
+        import comfy.model_management as mm
+        from comfy.text_encoders.token_stream import report_generated_tokens
+        device = torch.device(self.options["execution_device"])
+        if any(p.device != device for p in self.parameters()):
+            raise RuntimeError("Qwen4 text weights must be fully resident for this initial runtime; free VRAM or use CPU mode")
+        if mtp not in (False, None, "off"):
+            LOG.info("Qwen4: MTP execution is not implemented; using ordinary autoregressive generation")
+        ids = token_ids(tokens)
+        state = self.options.get("model_state")
+        # First milestone stores token history, not persistent GPU cache snapshots.
+        prior = []
+        if state is not None and state.metadata:
+            if state.metadata.get("qwen4_checkpoint") != self.identity:
+                raise ValueError("Model state belongs to a different checkpoint or architecture")
+            prior = list(state.metadata.get("qwen4_ids", []))
+        history = prior + ids
+        if len(history) + max_length > self.config.max_position_embeddings:
+            raise ValueError("Requested context exceeds Qwen4 maximum position embeddings")
+        cache = self.refs.cache(config=self.config)
+        gen = torch.Generator(device=device)
+        if seed is None:
+            gen.seed()
+        else:
+            gen.manual_seed(int(seed))
+        # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
+        for start in range(0, len(history), 256):
+            mm.throw_exception_if_processing_interrupted()
+            x = torch.tensor([history[start:start+256]], dtype=torch.long, device=device)
+            out = self.transformer(input_ids=x, cache=cache, use_cache=True)
+            cache = out.cache
+        logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+        generated = []
+        for _ in range(max_length):
+            mm.throw_exception_if_processing_interrupted()
+            nxt = sample_token(logits, history + generated, gen, do_sample, temperature, top_k,
+                               top_p, min_p, repetition_penalty, presence_penalty)
+            if nxt in self.stop_ids:
+                break
+            generated.append(nxt)
+            report_generated_tokens(generated)
+            if len(generated) >= max_length:
+                break
+            out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
+                                   cache=cache, use_cache=True)
+            cache = out.cache
+            logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+        if state is not None:
+            state.metadata["qwen4_checkpoint"] = self.identity
+            state.metadata["qwen4_ids"] = history + generated
+        return generated
+
+
+def build_clip(path, arguments):
+    import json
+    import os
+    import comfy.sd
+    import comfy.ops
+    import comfy.model_management as mm
+    from safetensors import safe_open
+    refs = reference_classes()
+    options = dict(arguments.get("model_options") or {})
+    load_device = torch.device(options.get("load_device", mm.text_encoder_device()))
+    offload_device = torch.device(options.get("offload_device", mm.text_encoder_offload_device()))
+    dtype = torch.bfloat16
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=dtype)
+    if not hasattr(ops, "MoEExperts"):
+        raise RuntimeError("Installed ComfyUI lacks native mixed-precision MoEExperts support")
+    with safe_open(str(path), framework="pt", device="cpu") as reader:
+        manifest = read_manifest(reader)
+        if manifest["format"] != "qwen4-comfy-w3a8-v2":
+            raise ValueError("Qwen4 native loading requires the v2 converted expert-bank layout")
+        config_json = json.loads(reader.metadata()[CONFIG_META])
+        config = refs.config.from_dict(config_json["text_config"])
+        config._attn_implementation = "eager"
+        tokenizer = Qwen4Tokenizer(reader, manifest)
+        # Instantiate only shape placeholders, never allocate full BF16 weights.
+        with torch.device("meta"):
+            model = refs.model(config)
+            head_shape = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        weights = WeightReader(reader, manifest, ops, dtype)
+        prefix = next((p for p in ("model.language_model", "language_model")
+                       if p + ".embed_tokens.weight" in weights.keys), None)
+        if prefix is None:
+            raise ValueError("Missing Qwen4 language-model prefix")
+        weights.populate(model, prefix, refs)
+        head_name = next((p for p in ("lm_head", "model.lm_head", prefix + ".lm_head")
+                          if p + ".weight" in weights.keys), None)
+        if head_name is None:
+            raise ValueError("Separate Qwen4 output head not found; tied heads are not implemented")
+        head = weights.linear(head_name, head_shape)
+        remaining = [name for name in weights.keys - weights.used if name.startswith(prefix + ".")
+                     and ".mtp." not in name]
+        if remaining:
+            raise ValueError(f"Unexpected unconsumed Qwen4 text tensors: {sorted(remaining)[:12]}")
+        if any(t.device.type == "meta" for t in list(model.parameters()) + list(model.buffers())):
+            raise RuntimeError("Qwen4 reference model contains uninitialized meta tensors")
+        eos = config.eos_token_id
+        stop_ids = [eos] if isinstance(eos, int) else list(eos or [])
+        if "generation_config.json" in manifest["assets"]:
+            gc = json.loads(read_asset(reader, "generation_config.json", manifest))
+            e = gc.get("eos_token_id", [])
+            stop_ids.extend([e] if isinstance(e, int) else e or [])
+        identity = f"{os.path.realpath(path)}:{os.stat(path).st_size}:{os.stat(path).st_mtime_ns}"
+        runtime = TextRuntime(model.eval(), head, refs, config, dtype, stop_ids, identity).eval()
+
+    class Qwen4CLIP(comfy.sd.CLIP):
+        def clone(self, disable_dynamic=False):
+            base = super().clone(disable_dynamic=disable_dynamic)
+            result = Qwen4CLIP(no_init=True)
+            result.__dict__.update(base.__dict__)
+            return result
+
+        def load_model(self, tokens={}):
+            # Full residency is necessary for reference norm/conv/router modules,
+            # which do not implement ComfyUI per-layer low-VRAM casts.
+            required = self.cond_stage_model.memory_estimation_function(tokens, self.patcher.load_device)
+            mm.load_models_gpu([self.patcher], memory_required=required, force_full_load=True)
+            return self.patcher
+
+    target = SimpleNamespace(params={}, clip=lambda **kwargs: runtime,
+                             tokenizer=lambda **kwargs: tokenizer)
+    options.update({"initial_device": torch.device("cpu"), "load_device": load_device,
+                    "offload_device": offload_device, "dtype": dtype})
+    clip = Qwen4CLIP(target=target, embedding_directory=arguments.get("embedding_directory"),
+                    parameters=0, model_options=options, disable_dynamic=True)
+    LOG.info("Qwen4 text runtime loaded packed weights; PLE and token tables remain on CPU")
+    return clip
