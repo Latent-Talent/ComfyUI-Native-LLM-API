@@ -444,7 +444,71 @@ def write_quantized(writer, name, parts, cfg):
     return names
 
 
-def convert(src, dst, records, device, max_error, progress=None, interrupt=None):
+def native_preflight(device):
+    """Exercise the installed native MoE loader on small serialized test banks.
+
+    This intentionally tests the installed version rather than relying on a
+    presumed compatibility with a particular upstream commit.
+    """
+    import torch
+    from safetensors import safe_open
+    from comfy.ops import mixed_precision_ops
+    from .bundle import expert_group_state_dict
+    ops = mixed_precision_ops(compute_dtype=torch.bfloat16)
+    if not hasattr(ops, "MoEExperts"):
+        raise RuntimeError("This ComfyUI installation lacks native MoEExperts")
+    rng = torch.Generator().manual_seed(13)
+    samples = torch.randn((2, 64, 256), generator=rng, dtype=torch.bfloat16)
+    meta = {"shape": [2, 64, 256], "dtype": "BF16"}
+    for label, bits in (("w3a8", 3), ("w4a8", 4), ("int8", 8)):
+        group = {"indices": [0, 1], "parts": {}, "config": None,
+                 "errors": [], "attempts": []}
+        shared = None
+        for w in samples:
+            if bits == 8:
+                parts, cfg, err = quantize_int8(w, device)
+            else:
+                parts, err = quantize_matrix(w, device, bits=bits, codebook=shared)
+                shared = parts["weight_codebook"]
+                cfg = grouped_config(bits)
+            group["config"] = cfg
+            group["errors"].append(err)
+            group["attempts"].append({label: err})
+            for suffix, value in parts.items():
+                if suffix == "weight_codebook":
+                    group["parts"][suffix] = value
+                else:
+                    group["parts"].setdefault(suffix, []).append(value)
+        with tempfile.TemporaryDirectory(prefix="qwen4-native-smoke-") as folder:
+            path = Path(folder) / "bank.safetensors"
+            writer = StreamWriter(path, 1)
+            try:
+                entry = write_bank(writer, "smoke", meta, {label: group})
+                validate_bank(entry, writer.header)
+                writer.finish()
+            finally:
+                writer.close()
+            with safe_open(str(path), framework="pt", device="cpu") as reader:
+                state = expert_group_state_dict(reader, entry["groups"][0])
+                bank = ops.MoEExperts(2, 256, 64, bias=False, device="cpu")
+                bank.load_state_dict(state, strict=True)
+                for i in range(2):
+                    w = samples[i].to(device, torch.float32)
+                    recovered = bank.expert_weight(i).to(device).dequantize().float()
+                    err = ((recovered - w).norm() / w.norm().clamp_min(1e-30)).item() * 100
+                    expected = group["errors"][i]
+                    # Different accumulation/output dtypes may introduce small
+                    # numerical differences, not a packing/layout mismatch.
+                    if not math.isfinite(err) or abs(err - expected) > 0.25:
+                        raise RuntimeError(
+                            f"Native {label} MoE round-trip mismatch: "
+                            f"expert {i}, expected {expected:.3f}%, got {err:.3f}%"
+                        )
+                del state, bank, recovered, w
+        print(f"Native MoEExperts preflight passed: {label}", flush=True)
+
+
+def convert(src, dst, records, device, max_error, progress=None, interrupt=None, require_native=False):
     import torch
     from safetensors import safe_open
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -463,6 +527,11 @@ def convert(src, dst, records, device, max_error, progress=None, interrupt=None)
         sample_parts, _ = quantize_matrix(sample, device, bits=bits)
         quantize_matrix(sample, device, bits=bits, codebook=sample_parts["weight_codebook"])
     quantize_int8(sample, device)
+    if require_native:
+        try:
+            native_preflight(device)
+        except Exception as exc:
+            raise RuntimeError(f"Native ComfyUI MoE preflight failed; no output was written: {exc}") from exc
     plan = estimate_plan(records)
     free = shutil.disk_usage(dst.parent).free
     if free < plan["estimated_bytes"] + (256 << 20):
@@ -576,6 +645,7 @@ def main(argv=None):
     parser.add_argument("--int8-embeddings", action="store_true",
                         help="opt-in rowwise INT8 PLE/token embeddings; requires future runtime support")
     parser.add_argument("--mtp-w4a8", action="store_true", help="opt-in W4A8 for MTP experts only")
+    parser.add_argument("--require-native", action="store_true", help="exercise installed ComfyUI native MoE loader first (ComfyUI must be on PYTHONPATH)")
     parser.add_argument("--max-error", type=float, default=20.0,
                         help="maximum W3A8 reconstruction error; W4A8 and INT8 have tighter caps")
     args = parser.parse_args(argv)
@@ -597,7 +667,7 @@ def main(argv=None):
     print(f"Estimated weight payload: {estimate['estimated_bytes'] / 1e9:.2f} GB (fallbacks may increase it)")
     print(f"Destination: {dst}")
     if not args.dry_run:
-        convert(src, dst, records, args.device, args.max_error)
+        convert(src, dst, records, args.device, args.max_error, require_native=args.require_native)
     return 0
 
 

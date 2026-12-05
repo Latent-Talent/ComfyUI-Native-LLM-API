@@ -83,7 +83,8 @@ class Qwen4W3A8Converter:
         try:
             convert(source, destination, records, device, max_error_pct,
                     progress=progress.update_absolute,
-                    interrupt=mm.throw_exception_if_processing_interrupted)
+                    interrupt=mm.throw_exception_if_processing_interrupted,
+                    require_native=True)
         finally:
             gc.collect()
             mm.soft_empty_cache(force=True)

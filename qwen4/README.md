@@ -147,6 +147,12 @@ recurrent buffers remain original by default. Optional mtp_w4a8 (CLI
 The W3A8 threshold is configurable (20% default); W4A8 is capped at 10%,
 INT8 at 2%. These are reconstruction checks, not inference quality metrics.
 
+Before writing a real checkpoint, the node requires the installed ComfyUI
+MoEExperts loader to round-trip synthetic W3A8, W4A8 and INT8 expert banks.
+It stops before creating the output if any native packing or reconstruction
+check fails. CLI callers can opt in with --require-native and a ComfyUI
+PYTHONPATH. This tests local kernel/loader compatibility, not model quality.
+
 The dry run estimates the weight payload before fallback. The converter
 checks free disk space against that estimate. Actual size also includes
 higher-precision outliers, assets and headers. Conversion cannot resume yet.
