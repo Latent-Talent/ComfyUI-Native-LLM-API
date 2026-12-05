@@ -277,7 +277,9 @@ def nonempty_media_inputs(inputs):
 
 class Qwen4Tokenizer:
     """Use embedded official compatibility tokenizer and template; no remote code."""
-    def __init__(self, reader, manifest):
+    def __init__(self, reader, manifest, config_json=None):
+        self.media_config = config_json
+        self.media_processor = None
         from tokenizers import Tokenizer
         from transformers import PreTrainedTokenizerFast
         import json
@@ -299,13 +301,15 @@ class Qwen4Tokenizer:
 
     def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
         active_media = nonempty_media_inputs(kwargs)
+        if any(name in ("audio", "audios") for name in active_media):
+            raise NotImplementedError("Qwen4 does not support native audio input")
         if active_media:
-            raise NotImplementedError(
-                "Qwen4 currently supports text-only generation. Connected "
-                "media inputs: " + ", ".join(active_media) +
-                ". Disconnect the listed image/video/audio inputs or select "
-                "a model with implemented multimodal support."
-            )
+            from .media import load_processor, prepare_media
+            if self.media_config is None or not self.media_config.get("vision_config"):
+                raise ValueError("Qwen4 checkpoint is missing vision configuration")
+            if self.media_processor is None:
+                self.media_processor = load_processor()
+            return prepare_media(self.media_processor, self.media_config, text, kwargs, return_word_ids)
         if kwargs.get("skip_template"):
             ids = self.backend.encode(text, add_special_tokens=False)
         else:
@@ -378,6 +382,7 @@ class TextRuntime(nn.Module):
         self.stop_ids = set(stop_ids)
         self.identity = identity
         self.options = {}
+        self.vision_source = None
 
     def reset_clip_options(self):
         self.options = {}
@@ -387,6 +392,9 @@ class TextRuntime(nn.Module):
 
     def memory_estimation_function(self, tokens, device=None):
         # Keep room for recurrent state, QSA caches and bounded prefill scratch.
+        from .media import MEDIA_KEY
+        if isinstance(tokens, dict) and MEDIA_KEY in tokens and self.vision_source is not None:
+            return (3 << 30) + self.vision_source.weight_bytes() + (1 << 30)
         return 3 << 30
 
     def encode_token_weights(self, tokens):
@@ -420,12 +428,26 @@ class TextRuntime(nn.Module):
             gen.seed()
         else:
             gen.manual_seed(int(seed))
+        from .media import MEDIA_KEY
+        media = tokens.get(MEDIA_KEY) if isinstance(tokens, dict) else None
+        embeds = pos = delta = None
+        if media is not None:
+            if self.vision_source is None:
+                raise ValueError("Qwen4 vision source unavailable")
+            all_ids = torch.tensor([history], dtype=torch.long, device=device)
+            embeds, pos, delta = self.vision_source.encode(self.transformer, all_ids, media, device)
         # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
         for start in range(0, len(history), 256):
             mm.throw_exception_if_processing_interrupted()
             x = torch.tensor([history[start:start+256]], dtype=torch.long, device=device)
-            out = self.transformer(input_ids=x, cache=cache, use_cache=True)
+            if embeds is None:
+                out = self.transformer(input_ids=x, cache=cache, use_cache=True)
+            else:
+                out = self.transformer(inputs_embeds=embeds[:, start:start+256].to(device),
+                                       ple_input_ids=x, position_ids=pos[:, :, start:start+256],
+                                       cache=cache, use_cache=True)
             cache = out.cache
+        del embeds, pos
         logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
         generated = []
         for _ in range(max_length):
@@ -438,8 +460,12 @@ class TextRuntime(nn.Module):
             report_generated_tokens(generated)
             if len(generated) >= max_length:
                 break
+            decode_position = None
+            if delta is not None:
+                decode_position = (torch.full((3, 1, 1), len(history) + len(generated) - 1,
+                                              device=device, dtype=torch.long) + delta.to(device))
             out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
-                                   cache=cache, use_cache=True)
+                                   position_ids=decode_position, cache=cache, use_cache=True)
             cache = out.cache
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
         if state is not None:
@@ -470,7 +496,7 @@ def build_clip(path, arguments):
         config_json = json.loads(reader.metadata()[CONFIG_META])
         config = refs.config.from_dict(config_json["text_config"])
         config._attn_implementation = "eager"
-        tokenizer = Qwen4Tokenizer(reader, manifest)
+        tokenizer = Qwen4Tokenizer(reader, manifest, config_json)
         # Instantiate only shape placeholders, never allocate full BF16 weights.
         with torch.device("meta"):
             model = refs.model(config)
@@ -500,6 +526,9 @@ def build_clip(path, arguments):
             stop_ids.extend([e] if isinstance(e, int) else e or [])
         identity = f"{os.path.realpath(path)}:{os.stat(path).st_size}:{os.stat(path).st_mtime_ns}"
         runtime = TextRuntime(model.eval(), head, refs, config, dtype, stop_ids, identity).eval()
+        if config_json.get("vision_config"):
+            from .media import VisionSource
+            runtime.vision_source = VisionSource(path, config_json, dtype)
 
     class Qwen4CLIP(comfy.sd.CLIP):
         def clone(self, disable_dynamic=False):
