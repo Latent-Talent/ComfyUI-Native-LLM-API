@@ -156,7 +156,8 @@ class RuntimeTests(unittest.TestCase):
         with torch.device("meta"):
             model = refs.model(cfg)
         reader = WeightReader(Reader(), {"expert_banks": {}, "quantized": {}},
-                              SimpleNamespace(Linear=nn.Linear, MoEExperts=DenseBank), torch.float32)
+                              SimpleNamespace(Linear=nn.Linear, MoEExperts=DenseBank), torch.float32,
+                              bank_chunk=2)
         reader.populate(model, prefix, refs)
         self.assertEqual(set(weights), reader.used)
         self.assertFalse(any(x.is_meta for x in model.parameters()))
@@ -185,3 +186,66 @@ class RuntimeTests(unittest.TestCase):
             ra = model(input_ids=torch.tensor([[12]]), cache=a, use_cache=True)
             rb = model(input_ids=torch.tensor([[12]]), cache=b, use_cache=True)
             torch.testing.assert_close(ra.last_hidden_state, rb.last_hidden_state, rtol=1e-4, atol=1e-5)
+
+            # The writable-cache bridge retains the same reference QSA, PLE,
+            # and recurrent math. Exercise its real lease/append/crop logic
+            # with CPU storage, independent of native CUDA VBAR availability.
+            from contextlib import contextmanager
+            from qwen4.paged_cache import PagedCacheSession, cache_layout
+            layout = cache_layout(cfg, 32, torch.float32)
+            class CPUBacking:
+                def __init__(self):
+                    self.storage = [{name: torch.zeros(shape, dtype=dtype)
+                                     for name, (shape, dtype) in fields.items()}
+                                    for fields in layout]
+                @contextmanager
+                def lease(self, idx):
+                    yield self.storage[idx]
+            ordinary = refs.cache(config=cfg)
+            paged = refs.cache(config=cfg)
+            with PagedCacheSession(paged, model.layers, CPUBacking(), layout):
+                for tokens in ([[3, 4, 5, 6, 7]], [[8, 9]], [[10]]):
+                    ids = torch.tensor(tokens)
+                    ra = model(input_ids=ids, cache=ordinary, use_cache=True)
+                    rb = model(input_ids=ids, cache=paged, use_cache=True)
+                    torch.testing.assert_close(ra.last_hidden_state, rb.last_hidden_state,
+                                               rtol=1e-4, atol=1e-5)
+                    self.assertEqual(int(ordinary.get_seq_length()), int(paged.get_seq_length()))
+                    self.assertTrue(paged.layers[0].recurrent_states[0].is_meta)
+                    self.assertTrue(paged.layers[1].keys.is_meta)
+                # Reject the second verification token, then continue.
+                for cache in (ordinary, paged):
+                    cache.activate_past_recording(recurrent_states_to_keep=1)
+                    model(input_ids=torch.tensor([[11, 12]]), cache=cache, use_cache=True)
+                    cache.crop(-1)
+                ra = model(input_ids=torch.tensor([[13]]), cache=ordinary, use_cache=True)
+                rb = model(input_ids=torch.tensor([[13]]), cache=paged, use_cache=True)
+                torch.testing.assert_close(ra.last_hidden_state, rb.last_hidden_state,
+                                           rtol=1e-4, atol=1e-5)
+                self.assertEqual(int(ordinary.get_seq_length()), int(paged.get_seq_length()))
+            self.assertNotIn("crop", vars(paged))
+            self.assertNotIn("update", vars(paged.layers[1]))
+            self.assertFalse(any(layer._forward_pre_hooks for layer in model.layers))
+
+            # Adapt reference direct-access modules using a tiny mock of
+            # Comfy's cast interface; resident CPU math must remain identical.
+            import sys
+            import types
+            from unittest.mock import patch
+            from qwen4.residency import adapt_text_direct_modules
+            class CastWeightBiasOp:
+                comfy_cast_weights = False
+                weight_function = []
+                bias_function = []
+            ops = types.ModuleType("comfy.ops")
+            ops.CastWeightBiasOp = CastWeightBiasOp
+            comfy = types.ModuleType("comfy")
+            comfy.ops = ops
+            with patch.dict(sys.modules, {"comfy": comfy, "comfy.ops": ops}):
+                adapt_text_direct_modules(model)
+                ids = torch.tensor([[3, 4, 5, 6, 7]])
+                a = dense(input_ids=ids, cache=refs.cache(config=cfg), use_cache=True)
+                b = model(input_ids=ids, cache=refs.cache(config=cfg), use_cache=True)
+                torch.testing.assert_close(a.last_hidden_state, b.last_hidden_state,
+                                           rtol=1e-4, atol=1e-5)
+
