@@ -44,7 +44,7 @@ class Qwen4CLIPLoader:
         }, "optional": {
             "expert_execution": (["auto", "staged", "reference"], {"default": "auto", "tooltip": "Auto uses GPU-routed grouped packed GEMV/GEMM when compatible, with numerical self-check and native staged fallback. Staged leases each bank once per projection. Reference uses original per-expert calls."}),
             "ple_convolution": (["auto", "torch", "reference"], {"default": "auto", "tooltip": "Auto uses the fused dilated PLE kernel when available. Torch uses direct PyTorch convolution; reference retains upstream dispatch."}),
-            "qsa_attention": (["eager", "sdpa"], {"default": "eager", "tooltip": "SDPA uses PyTorch fused attention with the reference QSA mask. Compare outputs and speed to eager before relying on it."}),
+            "qsa_attention": (["eager", "sdpa", "sparse"], {"default": "eager", "tooltip": "SDPA uses PyTorch fused attention with the reference mask. Sparse gathers selected KV rows at long context during small-batch decoding, with reference fallback. Benchmark separately."}),
             "layer_prefetch": ("BOOLEAN", {"default": False, "tooltip": "Experimental native AIMDO resident-layer prefetch. Only leases fully resident VBAR groups; falls back to ordinary casts on misses. Benchmark separately."}),
         }}
 
