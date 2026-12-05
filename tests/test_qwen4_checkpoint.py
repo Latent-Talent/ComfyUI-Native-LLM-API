@@ -107,6 +107,27 @@ class Qwen4CheckpointTests(unittest.TestCase):
         path = self.file("converted.safetensors", keys)
         self.assertEqual(probe([path]).architecture, "qwen4_moe")
 
+    def test_packed_hyperconnection_weights_keep_architecture_identification(self):
+        original = qwen4_keys()
+        quantized = {}
+        for name, shape in original.items():
+            if "hyper_connection." in name and name.endswith(".weight"):
+                quantized[name[:-7] + ".qweight"] = (128,)
+            else:
+                quantized[name] = shape
+        path = self.file("qwen4-w3a8.safetensors", quantized)
+        self.assertEqual(probe([path]).architecture, "qwen4_moe")
+
+    def test_mismatched_qwen4_sidecar_is_ignored(self):
+        path = self.file("qwen4.safetensors", qwen4_keys())
+        wrong = official_config()
+        wrong["text_config"]["hidden_size"] = 4096
+        (self.folder / "config.json").write_text(json.dumps(wrong), "utf-8")
+        ckpt = probe([path])
+        self.assertEqual(ckpt.hidden_size, 2048)
+        self.assertEqual(ckpt.config_source, "tensor_shapes")
+        self.assertIsNone(ckpt.num_experts)
+
     def test_real_qwen3_8_signature_is_not_qwen4(self):
         keys = {
             "model.language_model.layers.0.linear_attn.A_log": (32,),
