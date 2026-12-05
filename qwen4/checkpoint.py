@@ -250,3 +250,24 @@ def probe(ckpt_paths: Sequence[str]) -> Qwen4Checkpoint | None:
         config_source="sidecar" if sidecar else "tensor_shapes",
         config=sidecar,
     )
+
+
+
+def main(argv=None):
+    """Standalone metadata probe: does not import ComfyUI or load tensor bytes."""
+    import argparse
+    from dataclasses import asdict
+    parser = argparse.ArgumentParser(description="Inspect Qwen4 safetensors header signatures")
+    parser.add_argument("checkpoints", nargs="+", help="Single consolidated .safetensors or all shards")
+    args = parser.parse_args(argv)
+    result = probe(args.checkpoints)
+    if result is None:
+        print("Qwen4 signature NOT detected. Supply a complete checkpoint or all shards.")
+        return 1
+    print(json.dumps(asdict(result), indent=2))
+    print("Detection only: native Qwen4 generation is not implemented yet.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
