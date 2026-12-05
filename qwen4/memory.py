@@ -5,6 +5,7 @@ not nn.Modules/Parameters: generic model .to(cuda) must not relocate them.
 The native runtime will supply the Qwen4-specific n-gram IDs.
 """
 from collections import Counter
+from bisect import bisect_right
 import math
 import re
 
@@ -168,7 +169,21 @@ class ShardedCPUEmbedding:
             # Assemble selected rows on the host. Avoid one GPU transfer
             # and index-copy kernel per active shard (especially during decode).
             result = torch.empty((flat.numel(), self.width), dtype=dtype, device="cpu")
-            if flat.numel():
+            if 0 < flat.numel() <= 32:
+                # Tiny PLE lookups: avoid several PyTorch CPU sort/nonzero/
+                # index-select launches per shard. Each row is read once.
+                by_shard = {}
+                for pos, index in enumerate(flat.tolist()):
+                    shard = bisect_right(self.ends, index)
+                    base = self.ends[shard-1] if shard else 0
+                    by_shard.setdefault(shard, ([], []))
+                    by_shard[shard][0].append(pos)
+                    by_shard[shard][1].append(index-base)
+                for shard, (positions, local_ids) in by_shard.items():
+                    p = torch.tensor(positions,dtype=torch.long)
+                    rows = self.tables[shard].lookup(torch.tensor(local_ids,dtype=torch.long),"cpu",dtype)
+                    result.index_copy_(0,p,rows)
+            elif flat.numel():
                 shard_ids = torch.bucketize(flat, torch.tensor(self.ends[:-1]), right=True)
                 for i in shard_ids.unique().tolist():
                     positions = (shard_ids == i).nonzero(as_tuple=True)[0]
