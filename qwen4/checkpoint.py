@@ -171,7 +171,7 @@ def probe(ckpt_paths: Sequence[str]) -> Qwen4Checkpoint | None:
     control. Multiple files are supported only when the caller supplies ALL
     paths (ComfyUI's stock single CLIPLoader supplies one).
     """
-    if not isinstance(ckpt_paths, (list, tuple)) or not ckpt_paths:
+    if not isinstance(ckpt_paths, (list, tuple)) or not ckpt_paths or len(ckpt_paths) > 128:
         return None
     identities = tuple(_identity(path) for path in ckpt_paths)
     if any(i is None for i in identities):
@@ -189,10 +189,10 @@ def probe(ckpt_paths: Sequence[str]) -> Qwen4Checkpoint | None:
         return None
     cores = {_core_name(name): shape for name, shape in tensors.items()}
     names = tuple(cores)
-    attn_hc = any(".attn_hyper_connection.input_mix_weight_down.weight" in name for name in names)
-    mlp_hc = any(".mlp_hyper_connection.input_mix_weight_up.weight" in name for name in names)
-    experts = any(".mlp.experts.gate_up_proj" in name for name in names)
-    moe_gate = any(".mlp.gate.weight" in name for name in names)
+    attn_hc = any(".attn_hyper_connection." in name for name in names)
+    mlp_hc = any(".mlp_hyper_connection." in name for name in names)
+    experts = any(".mlp.experts." in name for name in names)
+    moe_gate = any(".mlp.gate." in name for name in names)
     deltanet = any(".linear_attn.A_log" in name for name in names)
     sparse = any(".self_attn.indexer." in name for name in names)
     ple = any(".ple.ple_embedding." in name for name in names)
@@ -213,6 +213,11 @@ def probe(ckpt_paths: Sequence[str]) -> Qwen4Checkpoint | None:
                          if x and ".ple." in name})
     hidden = embedding[-1] if embedding and len(embedding) == 2 else None
     vocab = embedding[0] if embedding and len(embedding) == 2 else None
+    if ((hidden is not None and sidecar.get("hidden_size", hidden) != hidden)
+            or (vocab is not None and sidecar.get("vocab_size", vocab) != vocab)):
+        # A sidecar from a different checkpoint must not influence inference
+        # parameters, even when its family string is Qwen4.
+        sidecar = {}
     if hidden is None and hc_norm and sidecar.get("hc_count"):
         if hc_norm[0] % sidecar["hc_count"] == 0:
             hidden = hc_norm[0] // sidecar["hc_count"]
