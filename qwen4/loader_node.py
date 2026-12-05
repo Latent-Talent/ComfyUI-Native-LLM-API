@@ -1,0 +1,73 @@
+"""Dedicated workflow-local Qwen4 CLIP loader and benchmark controls."""
+from pathlib import Path
+
+from .loader_settings import validate_settings
+
+LLM_PREFIX = "[LLM] "
+
+
+def model_names(folder_paths):
+    # Preserve the normal CLIPLoader directory list (including extra paths).
+    names = [name for name in folder_paths.get_filename_list("text_encoders")
+             if name.lower().endswith((".safetensors", ".sft"))]
+    # The Qwen4 converter writes to models/LLM, which stock ComfyUI may not register.
+    root = Path(folder_paths.models_dir) / "LLM"
+    if root.is_dir():
+        for path in sorted(root.rglob("*.safetensors")):
+            if path.is_file():
+                names.append(LLM_PREFIX + path.relative_to(root).as_posix())
+    return list(dict.fromkeys(names))
+
+
+def checkpoint_path(folder_paths, name):
+    if name.startswith(LLM_PREFIX):
+        root = (Path(folder_paths.models_dir) / "LLM").resolve()
+        path = (root / name[len(LLM_PREFIX):]).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("Invalid Qwen4 LLM checkpoint path")
+        return str(path)
+    return folder_paths.get_full_path_or_raise("text_encoders", name)
+
+
+class Qwen4CLIPLoader:
+    @classmethod
+    def INPUT_TYPES(cls):
+        import folder_paths
+        return {"required": {
+            "clip_name": (model_names(folder_paths), {"tooltip": "Select a converted Qwen4 v2 checkpoint from the standard text_encoders folders or models/LLM."}),
+            "vram_mode": (["auto", "dynamic", "full"], {"default": "auto", "tooltip": "Auto chooses native AIMDO when supported. Dynamic requires AIMDO. Full keeps all text weights resident for baseline comparison."}),
+            "cache_mode": (["resident", "paged"], {"default": "resident", "tooltip": "Resident is the ordinary GPU generation cache. Paged uses experimental writable AIMDO KV/recurrent storage and requires dynamic VRAM."}),
+            "expert_page_size": ("INT", {"default": 16, "min": 1, "max": 256, "step": 1, "tooltip": "Maximum experts per pageable bank, including the MTP head. Ignored in full mode; 256 uses whole precision groups."}),
+            "mtp_override": (["node", "off", "2"], {"default": "node", "tooltip": "Node follows Generate Text's MTP option. Off forces ordinary decode; 2 requests one speculative draft token per verification pass. Profiling disables MTP."}),
+            "prefill_chunk_size": ("INT", {"default": 256, "min": 1, "max": 1024, "step": 32, "tooltip": "Maximum tokens per prompt prefill forward. Larger chunks may improve throughput but require more scratch VRAM."}),
+            "profile_decode": ("BOOLEAN", {"default": False, "tooltip": "Profile a single ordinary decode step with synchronous layer timings. Disables MTP and should be off when measuring normal throughput."}),
+        }}
+
+    RETURN_TYPES = ("CLIP",)
+    RETURN_NAMES = ("clip",)
+    FUNCTION = "load_clip"
+    CATEGORY = "Native LLM API/Qwen4"
+    DESCRIPTION = "Load a native converted Qwen4 checkpoint with explicit per-workflow VRAM, cache, expert page, MTP and profiling settings. No environment variables required."
+
+    @classmethod
+    def IS_CHANGED(cls, clip_name, **kwargs):
+        import folder_paths
+        p = Path(checkpoint_path(folder_paths, clip_name))
+        st = p.stat()
+        return (str(p), st.st_size, st.st_mtime_ns)
+
+    def load_clip(self, clip_name, vram_mode, cache_mode, expert_page_size,
+                  mtp_override, prefill_chunk_size, profile_decode):
+        import folder_paths
+        from .loader import maybe_load
+        settings = validate_settings(vram_mode, cache_mode, expert_page_size,
+                                     mtp_override, prefill_chunk_size, profile_decode)
+        path = checkpoint_path(folder_paths, clip_name)
+        # Explicit test settings must not reuse the stock loader's hot model.
+        # The normal node execution cache reuses unchanged workflow outputs.
+        clip = maybe_load({"ckpt_paths": [path],
+                           "embedding_directory": folder_paths.get_folder_paths("embeddings"),
+                           "model_options": {"qwen4_settings": settings}})
+        if clip is None:
+            raise ValueError("Qwen4 CLIP Loader requires a recognized converted Qwen4 checkpoint")
+        return (clip,)
