@@ -137,10 +137,11 @@ def _geometry(weight, bank):
     if q.ndim != 2 or q.shape[0] != bank.num_experts * n or not q.is_contiguous():
         return None
     bits = q.shape[1] * 8 // k
-    cb, rel, channel = p.codebook, p.scale, p.s_channel
+    cb, rel, channel = (getattr(p, "codebook", None), getattr(p, "scale", None),
+                        getattr(p, "s_channel", None))
     if (bits not in (3, 4) or q.shape[1] * 8 != k * bits
             or p.group_size != 16 or p.convrot_groupsize != 256 or k % 256
-            or cb is None or cb.numel() != 2 ** bits or channel is None
+            or cb is None or cb.numel() != 2 ** bits or channel is None or rel is None
             or rel.shape != (q.shape[0], k // p.group_size)
             or channel.numel() != q.shape[0]
             or any(not t.is_contiguous() for t in (cb, rel, channel))
@@ -153,7 +154,7 @@ def eligible(packed, x):
     return (triton is not None and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)
             and torch.version.hip is None and all(
                 callable(getattr(b, "_cast_bank", None))
-                and _geometry(b.weight, b) is not None
+                and _geometry(getattr(b, "weight", None), b) is not None
                 and not getattr(b, "_qwen4_grouped_failed", False)
                 and not getattr(b, "weight_function", ())
                 and not getattr(b, "bias_function", ())
