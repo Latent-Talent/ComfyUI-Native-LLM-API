@@ -27,6 +27,25 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(list(m.buffers()))
         torch.testing.assert_close(m(torch.tensor([1])), torch.tensor([[3., 4.]]))
 
+    def test_empty_optional_media_do_not_reject_text_generation(self):
+        from qwen4.runtime import nonempty_media_inputs
+        self.assertEqual(nonempty_media_inputs({
+            "image": None, "images": [], "video": None, "videos": {},
+            "audio": None, "audios": (),
+        }), [])
+        self.assertEqual(nonempty_media_inputs({"image": torch.empty(0)}), [])
+
+    def test_real_media_is_identified_without_silently_dropping_it(self):
+        from qwen4.runtime import nonempty_media_inputs
+        active = nonempty_media_inputs({
+            "image": torch.zeros((1, 64, 64, 3)),
+            "images": [],
+            "videos": {"video1": torch.zeros((1, 1, 8, 8, 3))},
+            "audio": {"waveform": torch.zeros((1, 1024))},
+        })
+        self.assertEqual(active, ["image", "videos", "audio"])
+        self.assertEqual(nonempty_media_inputs({"videos": "connected"}), ["videos"])
+
     def test_sampling_and_token_contract(self):
         from qwen4.runtime import token_ids, sample_token
         self.assertEqual(token_ids({"qwen4": [[(1, 1.), (2, 1.)]]}), [1, 2])
