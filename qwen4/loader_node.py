@@ -36,7 +36,7 @@ class Qwen4CLIPLoader:
         return {"required": {
             "clip_name": (model_names(folder_paths), {"tooltip": "Select a converted Qwen4 v2 checkpoint from the standard text_encoders folders or models/LLM."}),
             "vram_mode": (["auto", "dynamic", "full"], {"default": "auto", "tooltip": "Auto chooses native AIMDO when supported. Dynamic requires AIMDO. Full keeps all text weights resident for baseline comparison."}),
-            "cache_mode": (["resident", "paged"], {"default": "resident", "tooltip": "Resident is the ordinary GPU generation cache. Paged uses experimental writable AIMDO KV/recurrent storage and requires dynamic VRAM."}),
+            "cache_mode": (["resident", "preallocated", "paged"], {"default": "resident", "tooltip": "Resident grows ordinary GPU KV storage. Preallocated reserves fixed-capacity GPU KV arrays to avoid repeated history copies. Paged uses experimental writable AIMDO storage and requires dynamic VRAM."}),
             "expert_page_size": ("INT", {"default": 16, "min": 1, "max": 256, "step": 1, "tooltip": "Maximum experts per pageable bank, including the MTP head. Ignored in full mode; 256 uses whole precision groups."}),
             "mtp_override": (["node", "off", "2"], {"default": "node", "tooltip": "Node follows Generate Text's MTP option. Off forces ordinary decode; 2 requests one speculative draft token per verification pass. Profiling disables MTP."}),
             "prefill_chunk_size": ("INT", {"default": 256, "min": 1, "max": 1024, "step": 1, "tooltip": "Maximum tokens per prompt prefill forward. Larger chunks may improve throughput but require more scratch VRAM."}),
