@@ -78,8 +78,9 @@ def _short_conv(self, hidden_states, cache, **kwargs):
                 # Check the actual full convolution once, before using it.
                 torch.testing.assert_close(y, reference_conv(x,w,dilation), rtol=.02, atol=.01)
                 self._qwen4_ple_checked = True
-        except (RuntimeError, AssertionError, ValueError, ImportError, AttributeError) as exc:
-            if isinstance(exc, torch.OutOfMemoryError):
+        except Exception as exc:
+            from .kernel_errors import fatal_cuda_error
+            if fatal_cuda_error(exc):
                 raise
             self._qwen4_ple_failed = True
             LOG.warning("Qwen4 PLE fused convolution unavailable: %s", exc)
