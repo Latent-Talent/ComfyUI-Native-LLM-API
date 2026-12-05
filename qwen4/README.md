@@ -267,6 +267,66 @@ require reconversion.
 
 ### Workflow-level configuration
 
+### Optimized inference backends
+
+The experimental native grouped path consumes the existing converter's
+canonical W3A8 / asymmetric W4A8 / compatible rowwise ConvRot INT8 weights.
+It shares native Kitchen activation quantization across routed experts,
+uses GPU scheduling and grouped GEMM for prefill, and grouped GEMV for
+small decode batches. It does not expand all experts to BF16 or require
+checkpoint conversion. The reference fallback uses one native bank lease
+per active projection rather than repeated casts of the same bank.
+
+The first grouped call for each bank and shape class compares against
+the native Kitchen expert operation. A numerical or compiler compatibility
+failure disables that grouped path for the layer. Fatal CUDA errors are
+not hidden. First-run compilation and numerical checks can be expensive;
+compare warm runs as well as cold runs.
+
+Recommended initial benchmark on a 24 GB RTX 4090 with the 15.78 GiB
+language weights: dynamic VRAM, resident cache, expert page size 256,
+MTP off, prefill chunk 512, profile off, expert execution auto, PLE auto,
+QSA eager, layer prefetch off, hyper fusion off. Use the same prompt and
+128-token limit. Compare against expert execution staged, then reference;
+compare full versus dynamic with the same optimized backend.
+
+Additional workflow settings:
+
+- expert_execution: auto (grouped kernels with staged fallback), staged
+  (one bank lease per projection), reference (old expert loop).
+- ple_convolution: auto (guarded dilated Triton kernel), torch, reference.
+- cache_mode: resident (reference growing GPU cache), preallocated (fixed
+  GPU K/V storage with logical length and rollback), paged (experimental
+  native writable AIMDO).
+- qsa_attention: eager, sdpa (dense selected mask), sparse (selected-KV
+  gather for long contexts and small decode batches).
+- layer_prefetch: opt-in scoped native resident-layer pinning, not
+  asynchronous cross-layer lookahead.
+- hyper_fusion: opt-in fused HyperConnection mixing and reinjection.
+- mtp_override: node, off, auto (performance-tuned for requests of at
+  least 96 tokens), 2 (forced one-draft verification). Auto measures
+  ordinary target decode and speculative decode, retaining the target
+  cache and switching to ordinary decoding if slower.
+
+The runtime reports actual grouped/staged/reference layer dispatch counts,
+prefill/decode speed, cache storage, and MTP target/draft prefill times.
+The new kernels are experimental until CUDA tests pass. CPU CI exercises
+routing, reference parity, cache rollback, sparse selection and fallback
+math but does not certify RTX 4090 speed or AIMDO kernel behavior. Run the
+optional CUDA tests in the installed ComfyUI Python environment:
+
+```bash
+cd ~/ComfyUI/custom_nodes/ComfyUI-Native-LLM-API
+../../.venv/bin/python -m unittest discover -s tests -p 'test_qwen4_optimization.py' -v
+```
+
+Whole-model CUDA graph capture is deliberately not enabled: reference
+DynamicCache, CPU embedding lookups, variable-length generation and
+AIMDO VBAR lifetimes require a separately validated graph-safe state
+and allocation design. Scoped layer pinning is not a claim of graph
+support.
+
+
 Use **Qwen4 CLIP Loader** under Native LLM API / Qwen4 instead of the stock
 CLIPLoader. It accepts the same converted v2 checkpoint and outputs a normal
 CLIP connection. The controls are saved in the workflow and override the
@@ -285,7 +345,7 @@ limit, with profiling off, resident cache, and prefill chunk size 256:
 | E | dynamic | off | 64 |
 | F | dynamic | off | 256 |
 
-MTP override "node" follows Generate Text, "off" disables it, and "2"
+MTP override "node" follows Generate Text, "off" disables it, "auto" measures speed, and "2"
 requests one draft token. Profile decode is a separate diagnostic that
 disables MTP. The paged cache is experimental; test it separately after
 the resident-cache comparisons. Changing loader settings rebuilds the CLIP
