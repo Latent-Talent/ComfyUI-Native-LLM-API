@@ -87,6 +87,19 @@ class RuntimeTests(unittest.TestCase):
                 a, b = F.linear(x[token], gate[e]).chunk(2)
                 expected[token] += F.linear(F.silu(a) * b, down[e]) * scores[token, j]
         torch.testing.assert_close(routed(x, ids, scores), expected)
+        # Single-token decode follows the same routing math as the batch path.
+        for i in range(len(x)):
+            torch.testing.assert_close(routed(x[i:i+1], ids[i:i+1], scores[i:i+1]),
+                                       expected[i:i+1])
+        # Duplicate routed assignments retain the original accumulation order.
+        repeated = torch.tensor([[2, 0, 2]])
+        scores2 = torch.tensor([[.2, .3, .5]])
+        expected2 = torch.zeros_like(x[:1])
+        for slot in (1, 0, 2):
+            e = int(repeated[0, slot])
+            a, b = F.linear(x[:1], gate[e]).chunk(2, dim=-1)
+            expected2 += F.linear(F.silu(a) * b, down[e]) * scores2[0, slot]
+        torch.testing.assert_close(routed(x[:1], repeated, scores2), expected2)
 
 
     def test_reference_model_meta_loading_and_cache(self):
