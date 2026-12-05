@@ -38,7 +38,7 @@ Hugging Face `model.safetensors.index.json`. For normal node loading, use
 a consolidated ComfyUI checkpoint (such as the planned W3A8 conversion).
 Multi-shard classification is provided for diagnostics and future loaders.
 
-The sidecar is used only when `model_type` is `qwen4_moe` and
+Embedded configuration takes priority over an adjacent config.json. Configuration is used only when `model_type` is `qwen4_moe` and
 `text_config.model_type` is `qwen4_moe_text`. Filename or config alone
 never triggers interception.
 
@@ -88,7 +88,24 @@ W3A8 matrix operations are not tested or implemented by this milestone.
 - [ComfyUI native Qwen3.5 conventions](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/text_encoders/qwen35.py)
 
 
-## Offline W3A8 converter (experimental checkpoint format)
+## Qwen4 W3A8 Converter node (experimental checkpoint format)
+
+Add **Qwen4 W3A8 Converter** from Native LLM API / Qwen4 to an otherwise
+empty workflow and queue it. No CLIP or model input is needed. The source
+folder is relative to ComfyUI/models/LLM (absolute paths also accepted).
+Default output is Qwen4-35B-A3B-Uncensored-W3A8.safetensors in that same LLM
+folder. INT8 embeddings are enabled by default in the node; switch off for
+original precision. Dry run checks headers and assets without clearing models
+or writing files. The converter refuses to overwrite existing checkpoints.
+
+The node clears the shared CLIP cache, unloads ComfyUI-managed models, runs
+Python garbage collection and empties the CUDA allocator cache before
+conversion. It also reports free GPU memory, progress and honors queue
+interrupts at tensor/expert/chunk boundaries. It cannot forcibly free live
+references in the active executor or memory allocated by other processes.
+Use a standalone workflow; restart ComfyUI first if GPU memory stays occupied.
+
+## Offline CLI
 
 Use the original downloaded Hugging Face directory containing config.json,
 model.safetensors.index.json and all referenced shards. Requires PyTorch,
@@ -109,11 +126,13 @@ sharded PLE n-gram tables (rowwise INT8, no rotation). Default keeps these
 tables at original precision for the first reference conversion; INT8 lookup
 requires explicit runtime integration, including any tied output weights.
 
-The output sibling directory ends in -W3A8 and contains a consolidated
-model.safetensors, copied configuration/tokenizer/processor files, and
-qwen4_quantization.json. The original HF directory is untouched. The output
-is streamed into a temporary sibling directory and published only after
-validation; failed conversions must be restarted. Ensure sufficient disk
+The output is a single sibling file ending in -W3A8.safetensors.
+The configuration, tokenizer, processor assets and quantization manifest
+are embedded as raw uint8 tensors; config.json is also stored in header
+metadata for header-only detection. No external sidecar is needed. The
+original HF directory is untouched. The output is streamed into a temporary
+sibling directory and published only after validation; failed conversions
+must be restarted. Ensure sufficient disk
 space for the output (potentially large because embeddings, vision and MTP
 are preserved). No additional complete payload is written.
 
@@ -132,9 +151,10 @@ Original names remain present, but a quantized weight holds packed bytes,
 not the original dense shape. For ordinary linears the companion keys are
 <module>.weight_s_rel, <module>.weight_s_channel, <module>.weight_codebook
 and <module>.comfy_quant. For stacked expert parameters without a .weight
-suffix, companions are appended directly to the parameter name. The manifest
-maps each original name to its components, original shape/dtype and expert
-axis. Use it to dispatch each expert with the correct packed layout; do not
+suffix, companions are appended directly to the parameter name. The embedded manifest (qwen4.bundle.read_manifest) maps each original name
+to its components, original shape/dtype and expert axis. Use
+qwen4.bundle.read_asset for the original tokenizer/processor assets; do not
+send reserved __qwen4_bundle__. tensors into model parameter loading. Use it to dispatch each expert with the correct packed layout; do not
 feed stacked banks to ordinary dense Linear. Embedding INT8 uses weight_scale
 and int8_tensorwise metadata. The copied HF config is architectural metadata,
 not an assertion that Transformers can directly load packed weights.

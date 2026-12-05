@@ -10,6 +10,7 @@ import argparse
 from collections import Counter
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -17,6 +18,7 @@ import struct
 import tempfile
 
 from .checkpoint import probe
+from .bundle import PREFIX, asset_files, write_bundle, read_manifest, read_asset
 
 FORMAT = "qwen4-comfy-w3a8-v1"
 CORE = re.compile(r"^(?:model\.language_model|language_model)\.layers\.\d+\.")
@@ -81,6 +83,7 @@ def read_header(path):
 
 
 def source_plan(src, int8_embeddings=False):
+    asset_files(src)
     config = json.loads((src / "config.json").read_text("utf-8"))
     if config.get("model_type") != "qwen4_moe":
         raise ValueError("Expected a Qwen4 MoE HF checkpoint")
@@ -100,6 +103,8 @@ def source_plan(src, int8_embeddings=False):
         base, header = read_header(path)
         paths.append(str(path))
         for name, meta in header.items():
+            if name.startswith(PREFIX):
+                raise ValueError(f"Reserved bundle tensor name in source: {name}")
             if name in seen or weight_map.get(name) != filename:
                 raise ValueError(f"Duplicate or inconsistent HF index tensor: {name}")
             seen.add(name)
@@ -141,13 +146,19 @@ class StreamWriter:
                              "data_offsets": [self.offset, self.offset + nbytes]}
         self.offset += nbytes
 
-    def copy(self, path, base, name, meta):
+    def bytes(self, name, data):
+        self._record(name, [len(data)], "U8", len(data))
+        self.f.write(data)
+
+    def copy(self, path, base, name, meta, interrupt=None):
         start, end = meta["data_offsets"]
         self._record(name, meta["shape"], meta["dtype"], end - start)
         with path.open("rb") as source:
             source.seek(base + start)
             remaining = end - start
             while remaining:
+                if interrupt:
+                    interrupt()
                 data = source.read(min(16 << 20, remaining))
                 if not data:
                     raise IOError(f"Truncated source tensor: {name}")
@@ -203,7 +214,7 @@ def quantize_matrix(w, device):
                 "weight_codebook": p.codebook.cpu()}, err
 
 
-def quantize_embeddings(reader, name, shape, device):
+def quantize_embeddings(reader, name, shape, device, interrupt=None):
     import torch
     q, scales = [], []
     se = sw = 0.0
@@ -211,6 +222,8 @@ def quantize_embeddings(reader, name, shape, device):
     rows = max(1, min(32768, (4 << 20) // shape[1]))
     with torch.no_grad():
         for start in range(0, shape[0], rows):
+            if interrupt:
+                interrupt()
             w = reader.get_slice(name)[start:start + rows].to(device, torch.float32)
             s = (w.abs().amax(dim=1, keepdim=True) / 127).clamp_min(1e-30)
             v = (w / s).round().clamp(-127, 127).to(torch.int8)
@@ -221,11 +234,11 @@ def quantize_embeddings(reader, name, shape, device):
     return {"packed": torch.cat(q), "weight_scale": torch.cat(scales)}, math.sqrt(se / max(sw, 1e-30)) * 100
 
 
-def quantize_record(reader, name, meta, mode, device):
+def quantize_record(reader, name, meta, mode, device, interrupt=None):
     import torch
     shape = meta["shape"]
     if mode == "embedding-int8":
-        parts, err = quantize_embeddings(reader, name, shape, device)
+        parts, err = quantize_embeddings(reader, name, shape, device, interrupt)
         cfg = {"format": "int8_tensorwise"}
         return parts, cfg, err
     cfg = {"format": "w3a8_int8", "group_size": 16,
@@ -238,6 +251,8 @@ def quantize_record(reader, name, meta, mode, device):
     bank = {}
     worst = 0.0
     for i in range(shape[0]):
+        if interrupt:
+            interrupt()
         parts, err = quantize_matrix(reader.get_slice(name)[i:i + 1][0], device)
         worst = max(worst, err)
         for suffix, value in parts.items():
@@ -259,41 +274,50 @@ def write_quantized(writer, name, parts, cfg):
     return names
 
 
-def convert(src, dst, records, device, max_error):
+def convert(src, dst, records, device, max_error, progress=None, interrupt=None):
     import torch
     from safetensors import safe_open
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable in this Python environment")
+    if dst.suffix.lower() != ".safetensors":
+        raise ValueError("Destination must be a .safetensors file")
     if dst.exists():
         raise FileExistsError(f"Destination already exists: {dst}")
+    if interrupt:
+        interrupt()
     if not dst.parent.is_dir():
         raise ValueError("Destination parent must exist")
     # Validate the backend before writing any model bytes.
     quantize_matrix(torch.randn(64, 256, dtype=torch.bfloat16), device)
-    stage = Path(tempfile.mkdtemp(prefix=dst.name + ".partial-", dir=dst.parent))
+    stage = Path(tempfile.mkdtemp(prefix=".qwen4-partial-", dir=dst.parent))
+    temporary_file = stage / dst.name
     writer = None
     try:
-        writer = StreamWriter(stage / "model.safetensors", len(records))
+        writer = StreamWriter(temporary_file, len(records))
         manifest = {"format": FORMAT, "source": src.name, "device": device,
                     "quantized": {}, "fallback_bf16": {}, "copied_count": 0}
         last = None
         from contextlib import ExitStack
         with ExitStack() as stack:
             for i, (path, base, name, meta, mode) in enumerate(records, 1):
+                if interrupt:
+                    interrupt()
+                if progress:
+                    progress(i - 1, len(records) + 1)
                 if path != last:
                     stack.close()
                     reader = stack.enter_context(safe_open(str(path), framework="pt", device="cpu"))
                     last = path
                     print(f"Shard {path.name}", flush=True)
                 if mode == "copy":
-                    writer.copy(path, base, name, meta)
+                    writer.copy(path, base, name, meta, interrupt)
                     manifest["copied_count"] += 1
                     continue
-                parts, cfg, err = quantize_record(reader, name, meta, mode, device)
+                parts, cfg, err = quantize_record(reader, name, meta, mode, device, interrupt)
                 # Error threshold is a reconstruction check, not a quality claim.
                 threshold = 2.0 if mode == "embedding-int8" else max_error
                 if not math.isfinite(err) or err > threshold:
-                    writer.copy(path, base, name, meta)
+                    writer.copy(path, base, name, meta, interrupt)
                     manifest["fallback_bf16"][name] = {"relative_error_pct": err if math.isfinite(err) else None}
                     manifest["copied_count"] += 1
                     print(f"  {i}/{len(records)} KEEP original {name}: error={err:.3f}%", flush=True)
@@ -307,16 +331,18 @@ def convert(src, dst, records, device, max_error):
                 del parts
         if not any(v["mode"] == "expert-w3a8" for v in manifest["quantized"].values()):
             raise RuntimeError("No expert banks passed conversion validation")
+        assets = write_bundle(writer, src, manifest)
         writer.finish()
-        # Keep all top-level configuration/tokenizer/processor assets, never copy
-        # original shard index (it references files that no longer exist).
-        for path in src.iterdir():
-            if (path.is_file() and not path.name.startswith(".")
-                    and path.name != "model.safetensors.index.json"
-                    and path.suffix.lower() not in {".safetensors", ".bin", ".pt", ".pth", ".gguf", ".ckpt", ".sft"}):
-                shutil.copy2(path, stage / path.name)
-        (stage / "qwen4_quantization.json").write_text(json.dumps(manifest, indent=2, allow_nan=False), "utf-8")
-        with safe_open(str(stage / "model.safetensors"), framework="pt", device="cpu") as check:
+        if progress:
+            progress(len(records), len(records) + 1)
+        with safe_open(str(temporary_file), framework="pt", device="cpu") as check:
+            if read_manifest(check) != manifest:
+                raise RuntimeError("Embedded manifest failed validation")
+            for relative, path in assets.items():
+                if interrupt:
+                    interrupt()
+                if read_asset(check, relative, manifest) != path.read_bytes():
+                    raise RuntimeError(f"Embedded asset differs: {relative}")
             if set(check.keys()) != set(writer.header) - {"__metadata__"}:
                 raise RuntimeError("Output key validation failed")
             for _, _, name, meta, _ in records:
@@ -326,18 +352,22 @@ def convert(src, dst, records, device, max_error):
                     sl = check.get_slice(name)
                     if list(sl.get_shape()) != meta["shape"] or sl.get_dtype() != meta["dtype"]:
                         raise RuntimeError(f"Passthrough tensor changed shape/dtype: {name}")
-        detected = probe([str(stage / "model.safetensors")])
+        detected = probe([str(temporary_file)])
         if not detected or not detected.has_mtp or not detected.has_vision:
             raise RuntimeError("Converted checkpoint lost required architecture markers")
-        if dst.exists():
-            raise FileExistsError(dst)
-        stage.rename(dst)
+        if interrupt:
+            interrupt()
+        # Atomic no-overwrite publication, on the same filesystem.
+        os.link(temporary_file, dst)
+        shutil.rmtree(stage, ignore_errors=True)
+        if progress:
+            progress(len(records) + 1, len(records) + 1)
     except BaseException:
         if writer is not None:
             writer.close()
         shutil.rmtree(stage, ignore_errors=True)
         raise
-    print(f"Complete: {dst / 'model.safetensors'}")
+    print(f"Complete: {dst}")
     print("Native Qwen4 inference and MTP runtime are still under development.")
 
 
@@ -353,9 +383,9 @@ def main(argv=None):
                         help="keep original matrix/bank if reconstruction error exceeds this percentage")
     args = parser.parse_args(argv)
     src = args.source.expanduser().resolve()
-    dst = (args.destination or src.with_name(src.name + "-W3A8")).expanduser().resolve()
-    if dst == src or src in dst.parents or dst in src.parents:
-        parser.error("Source and destination must be distinct, non-nested directories")
+    dst = (args.destination or src.with_name(src.name + "-W3A8.safetensors")).expanduser().resolve()
+    if dst.suffix.lower() != ".safetensors" or src in dst.parents:
+        parser.error("Destination must be a .safetensors file outside the source directory")
     if not math.isfinite(args.max_error) or args.max_error <= 0:
         parser.error("--max-error must be positive and finite")
     records = source_plan(src, args.int8_embeddings)

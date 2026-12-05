@@ -154,11 +154,16 @@ class NativeLLMAPIOutput:
         return {"ui": {"status": ["completed"]}, "result": ("completed", "")}
 
 
+from .qwen4.converter_node import Qwen4W3A8Converter
+
+
 NODE_CLASS_MAPPINGS = {
+    "Qwen4W3A8Converter": Qwen4W3A8Converter,
     "NativeLLMAPITextGenerate": NativeLLMAPITextGenerate,
     "NativeLLMAPIOutput": NativeLLMAPIOutput,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "Qwen4W3A8Converter": "Qwen4 W3A8 Converter",
     "NativeLLMAPITextGenerate": "Native LLM API Generate Text",
     "NativeLLMAPIOutput": "Native LLM API Output",
 }

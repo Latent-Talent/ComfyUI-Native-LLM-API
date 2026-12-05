@@ -6,6 +6,8 @@ import tempfile
 import unittest
 
 from qwen4.convert_w3a8 import classify, read_header, StreamWriter
+from qwen4.converter_node import model_paths
+from qwen4.bundle import write_bundle, PREFIX, MANIFEST
 
 PREFIX = "model.language_model.layers.0."
 
@@ -55,6 +57,40 @@ class ConverterTests(unittest.TestCase):
             with dst.open("rb") as f:
                 f.seek(offset)
                 self.assertEqual(f.read(), payload)
+
+    def test_node_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "LLM"
+            root.mkdir()
+            src, dst = model_paths(folder, "Qwen4", "Qwen4-W3A8")
+            self.assertEqual(src, root / "Qwen4")
+            self.assertEqual(dst, root / "Qwen4-W3A8.safetensors")
+            with self.assertRaises(ValueError):
+                model_paths(folder, "Qwen4", "../escape.safetensors")
+
+    def test_embedded_assets_roundtrip_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "source"
+            src.mkdir()
+            files = {"config.json": b'{"model_type":"qwen4_moe"}',
+                     "tokenizer.json": b'{"vocab":[]}',
+                     "preprocessor_config.json": b'{"size":42}'}
+            for name, data in files.items():
+                (src / name).write_bytes(data)
+            dst = Path(folder) / "model.safetensors"
+            writer = StreamWriter(dst, 1)
+            manifest = {"format": "qwen4-comfy-w3a8-v1"}
+            write_bundle(writer, src, manifest)
+            writer.finish()
+            offset, header = read_header(dst)
+            with dst.open("rb") as f:
+                for name, data in files.items():
+                    a, b = header[PREFIX + "asset/" + name]["data_offsets"]
+                    f.seek(offset + a)
+                    self.assertEqual(f.read(b - a), data)
+                a, b = header[MANIFEST]["data_offsets"]
+                f.seek(offset + a)
+                self.assertEqual(json.loads(f.read(b - a)), manifest)
 
     def test_invalid_range_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

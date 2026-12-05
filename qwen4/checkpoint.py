@@ -129,6 +129,24 @@ def _shape_of(items, *names):
     return None
 
 
+def _embedded_config(path):
+    try:
+        identity = _identity(path)
+        if identity is None:
+            return None
+        with open(path, "rb") as handle:
+            size, = struct.unpack("<Q", handle.read(8))
+            if not 2 <= size <= _HEADER_LIMIT or 8 + size > identity[3]:
+                return None
+            metadata = json.loads(handle.read(size)).get("__metadata__", {})
+        value = metadata.get("qwen4_config_json")
+        if isinstance(value, str) and len(value.encode("utf-8")) <= _CONFIG_LIMIT:
+            return json.loads(value)
+    except (OSError, ValueError, TypeError, AttributeError, struct.error):
+        return None
+    return None
+
+
 def _read_config(paths):
     """Only accept sidecars explicitly identifying Qwen4 MoE.
 
@@ -139,9 +157,11 @@ def _read_config(paths):
         return {}
     candidate = Path(next(iter(parents))) / "config.json"
     try:
-        if candidate.stat().st_size > _CONFIG_LIMIT:
-            return {}
-        config = json.loads(candidate.read_text("utf-8"))
+        config = _embedded_config(paths[0]) if len(paths) == 1 else None
+        if config is None:
+            if candidate.stat().st_size > _CONFIG_LIMIT:
+                return {}
+            config = json.loads(candidate.read_text("utf-8"))
         if not isinstance(config, dict) or config.get("model_type") != "qwen4_moe":
             return {}
         data = config.get("text_config")
@@ -252,7 +272,7 @@ def probe(ckpt_paths: Sequence[str]) -> Qwen4Checkpoint | None:
         has_vision=any(name.startswith(("visual.", "vision.")) for name in names),
         has_mtp=any(name.startswith("mtp.") or ".mtp." in name for name in names),
         has_sparse_attention=sparse,
-        config_source="sidecar" if sidecar else "tensor_shapes",
+        config_source=("embedded" if len(paths) == 1 and _embedded_config(paths[0]) is not None else "sidecar") if sidecar else "tensor_shapes",
         config=sidecar,
     )
 
