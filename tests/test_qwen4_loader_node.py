@@ -1,0 +1,77 @@
+"""Workflow loader configuration and isolation tests, no ComfyUI/GPU needed."""
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from qwen4.loader_settings import validate_settings, resolve_settings, override_mtp
+from qwen4.loader_node import Qwen4CLIPLoader, model_names, checkpoint_path
+
+
+class LoaderSettingsTests(unittest.TestCase):
+    def test_explicit_settings_override_launch_environment(self):
+        wanted = validate_settings("dynamic", "resident", 64, "off", 512, False)
+        with patch.dict(os.environ, {"QWEN4_CACHE_MODE": "paged",
+                                     "QWEN4_EXPERT_PAGE_SIZE": "8",
+                                     "QWEN4_PROFILE_DECODE": "1"}):
+            self.assertEqual(resolve_settings(wanted, "dynamic"), wanted)
+            self.assertEqual(resolve_settings(None, "dynamic"), {})
+        self.assertEqual(wanted["expert_page_size"], 64)
+
+    def test_invalid_combinations_and_delegate(self):
+        with self.assertRaises(ValueError):
+            validate_settings("full", "paged", 16, "node", 256, False)
+        for page, chunk in ((0, 256), (257, 256), (16, 0), (16, 1025)):
+            with self.assertRaises(ValueError):
+                validate_settings("dynamic", "resident", page, "node", chunk, False)
+        paged = validate_settings("auto", "paged", 16, "node", 256, False)
+        with self.assertRaises(RuntimeError):
+            resolve_settings(paged, "full")
+        self.assertEqual(resolve_settings(paged, "full", forced=True)["cache_mode"], "resident")
+        self.assertEqual(paged["cache_mode"], "paged")
+
+    def test_mtp_override_does_not_mutate_caller_arguments(self):
+        kw = {"mtp": "auto", "max_length": 128}
+        self.assertEqual(override_mtp((), kw, "off"), ((), {"mtp": "off", "max_length": 128}))
+        self.assertEqual(kw["mtp"], "auto")
+        self.assertEqual(override_mtp((), kw, "node"), ((), kw))
+        args = (True, 128, 1., 50, .95, 0., 1., 42, 0., "auto", None)
+        a, k = override_mtp(args, {}, "2")
+        self.assertEqual(a[9:], ("2", None))
+        self.assertEqual(k, {})
+
+    def test_loader_passes_isolated_options_and_rejects_unknown_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "LLM").mkdir()
+            (root / "LLM" / "test.safetensors").touch()
+            regular = root / "regular.safetensors"
+            regular.touch()
+            fp = types.ModuleType("folder_paths")
+            fp.models_dir = tmp
+            fp.get_filename_list = lambda category: ["regular.safetensors", "other.pt"]
+            fp.get_full_path_or_raise = lambda category, name: str(regular)
+            fp.get_folder_paths = lambda category: [str(root / "embeddings")]
+            self.assertEqual(model_names(fp), ["regular.safetensors", "[LLM] test.safetensors"])
+            self.assertEqual(checkpoint_path(fp, "[LLM] test.safetensors"), str(root / "LLM" / "test.safetensors"))
+            with self.assertRaises(ValueError):
+                checkpoint_path(fp, "[LLM] ../regular.safetensors")
+            node = Qwen4CLIPLoader()
+            with patch.dict(sys.modules, {"folder_paths": fp}), patch("qwen4.loader.maybe_load") as load:
+                sentinel = object()
+                load.return_value = sentinel
+                self.assertEqual(node.load_clip("regular.safetensors", "full", "resident", 16,
+                                                "off", 256, False), (sentinel,))
+                settings = load.call_args.args[0]["model_options"]["qwen4_settings"]
+                self.assertEqual(settings["vram_mode"], "full")
+                node.load_clip("regular.safetensors", "dynamic", "resident", 64, "2", 512, True)
+                self.assertEqual(settings["vram_mode"], "full")
+                new = load.call_args.args[0]["model_options"]["qwen4_settings"]
+                self.assertEqual(new["expert_page_size"], 64)
+                self.assertEqual(new["mtp_override"], "2")
+                load.return_value = None
+                with self.assertRaises(ValueError):
+                    node.load_clip("regular.safetensors", "full", "resident", 16, "off", 256, False)
