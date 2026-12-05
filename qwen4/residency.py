@@ -46,9 +46,13 @@ def select_mode(device, ops, requested=None):
                      and callable(getattr(bank, "_cast_bank", None))
                      and callable(getattr(bank, "expert_linear", None))
                      and hasattr(comfy.ops, "CastBiasWeightContext"))
-    return choose_mode(device, requested or os.environ.get("QWEN4_VRAM_MODE", "auto"),
-                       bool(getattr(memory, "aimdo_enabled", False)),
-                       core_is_dynamic, bank_castable)
+    wanted = requested or os.environ.get("QWEN4_VRAM_MODE", "auto")
+    aimdo = bool(getattr(memory, "aimdo_enabled", False))
+    mode = choose_mode(device, wanted, aimdo, core_is_dynamic, bank_castable)
+    if str(wanted).lower() == "auto" and mode == "full":
+        LOG.info("Qwen4 dynamic auto-selection unavailable: device=%s aimdo=%s core_dynamic=%s bank_castable=%s",
+                 device, aimdo, core_is_dynamic, bank_castable)
+    return mode
 
 
 def expert_chunk_size(mode):
@@ -109,6 +113,10 @@ def embedding_backing_bytes(model):
     return total
 
 
+def _accounting_on_clone(old, new):
+    attach_host_accounting(new)
+
+
 def attach_host_accounting(patcher):
     """Expose backing-table bytes to consumers of loaded_ram_size.
 
@@ -129,6 +137,14 @@ def attach_host_accounting(patcher):
     if hasattr(patcher, "set_attachments"):
         patcher.set_attachments("qwen4_host_backing_bytes",
                                 int(getattr(patcher.model, "host_embedding_bytes", 0)))
+    # Native patcher clones may be made by device selectors independently of
+    # CLIP.clone. Reinstall the per-instance accounting on those clones too.
+    if hasattr(patcher, "add_callback_with_key") and hasattr(patcher, "remove_callbacks_with_key"):
+        from comfy.model_patcher import CallbacksMP
+        if hasattr(CallbacksMP, "ON_CLONE"):
+            patcher.remove_callbacks_with_key(CallbacksMP.ON_CLONE, "qwen4_host_accounting")
+            patcher.add_callback_with_key(CallbacksMP.ON_CLONE, "qwen4_host_accounting",
+                                         _accounting_on_clone)
 
 
 def cache_reservation(config, length, dtype, speculative=False):
