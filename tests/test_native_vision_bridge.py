@@ -26,6 +26,7 @@ class NativeVisionBridgeTests(unittest.TestCase):
             lock=threading.Lock(),
             prompt_tokens=None,
             finish=lambda *a, **kw: calls.append(("finish", a)),
+            feed=lambda *a, **kw: None,
             fail=lambda *a, **kw: calls.append(("fail", a)),
         )
 
@@ -34,6 +35,11 @@ class NativeVisionBridgeTests(unittest.TestCase):
             def execute(cls, **kwargs):
                 calls.append(("execute", kwargs))
                 kwargs["clip"].tokenize(kwargs["prompt"], images=kwargs["images"])
+                sampling = kwargs["sampling_mode"]
+                kwargs["clip"].generate([], do_sample=sampling["sampling_mode"] == "on",
+                                        seed=sampling.get("seed"), temperature=sampling.get("temperature"),
+                                        top_k=sampling.get("top_k"), top_p=sampling.get("top_p"),
+                                        min_p=sampling.get("min_p"), mtp=kwargs["mtp"])
                 return ("completed prompt", "")
 
         class NoopCapture:
@@ -70,10 +76,16 @@ class NativeVisionBridgeTests(unittest.TestCase):
             decode=lambda ids: "decoded",
         )
         orig_generate, orig_tokenize = clip.generate, clip.tokenize
-        outcome = scope["NativeLLMAPITextGenerate"].execute(
-            clip=clip, prompt="", max_length=32, sampling_mode={"sampling_mode": "off"},
-            request_id="id",
-        )
+        with self.assertLogs("native_llm_api", level="INFO") as logged:
+            outcome = scope["NativeLLMAPITextGenerate"].execute(
+                clip=clip, prompt="", max_length=32,
+                sampling_mode={"sampling_mode": "on", "seed": 917, "temperature": 0.7,
+                               "top_k": 64, "top_p": 0.95, "min_p": 0.05},
+                request_id="id",
+            )
+        self.assertTrue(any("native sampling request=id do_sample=True seed=917" in line
+                            for line in logged.output))
+        self.assertFalse(any(session.prompt in line for line in logged.output))
         self.assertEqual(outcome, ("completed prompt", ""))
         self.assertEqual(calls[0][0], "execute")
         self.assertEqual(calls[0][1]["prompt"], session.prompt)

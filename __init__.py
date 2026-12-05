@@ -42,6 +42,15 @@ class NativeLLMAPITextGenerate(TextGenerateV2):
         original_tokenize = clip.tokenize
 
         def capturing_generate(*args, **kwargs):
+            # Report the parameters actually reaching CLIP.generate after native
+            # TextGenerateV2 has unpacked the dynamic sampling inputs.
+            logging.getLogger("native_llm_api").info(
+                "[Native LLM API] native sampling request=%s do_sample=%s seed=%s "
+                "temperature=%s top_k=%s top_p=%s min_p=%s mtp=%s",
+                request_id, kwargs.get("do_sample"), kwargs.get("seed"),
+                kwargs.get("temperature"), kwargs.get("top_k"),
+                kwargs.get("top_p"), kwargs.get("min_p"), kwargs.get("mtp"),
+            )
             ids = original_generate(*args, **kwargs)
             if session is not None and isinstance(ids, list):
                 session.feed(ids, clip.decode, force=True)

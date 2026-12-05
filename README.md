@@ -294,3 +294,8 @@ the actual native API/ComfyUI error in the message bubble, while keeping
 partial output if any. You can use **Regenerate** after correcting the model,
 VRAM or workflow settings. If the server only returns a generic internal
 error, inspect the ComfyUI console for its stack trace.
+
+
+## Sampling diagnostics
+
+For repeated or unexpectedly deterministic responses, compare the two `[Native LLM API]` console lines sharing a request ID. `sampling request` reports the gateway's fixed/random seed choice, effective seed and sampling parameters; `native sampling request` reports the values actually passed to `CLIP.generate`. In random mode, consecutive requests should ordinarily have different seeds at both boundaries. With sampling disabled or temperature zero, no random seed is used. A top-k of 1 can also make output deterministic. Distinct seeds do not guarantee distinct text. Logs contain sampling metadata only, not prompts, images or generated responses. These diagnostics do not change inference behavior.

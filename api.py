@@ -535,7 +535,19 @@ async def inference(request, chat):
         session = streaming.register(rid, thinking=effective["thinking"], stops=stops)
         session.prompt = prompt
         session.images = images
-        prompt_id = await submit(make_prompt(model, prompt, effective, rid))
+        graph = make_prompt(model, prompt, effective, rid)
+        sampling_inputs = graph["2"]["inputs"]
+        # Log only numeric sampling metadata, never prompts or generated text.
+        LOG.info(
+            "[Native LLM API] sampling request=%s mode=%s seed_source=%s seed=%s "
+            "temperature=%s top_k=%s top_p=%s min_p=%s mtp=%s",
+            rid, sampling_inputs["sampling_mode"],
+            "fixed" if body.get("seed") is not None else "random",
+            sampling_inputs.get("sampling_mode.seed"),
+            effective["temperature"], effective["top_k"], effective["top_p"],
+            effective["min_p"], effective["mtp"],
+        )
+        prompt_id = await submit(graph)
         created = int(time.time())
         response_id = ("chatcmpl-" if chat else "cmpl-") + rid
         if body.get("stream", False):
