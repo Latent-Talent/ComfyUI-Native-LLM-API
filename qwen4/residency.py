@@ -100,11 +100,12 @@ def embedding_backing_bytes(model):
             for tensor in (item.weight, item.scale):
                 if tensor is None:
                     continue
-                storage = tensor.untyped_storage()
-                key = (storage.data_ptr(), storage.nbytes())
+                # A safetensors view may share a larger file mapping. Count
+                # only the table's logical tensor bytes, not the entire mmap.
+                key = (tensor.data_ptr(), tensor.nbytes)
                 if key not in seen:
                     seen.add(key)
-                    total += storage.nbytes()
+                    total += tensor.nbytes
     return total
 
 
@@ -196,12 +197,15 @@ def cache_storage_bytes(cache):
 
 def log_cache_storage(label, cache):
     sizes = cache_storage_bytes(cache)
-    LOG.info("Qwen4 %s cache storage: %s", label,
+    LOG.info("Qwen4 %s cache storage (MiB): %s", label,
              {k: round(v / (1 << 20), 2) for k, v in sizes.items()})
 
 
 def assert_execution_ready(model, device, dynamic):
     """A pageable weight can stay on CPU; direct-read state may not."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     bad = []
     for name, module in model.named_modules():
         castable = dynamic and bool(getattr(module, "comfy_cast_weights", False))
