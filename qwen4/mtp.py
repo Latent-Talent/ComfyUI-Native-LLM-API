@@ -61,7 +61,7 @@ class MTPSource:
     def __init__(self, path, config, refs, dtype):
         self.path, self.config, self.refs, self.dtype = path, config, refs, dtype
 
-    def build(self, device, dynamic=False):
+    def build(self, device, dynamic=False, page_size=None):
         from safetensors import safe_open
         import comfy.ops
         from .bundle import read_manifest
@@ -95,7 +95,7 @@ class MTPSource:
             # Rotary buffers are derived, not checkpoint weights. WeightReader
             # recreates them outside meta while loading every actual weight.
             weights = WeightReader(reader, manifest, ops, self.dtype,
-                                   bank_chunk=expert_chunk_size('dynamic' if dynamic else 'full'))
+                                   bank_chunk=expert_chunk_size('dynamic' if dynamic else 'full', page_size))
             weights.populate(draft, "mtp", self.refs)
             extra = set(keys) - weights.used
             if extra:
@@ -168,9 +168,10 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         started = clock()
         with use_quantized_matmul(draft, device), capture_wide(model) as captured:
             last = None
-            for start in range(0, len(history), 256):
+            chunk_size = runtime.prefill_chunk_size
+            for start in range(0, len(history), chunk_size):
                 interrupt()
-                chunk = history[start:start+256]
+                chunk = history[start:start+chunk_size]
                 out = target(chunk)
                 wide = captured[0]
                 if last is None:
@@ -183,7 +184,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             decode_started = clock()
             log_cache_storage("MTP target prefill", cache)
             log_cache_storage("MTP draft prefill", draft_cache)
-            LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs", len(history), decode_started - started)
+            LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs (%.2f tokens/s)",
+                     len(history), decode_started - started,
+                     len(history) / max(decode_started - started, 1e-9))
             pending = sample(logits, history)
             while len(generated) < max_length:
                 interrupt()
