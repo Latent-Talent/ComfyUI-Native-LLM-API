@@ -181,7 +181,8 @@ class Qwen4WritableCache(nn.Module):
         super().__init__()
         from comfy.ops import WritableWeight
         self.layers = nn.ModuleList([
-            nn.ModuleDict({name: WritableWeight(shape, dtype)
+            # Prefix names: ModuleDict already has keys() and values() methods.
+            nn.ModuleDict({"tensor_" + name: WritableWeight(shape, dtype)
                            for name, (shape, dtype) in fields.items()})
             for fields in layout
         ])
@@ -207,7 +208,7 @@ class NativeBacking:
             # WritableWeight.access requires the native prefetch contract.
             stream, _ = prefetch.pin_modules(modules, self.device, dtype=None)
             with ExitStack() as stack:
-                result = {name: stack.enter_context(module.access(self.device))[0]
+                result = {name.removeprefix("tensor_"): stack.enter_context(module.access(self.device))[0]
                           for name, module in layer.items()}
                 yield result
         finally:
