@@ -531,6 +531,24 @@ class Qwen4TextEncoder(nn.Module):
             return (3 << 30) + cache_bytes + (1 << 30)
         return (3 << 30) + cache_bytes
 
+    @contextmanager
+    def cache_context(self, config, capacity, device, layers, cache=None):
+        cache = self.refs.cache(config=config) if cache is None else cache
+        mode = os.environ.get("QWEN4_CACHE_MODE", "resident").lower()
+        if mode == "resident":
+            yield cache
+            return
+        if mode != "paged":
+            raise ValueError("QWEN4_CACHE_MODE must be resident or paged")
+        ref = self.options.get("qwen4_patcher")
+        patcher = ref() if ref is not None else None
+        if patcher is None or not patcher.is_dynamic() or device.type != "cuda":
+            raise RuntimeError("Qwen4 paged cache requires dynamic CUDA residency; "
+                               "select QWEN4_CACHE_MODE=resident for full/CPU mode")
+        from .paged_cache import native_paged_cache
+        with native_paged_cache(cache, layers, config, capacity, self.dtype, device) as managed:
+            yield managed
+
     def encode_token_weights(self, tokens):
         raise NotImplementedError("Qwen4 currently supports Generate Text, not diffusion conditioning")
 
@@ -623,68 +641,70 @@ class Qwen4TextEncoder(nn.Module):
                 self.transformer, all_ids, media, device, patcher, scratch)
             # Vision is now offloaded; restore the managed text weights before prefill.
             load_managed([patcher], scratch)
-        prefill_started = clock()
-        if media is not None:
-            LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
-        # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
-        for start in range(0, len(history), 256):
-            mm.throw_exception_if_processing_interrupted()
-            x = torch.tensor([history[start:start+256]], dtype=torch.long, device=device)
-            if embeds is None:
-                out = self.transformer(input_ids=x, cache=cache, use_cache=True)
-            else:
-                out = self.transformer(inputs_embeds=embeds[:, start:start+256].to(device),
-                                       ple_input_ids=x, position_ids=pos[:, :, start:start+256],
-                                       cache=cache, use_cache=True)
-            cache = out.cache
-        del embeds, pos
-        logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
-        decode_started = clock()
-        prefill_seconds = decode_started - prefill_started
-        log_cache_storage("prefill", cache)
-        LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
-                 len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
-        generated = []
-        for _ in range(max_length):
-            mm.throw_exception_if_processing_interrupted()
-            nxt = sample_token(logits, history + generated, gen, do_sample, temperature, top_k,
-                               top_p, min_p, repetition_penalty, presence_penalty)
-            if nxt in self.stop_ids:
-                break
-            generated.append(nxt)
-            report_generated_tokens(generated)
-            if len(generated) % 32 == 0:
-                elapsed = perf_counter() - decode_started
-                LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s",
-                         len(generated), len(generated) / max(elapsed, 1e-9))
-            if len(generated) >= max_length:
-                break
-            decode_position = None
-            if delta is not None:
-                decode_position = (torch.full((3, 1, 1), len(history) + len(generated) - 1,
-                                              device=device, dtype=torch.long) + delta.to(device))
-            # One diagnostic token only, outside the regular steady-state
-            # path. Never synchronize per layer unless explicitly requested.
-            if os.environ.get("QWEN4_PROFILE_DECODE") == "1" and len(generated) == 8:
-                with profile_decode_step(self, device):
+        with self.cache_context(self.config, len(history) + max_length, device,
+                                self.transformer.layers, cache=cache) as cache:
+            prefill_started = clock()
+            if media is not None:
+                LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
+            # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
+            for start in range(0, len(history), 256):
+                mm.throw_exception_if_processing_interrupted()
+                x = torch.tensor([history[start:start+256]], dtype=torch.long, device=device)
+                if embeds is None:
+                    out = self.transformer(input_ids=x, cache=cache, use_cache=True)
+                else:
+                    out = self.transformer(inputs_embeds=embeds[:, start:start+256].to(device),
+                                           ple_input_ids=x, position_ids=pos[:, :, start:start+256],
+                                           cache=cache, use_cache=True)
+                cache = out.cache
+            del embeds, pos
+            logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+            decode_started = clock()
+            prefill_seconds = decode_started - prefill_started
+            log_cache_storage("prefill", cache)
+            LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
+                     len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
+            generated = []
+            for _ in range(max_length):
+                mm.throw_exception_if_processing_interrupted()
+                nxt = sample_token(logits, history + generated, gen, do_sample, temperature, top_k,
+                                   top_p, min_p, repetition_penalty, presence_penalty)
+                if nxt in self.stop_ids:
+                    break
+                generated.append(nxt)
+                report_generated_tokens(generated)
+                if len(generated) % 32 == 0:
+                    elapsed = perf_counter() - decode_started
+                    LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s",
+                             len(generated), len(generated) / max(elapsed, 1e-9))
+                if len(generated) >= max_length:
+                    break
+                decode_position = None
+                if delta is not None:
+                    decode_position = (torch.full((3, 1, 1), len(history) + len(generated) - 1,
+                                                  device=device, dtype=torch.long) + delta.to(device))
+                # One diagnostic token only, outside the regular steady-state
+                # path. Never synchronize per layer unless explicitly requested.
+                if os.environ.get("QWEN4_PROFILE_DECODE") == "1" and len(generated) == 8:
+                    with profile_decode_step(self, device):
+                        out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
+                                               position_ids=decode_position, cache=cache, use_cache=True)
+                        cache = out.cache
+                        logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+                else:
                     out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
                                            position_ids=decode_position, cache=cache, use_cache=True)
                     cache = out.cache
                     logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
-            else:
-                out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
-                                       position_ids=decode_position, cache=cache, use_cache=True)
-                cache = out.cache
-                logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
-        finished = clock()
-        log_cache_storage("final", cache)
-        elapsed = finished - decode_started
-        LOG.info("Qwen4 decode complete: %d tokens in %.3fs (%.2f tokens/s); inference total %.3fs",
-                 len(generated), elapsed, len(generated) / max(elapsed, 1e-9), finished - started)
-        if state is not None:
-            state.metadata["qwen4_checkpoint"] = self.identity
-            state.metadata["qwen4_ids"] = history + generated
-        return generated
+            finished = clock()
+            log_cache_storage("final", cache)
+            elapsed = finished - decode_started
+            LOG.info("Qwen4 decode complete: %d tokens in %.3fs (%.2f tokens/s); inference total %.3fs",
+                     len(generated), elapsed, len(generated) / max(elapsed, 1e-9), finished - started)
+            if state is not None:
+                state.metadata["qwen4_checkpoint"] = self.identity
+                state.metadata["qwen4_ids"] = history + generated
+            return generated
 
 
 # Compatibility alias for older imports; viewer sees the actual class name.
