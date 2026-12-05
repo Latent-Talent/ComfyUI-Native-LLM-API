@@ -61,11 +61,11 @@ class MTPSource:
     def __init__(self, path, config, refs, dtype):
         self.path, self.config, self.refs, self.dtype = path, config, refs, dtype
 
-    def build(self, device, dynamic=False, page_size=None):
+    def build(self, device, dynamic=False, page_size=None, execution="auto"):
         from safetensors import safe_open
         import comfy.ops
         from .bundle import read_manifest
-        from .runtime import WeightReader
+        from .runtime import WeightReader, RoutedExperts
         from .residency import expert_chunk_size, adapt_text_direct_modules
         cfg = copy.deepcopy(self.config)
         if cfg.num_mtp_layers != 1 or cfg.mtp_layer_types != ["indexed_attention"]:
@@ -105,6 +105,9 @@ class MTPSource:
         if dynamic:
             adapt_text_direct_modules(draft)
         # ModelPatcher owns all subsequent placement; no untracked .to(cuda).
+        for module in draft.modules():
+            if isinstance(module, RoutedExperts):
+                module.execution = execution
         return draft.eval()
 
 
