@@ -483,6 +483,7 @@ class TextRuntime(nn.Module):
         self.identity = identity
         self.options = {}
         self.vision_source = None
+        self.mtp_source = None
 
     def reset_clip_options(self):
         self.options = {}
@@ -511,8 +512,6 @@ class TextRuntime(nn.Module):
             device = torch.device("cuda", torch.cuda.current_device())
         if any(p.device != device for p in self.parameters()):
             raise RuntimeError("Qwen4 text weights must be fully resident for this initial runtime; free VRAM or use CPU mode")
-        if mtp not in (False, None, "off"):
-            LOG.info("Qwen4: MTP execution is not implemented; using ordinary autoregressive generation")
         report_quantization(self)
         ids = token_ids(tokens)
         state = self.options.get("model_state")
@@ -539,6 +538,40 @@ class TextRuntime(nn.Module):
         started = clock()
         LOG.info("Qwen4 generation: prompt_tokens=%d max_new_tokens=%d media=%s device=%s",
                  len(history), max_length, media is not None, device)
+        if mtp not in (False, None, "off"):
+            mode = "auto" if mtp is True else str(mtp)
+            if media is not None:
+                LOG.info("Qwen4 MTP: multimodal requests currently use ordinary decoding")
+            elif os.environ.get("QWEN4_PROFILE_DECODE") == "1":
+                LOG.info("Qwen4 MTP: disabled for single-token decode profiling")
+            elif max_length < 2 or self.mtp_source is None:
+                LOG.info("Qwen4 MTP: head unavailable or request too short; ordinary decoding")
+            elif mode not in ("auto", "2"):
+                LOG.info("Qwen4 MTP: mode %s is not yet supported; use auto or 2", mode)
+            else:
+                from .mtp import run_mtp
+                draft = None
+                try:
+                    if not callable(getattr(cache, "activate_past_recording", None)):
+                        raise RuntimeError("Transformers cache lacks speculative rollback")
+                    draft = self.mtp_source.build(device)
+                except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+                    LOG.warning("Qwen4 MTP unavailable (%s); ordinary decoding", exc)
+                if draft is not None:
+                    LOG.info("Qwen4 MTP: enabled (one draft token per target verification)")
+                    def sample(scores, seen):
+                        return sample_token(scores, seen, gen, do_sample, temperature, top_k,
+                                            top_p, min_p, repetition_penalty, presence_penalty)
+                    try:
+                        generated = run_mtp(self, draft, history, max_length, device, sample,
+                                            report_generated_tokens, mm.throw_exception_if_processing_interrupted)
+                    finally:
+                        del draft
+                        mm.soft_empty_cache()
+                    if state is not None:
+                        state.metadata["qwen4_checkpoint"] = self.identity
+                        state.metadata["qwen4_ids"] = history + generated
+                    return generated
         if media is not None:
             if self.vision_source is None:
                 raise ValueError("Qwen4 vision source unavailable")
@@ -659,6 +692,9 @@ def build_clip(path, arguments):
             stop_ids.extend([e] if isinstance(e, int) else e or [])
         identity = f"{os.path.realpath(path)}:{os.stat(path).st_size}:{os.stat(path).st_mtime_ns}"
         runtime = TextRuntime(model.eval(), head, refs, config, dtype, stop_ids, identity).eval()
+        if getattr(config, "num_mtp_layers", None) and any(k.startswith("mtp.") for k in weights.keys):
+            from .mtp import MTPSource
+            runtime.mtp_source = MTPSource(path, config, refs, dtype)
         if config_json.get("vision_config"):
             from .media import VisionSource
             runtime.vision_source = VisionSource(path, config_json, dtype)
