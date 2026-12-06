@@ -1088,7 +1088,7 @@ def build_clip(path, arguments, force_full=False):
         identity = f"{os.path.realpath(path)}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
         if mode == "dynamic":
             adapt_text_direct_modules(model)
-        from .host_memory import configure_host_embeddings
+        from .host_memory import configure_host_embeddings, request_native_host_ram
         plan = manifest.get("memory_plan", {})
         # Account for future native pin/weight backing, the largest auxiliary
         # model and other process/OS allocations, before copying host tables.
@@ -1097,7 +1097,8 @@ def build_clip(path, arguments, force_full=False):
                    + (6 << 30))
         host_mode = configure_host_embeddings(
             model, settings.get("host_embedding_mode", "auto"), reserve,
-            interrupt=mm.throw_exception_if_processing_interrupted, identity=identity)
+            interrupt=mm.throw_exception_if_processing_interrupted, identity=identity,
+            reclaim=request_native_host_ram)
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
                                    mode=mode, settings=settings).eval()
         runtime.host_embedding_mode = host_mode
