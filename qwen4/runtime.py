@@ -668,6 +668,8 @@ class Qwen4TextEncoder(nn.Module):
         self.prefill_gemm = settings.get("prefill_gemm", "baseline")
         self.prefill_row_cache = settings.get("prefill_row_cache", "normal")
         self.prefill_pipeline = settings.get("prefill_pipeline", False)
+        self.prefill_shared_quant = settings.get("prefill_shared_quant", False)
+        self.prefill_deltanet = settings.get("prefill_deltanet", "reference")
         self.host_embedding_mode = settings.get("host_embedding_mode", "auto")
         if self.ple_batch_lookup:
             from .host_ple import HostPLE
@@ -862,6 +864,8 @@ class Qwen4TextEncoder(nn.Module):
             from .memory import prefill_row_cache_mode
             from .grouped_experts import prefill_gemm_mode
             from .host_ple import PrefillPipeline
+            from .prefill_quant import shared_quant_context
+            from .prefill_delta import prefill_delta_context
             use_pipeline = (self.prefill_pipeline and self.host_embedding_mode=="ram"
                             and device.type=="cuda" and not self.profile_prefill)
             prefill_wait_ms=0.
@@ -869,7 +873,9 @@ class Qwen4TextEncoder(nn.Module):
             LOG.info("Qwen4 prefill policy: gemm=%s row_cache=%s pipeline=%s",
                      self.prefill_gemm,self.prefill_row_cache,use_pipeline)
             with prefill_row_cache_mode(self.prefill_row_cache), prefill_gemm_mode(self.prefill_gemm), \
-                    PrefillPipeline(self.host_ple,history,chunk_size,use_pipeline) as pipeline:
+                    PrefillPipeline(self.host_ple,history,chunk_size,use_pipeline) as pipeline, \
+                    shared_quant_context(self.transformer,self.prefill_shared_quant,device), \
+                    prefill_delta_context(self.transformer,self.prefill_deltanet,device):
                 for start in range(0, len(history), chunk_size):
                     mm.throw_exception_if_processing_interrupted()
                     ids_chunk = history[start:start+chunk_size]
