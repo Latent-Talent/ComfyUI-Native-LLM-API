@@ -643,7 +643,7 @@ memory management. GPU retention and throughput require runtime validation.
 
 ### Multi-layer decode CUDA graphs
 
-The dedicated Qwen4 loader defaults to `decode_graph_group_size=3`.
+The dedicated Qwen4 loader defaults to `decode_graph_group_size=4` and `decode_qsa_graph=true`.
 Use 1 for the previous per-layer execution or 2–4 to test larger
 consecutive recurrent segments. With static QSA graph mode enabled, mixed
 groups may include one indexed-attention layer. PLE remains a hard boundary. Native Comfy checks every VBAR block signature before
