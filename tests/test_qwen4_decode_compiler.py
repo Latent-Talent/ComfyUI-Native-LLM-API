@@ -35,6 +35,7 @@ class CompilerTests(unittest.TestCase):
         c.mode="graph"
         c.device=torch.device("cpu")
         c.segments={}
+        c.module_walks={}
         c._eligible=lambda layer,x: True
         c.active=True
         c.inside=False
@@ -98,6 +99,14 @@ class CompilerTests(unittest.TestCase):
         seg=next(iter(c.segments.values()))
         self.assertTrue(seg.disabled)
         self.assertFalse(hasattr(seg.proxy,"_comfy_graph"))
+
+    def test_graph_group_headroom(self):
+        from qwen4.decode_compiler import admitted_group_size
+        self.assertEqual(admitted_group_size(3,0),1)
+        self.assertEqual(admitted_group_size(3,512<<20),2)
+        self.assertEqual(admitted_group_size(3,1<<30),3)
+        self.assertEqual(admitted_group_size(4,2<<30),4)
+        self.assertEqual(admitted_group_size(1,8<<30),1)
 
     def test_recurrent_group_boundaries(self):
         from qwen4.decode_compiler import recurrent_groups
