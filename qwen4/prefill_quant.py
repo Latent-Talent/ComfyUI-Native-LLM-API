@@ -106,7 +106,7 @@ class NativeSharedGemm:
         if (not b._cuda_device_supports_cutlass_int8_dequant(x)
                 or b._DISABLE_CUTLASS_INT8
                 or k>b._CONVROT_FUSED_MAX_K
-                or not b._convrot_fused_shared_memory_fits(x,k,256)):
+                or not b._convrot_fused_shared_memory_fits(x.reshape(-1,k),k,256)):
             return original(x)
         expected=None
         try:
@@ -196,4 +196,4 @@ def shared_quant_context(model,enabled,device):
                 mod.forward=old
             else:
                 del mod.forward
-        LOG.info("Qwen4 prefill shared quantization: groups=%d %s",len(seen),dict(engine.stats))
+        LOG.info("Qwen4 prefill shared quantization: eligible_modules=%d %s",len(seen),dict(engine.stats))
