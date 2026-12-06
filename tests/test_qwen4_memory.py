@@ -115,7 +115,7 @@ class LookupTests(unittest.TestCase):
         import sys
         import types
         from unittest.mock import Mock, patch
-        from qwen4.host_memory import request_native_host_ram
+        from qwen4.host_memory import request_native_host_ram, RAM_RECLAIM_MARGIN
         memory=types.ModuleType("comfy.memory_management")
         mm=types.ModuleType("comfy.model_management")
         comfy=types.ModuleType("comfy")
@@ -125,27 +125,35 @@ class LookupTests(unittest.TestCase):
         mm.free_pins=Mock(return_value=400)
         mm.should_free_pins_for_ram_pressure=Mock(return_value=True)
         mm.args=types.SimpleNamespace(high_ram=False)
-        with patch.dict(sys.modules,{"comfy":comfy,"comfy.memory_management":memory,
-                                    "comfy.model_management":mm}), \
+        modules={"comfy":comfy,"comfy.memory_management":memory,"comfy.model_management":mm}
+        with patch.dict(sys.modules,modules), \
              patch("qwen4.host_memory.available_bytes",side_effect=[600,1000]):
             self.assertEqual(request_native_host_ram(1000,300),1000)
-        memory.extra_ram_release.assert_called_once_with(1000,free_active=False)
-        mm.free_pins.assert_called_once_with(400,evict_active=False)
+        memory.extra_ram_release.assert_called_once_with(1000+RAM_RECLAIM_MARGIN,free_active=False)
+        mm.free_pins.assert_called_once_with(400+RAM_RECLAIM_MARGIN,evict_active=False)
         mm.should_free_pins_for_ram_pressure.assert_called_once_with(400)
 
-        # A native eviction return value is not proof of physical free RAM.
+        # Reported release bytes do not prove that actual RAM is available.
         memory.extra_ram_release.reset_mock()
         mm.free_pins.reset_mock()
-        with patch.dict(sys.modules,{"comfy":comfy,"comfy.memory_management":memory,
-                                    "comfy.model_management":mm}), \
-             patch("qwen4.host_memory.available_bytes",return_value=300):
+        with patch.dict(sys.modules,modules), \
+             patch("qwen4.host_memory.available_bytes",return_value=300), \
+             patch("qwen4.host_memory.sleep"):
             self.assertEqual(request_native_host_ram(1000,300),300)
-        mm.free_pins.assert_called_once_with(700,evict_active=False)
+        self.assertEqual(mm.free_pins.call_count,3)
+        mm.free_pins.assert_called_with(700+RAM_RECLAIM_MARGIN,evict_active=False)
+
+        # A delayed decommit can meet admission without further eviction.
+        mm.free_pins.reset_mock()
+        with patch.dict(sys.modules,modules), \
+             patch("qwen4.host_memory.available_bytes",side_effect=[600,960,1000]), \
+             patch("qwen4.host_memory.sleep"):
+            self.assertEqual(request_native_host_ram(1000,300),1000)
+        mm.free_pins.assert_called_once_with(400+RAM_RECLAIM_MARGIN,evict_active=False)
 
         mm.args.high_ram=True
         mm.free_pins.reset_mock()
-        with patch.dict(sys.modules,{"comfy":comfy,"comfy.memory_management":memory,
-                                    "comfy.model_management":mm}), \
+        with patch.dict(sys.modules,modules), \
              patch("qwen4.host_memory.available_bytes",return_value=300):
             self.assertEqual(request_native_host_ram(1000,300),300)
         mm.free_pins.assert_not_called()
