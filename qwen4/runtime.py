@@ -915,6 +915,10 @@ class Qwen4TextEncoder(nn.Module):
                 with self.prepare_ple([nxt], context, cache, device) as stats, ExitStack() as diagnostics:
                     if self.profile_decode and len(generated) == 8:
                         diagnostics.enter_context(profile_decode_step(self, device))
+                    elif self.profile_decode and len(generated) == 12:
+                        # Separate activity trace: no synchronous module hooks.
+                        from .decode_trace import trace_decode_step
+                        diagnostics.enter_context(trace_decode_step(device))
                     out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
                                            position_ids=decode_position, cache=cache, use_cache=True)
                     cache = out.cache
