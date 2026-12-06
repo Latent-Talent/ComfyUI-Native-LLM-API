@@ -162,7 +162,8 @@ class DecodeCompiler:
         # existing lease cannot be assumed capture-safe.
         members=set(mods)
         for m in mods:
-            if (hasattr(m,"_prefetch") or getattr(m,"weight_function",())
+            if (getattr(m,"_v_signature",None) is None
+                    or hasattr(m,"_prefetch") or getattr(m,"weight_function",())
                     or getattr(m,"bias_function",())
                     or getattr(m,"weight_lowvram_function",None) is not None
                     or getattr(m,"bias_lowvram_function",None) is not None):
@@ -237,7 +238,11 @@ class DecodeCompiler:
                 dtype=None,core=core,enable_graph=self.mode=="graph",malloc_scope="block")
             self.native.prefetch_queue_pop(seg.queue,self.device,None,malloc_scope="block")
             seg.queue=None
-        finally:
+        except BaseException:
+            # On compiler/capture failure the recorder may be poisoned;
+            # let request cleanup abort it without masking the original error.
+            raise
+        else:
             self._recorder.pause()
         seg.calls+=1
         new_graph=getattr(seg.proxy,"_comfy_graph",None)
