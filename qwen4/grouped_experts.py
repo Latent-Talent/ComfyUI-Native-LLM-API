@@ -52,6 +52,8 @@ def decode_lut(bank, codebook, device):
     fingerprint = (id(source), source.data_ptr(), version)
     saved = cache.get(key)
     if saved is None or saved[0] != fingerprint:
+        if torch.device(device).type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Qwen4 codebook changed during graph capture")
         table = _host_decode_lut(tuple(source.detach().float().cpu().tolist())).to(device)
         cache[key] = (fingerprint, table)
     return cache[key][1]
@@ -334,7 +336,7 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
             return
         except Exception as exc:
             from .kernel_errors import fatal_cuda_error
-            if fatal_cuda_error(exc):
+            if fatal_cuda_error(exc) or torch.cuda.is_current_stream_capturing():
                 raise
             bank._qwen4_dp4a_failed = True
             LOG.warning("Qwen4 packed DP4A unavailable; using scalar grouped GEMV: %s", exc)
@@ -368,6 +370,8 @@ def projection(packed, x, ids, first, plan=None):
                 raise RuntimeError("Incompatible resident expert bank layout")
             check_key = "_qwen4_grouped_gemm_checked" if plan is not None else "_qwen4_grouped_checked"
             if not getattr(bank, check_key, False):
+                if x.is_cuda and torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("Unverified Qwen4 expert kernel during capture")
                 # Compare the actual device kernels once per bank. Never enable
                 # this path silently if the installed Kitchen layout changed.
                 probe = x[:min(17 if plan is not None else 1, x.shape[0])].contiguous()
@@ -441,7 +445,7 @@ def grouped_decode(gate, down, x, ids, scores, activation):
         return out
     except Exception as exc:
         from .kernel_errors import fatal_cuda_error
-        if fatal_cuda_error(exc):
+        if fatal_cuda_error(exc) or torch.cuda.is_current_stream_capturing():
             raise
         down._qwen4_reduce_failed = True
         LOG.warning("Qwen4 fused expert reduction unavailable; using native reduction: %s", exc)
