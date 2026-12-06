@@ -272,6 +272,26 @@ class RuntimeTests(unittest.TestCase):
                 self.assertTrue(all(getattr(m,"_qwen4_prepared",None) is None
                                     for m,_,_ in host.entries))
                 past.extend(tokens)
+            # Lookahead must use the same host history and not advance the
+            # reference cache in the worker. Exercise EOS and a short tail.
+            from qwen4.host_ple import PrefillPipeline
+            from qwen4.memory import prefill_row_cache_mode
+            prompt=[3,4,2,7,8,9,2,10,11,12]
+            ordinary2=refs.cache(config=cfg)
+            prepared2=refs.cache(config=cfg)
+            with prefill_row_cache_mode("bypass"), PrefillPipeline(host,prompt,3,True) as pipeline:
+                for start in range(0,len(prompt),3):
+                    chunk=prompt[start:start+3]
+                    prev=prompt[max(0,start-host.context_len):start]
+                    ids=torch.tensor([chunk])
+                    item=pipeline.take(start)
+                    ra=dense(input_ids=ids,cache=ordinary2,use_cache=True)
+                    with host.prepare(chunk,prev,prepared2,torch.device("cpu"),prepared=item) as stats:
+                        rb=model(inputs_embeds=model.embed_tokens(ids),ple_input_ids=ids,
+                                 cache=prepared2,use_cache=True)
+                    torch.testing.assert_close(ra.last_hidden_state,rb.last_hidden_state,rtol=1e-4,atol=1e-5)
+                    self.assertEqual(stats["cache_hits"],0)
+                    self.assertEqual(stats["layers_used"],len(host.entries))
             # Calls outside a prepared scope retain the original reference path.
             ids = torch.tensor([[13,14]])
             ra = dense(input_ids=ids,cache=ordinary,use_cache=True)
