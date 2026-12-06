@@ -55,7 +55,7 @@ def summarize(events, device_index):
 
 
 @contextmanager
-def trace_decode_step(device):
+def trace_decode_step(device,phase="decode"):
     import torch
     if device.type != "cuda":
         yield
@@ -91,8 +91,8 @@ def trace_decode_step(device):
             if not failed:
                 index = device.index if device.index is not None else torch.cuda.current_device()
                 data = summarize(p.events(),index)
-                LOG.info("Qwen4 CUDA trace: GPU events=%d busy_union=%.2fms activity_span=%.2fms internal_gaps=%.2fms",
-                         data["gpu_events"],data["gpu_busy_ms"],data["gpu_span_ms"],data["gpu_gaps_ms"])
+                LOG.info("Qwen4 CUDA trace: phase=%s GPU events=%d busy_union=%.2fms activity_span=%.2fms internal_gaps=%.2fms",
+                         phase,data["gpu_events"],data["gpu_busy_ms"],data["gpu_span_ms"],data["gpu_gaps_ms"])
                 if not data["gpu_events"]:
                     LOG.warning("Qwen4 trace contains no device activities; do not infer GPU utilization")
                 for name,(count,us) in data["gpu_top"]:
