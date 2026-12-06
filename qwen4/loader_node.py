@@ -49,6 +49,7 @@ class Qwen4CLIPLoader:
             "hyper_fusion": ("BOOLEAN", {"default": False, "tooltip": "Experimental fused HyperConnection mixing and reinjection. Keeps ComfyUI projections and checks numerical parity before use."}),
             "ple_batch_lookup": ("BOOLEAN", {"default": True, "tooltip": "Batch selected PLE embedding rows on CPU, upload once per ordinary forward. Disable to compare upstream per-layer lookup."}),
             "profile_prefill": ("BOOLEAN", {"default": False, "tooltip": "Synchronize and profile the first prefill chunk. Use only for diagnosis, not throughput benchmarking."}),
+            "host_embedding_mode": (["auto", "mapped", "ram"], {"default": "auto", "tooltip": "Auto copies immutable CPU embeddings into anonymous RAM only if host memory can also accommodate model weights and safety reserve. Mapped uses checkpoint-backed pages and a bounded hot-row cache. RAM requires sufficient available host memory; it is not GPU or pinned storage."}),
         }}
 
     RETURN_TYPES = ("CLIP",)
@@ -67,13 +68,13 @@ class Qwen4CLIPLoader:
     def load_clip(self, clip_name, vram_mode, cache_mode, expert_page_size,
                   mtp_override, prefill_chunk_size, profile_decode, expert_execution="auto",
                   ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False,
-                  ple_batch_lookup=True, profile_prefill=False):
+                  ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto"):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
                                      mtp_override, prefill_chunk_size, profile_decode,
                                      expert_execution, ple_convolution, qsa_attention, layer_prefetch, hyper_fusion,
-                                     ple_batch_lookup, profile_prefill)
+                                     ple_batch_lookup, profile_prefill, host_embedding_mode)
         path = checkpoint_path(folder_paths, clip_name)
         # Explicit test settings must not reuse the stock loader's hot model.
         # The normal node execution cache reuses unchanged workflow outputs.
