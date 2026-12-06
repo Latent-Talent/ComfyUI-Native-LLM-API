@@ -111,6 +111,67 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(io_delta({"major_faults":3,"read_bytes":8},{"major_faults":7,"read_bytes":24}),
                          {"major_faults":4,"read_bytes":16})
 
+    def test_native_ram_admission_requests_absolute_target_then_shortfall(self):
+        import sys
+        import types
+        from unittest.mock import Mock, patch
+        from qwen4.host_memory import request_native_host_ram
+        memory=types.ModuleType("comfy.memory_management")
+        mm=types.ModuleType("comfy.model_management")
+        comfy=types.ModuleType("comfy")
+        comfy.memory_management=memory
+        comfy.model_management=mm
+        memory.extra_ram_release=Mock(return_value=300)
+        mm.free_pins=Mock(return_value=400)
+        mm.should_free_pins_for_ram_pressure=Mock(return_value=True)
+        mm.args=types.SimpleNamespace(high_ram=False)
+        with patch.dict(sys.modules,{"comfy":comfy,"comfy.memory_management":memory,
+                                    "comfy.model_management":mm}), \
+             patch("qwen4.host_memory.available_bytes",side_effect=[600,1000]):
+            self.assertEqual(request_native_host_ram(1000,300),1000)
+        memory.extra_ram_release.assert_called_once_with(1000,free_active=False)
+        mm.free_pins.assert_called_once_with(400,evict_active=False)
+        mm.should_free_pins_for_ram_pressure.assert_called_once_with(400)
+
+        # A native eviction return value is not proof of physical free RAM.
+        memory.extra_ram_release.reset_mock()
+        mm.free_pins.reset_mock()
+        with patch.dict(sys.modules,{"comfy":comfy,"comfy.memory_management":memory,
+                                    "comfy.model_management":mm}), \
+             patch("qwen4.host_memory.available_bytes",return_value=300):
+            self.assertEqual(request_native_host_ram(1000,300),300)
+        mm.free_pins.assert_called_once_with(700,evict_active=False)
+
+        mm.args.high_ram=True
+        mm.free_pins.reset_mock()
+        with patch.dict(sys.modules,{"comfy":comfy,"comfy.memory_management":memory,
+                                    "comfy.model_management":mm}), \
+             patch("qwen4.host_memory.available_bytes",return_value=300):
+            self.assertEqual(request_native_host_ram(1000,300),300)
+        mm.free_pins.assert_not_called()
+
+    def test_embedding_copy_reclaims_before_fallback(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock,patch
+        from qwen4.host_memory import configure_host_embeddings
+        table=CPUEmbeddingTable(torch.arange(12,dtype=torch.int8).reshape(3,4),torch.ones(3,1))
+        original=table.weight
+        model=SimpleNamespace(modules=lambda:[SimpleNamespace(table=table)])
+        target=table.weight.nbytes+table.scale.nbytes+100
+        reclaim=Mock(return_value=1024)
+        interrupt=Mock()
+        with patch("qwen4.host_memory.available_bytes",side_effect=[0,1024]):
+            self.assertEqual(configure_host_embeddings(model,"auto",100,interrupt=interrupt,
+                                                       reclaim=reclaim),"ram")
+        reclaim.assert_called_once_with(target,0,interrupt)
+        self.assertNotEqual(table.weight.data_ptr(),original.data_ptr())
+        torch.testing.assert_close(table.weight,original,rtol=0,atol=0)
+
+        # Explicit mapped mode must never attempt reclamation.
+        reclaim.reset_mock()
+        self.assertEqual(configure_host_embeddings(model,"mapped",100,reclaim=reclaim),"mapped")
+        reclaim.assert_not_called()
+
     def test_identical_checkpoint_reuses_ram_before_budget_check(self):
         from unittest.mock import patch
         from types import SimpleNamespace
