@@ -9,8 +9,10 @@ Only persistent caller-owned input/output buffers and initialized recurrent
 cache tensors cross graph boundaries. First capture is checked against
 ordinary execution on the same input and, for recurrent layers, same state.
 """
+import inspect
 import logging
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from types import MethodType
 import torch
@@ -44,10 +46,10 @@ def restore_state(tensors, values):
 
 
 def check_outputs(actual, expected, actual_states, expected_states):
-    torch.testing.assert_close(actual, expected, rtol=.025, atol=.025)
+    torch.testing.assert_close(actual, expected, rtol=.01, atol=.003)
     for a, b in zip(actual_states, expected_states):
         if a.is_floating_point():
-            torch.testing.assert_close(a,b,rtol=.025,atol=.025)
+            torch.testing.assert_close(a,b,rtol=.01,atol=.003)
         else:
             torch.testing.assert_close(a,b,rtol=0,atol=0)
 
@@ -94,6 +96,7 @@ class Segment:
         self.state_id = tensor_identity(tensors)
         self.disabled = False
         self.verified = False
+        self.validation_passes = 0
         self.calls = 0
         self.replays = 0
         self.captures = 0
@@ -110,6 +113,7 @@ class DecodeCompiler:
         self.inside = False
         self.recording_segment = False
         self.segments = {}
+        self.skips = Counter()
         self.originals = []
         self.steps = 0
         self.owned = False
@@ -139,13 +143,17 @@ class DecodeCompiler:
                 or not native.malloc_graph_enabled(device)
                 or not getattr(mm,"NUM_STREAMS",0)
                 or not mm.device_supports_non_blocking(device)
-                or (self.mode == "graph" and getattr(mm.args,"disable_cuda_graphs",False))
+                or (self.mode == "graph" and getattr(getattr(mm,"args",None),"disable_cuda_graphs",False))
                 or threading.get_ident() in native.MALLOC_GRAPHS):
             LOG.info("Qwen4 compiler: native APIs disabled, busy or incompatible; using eager")
             return
         try:
+            signature=inspect.signature(native.prefetch_queue_pop)
+            if not {"core","enable_graph","malloc_scope"}.issubset(signature.parameters):
+                LOG.info("Qwen4 compiler: incompatible native prefetch signature; using eager")
+                return
             from comfy_kitchen.allocation import allocation_context, set_allocation_context
-        except ImportError:
+        except (ImportError,ValueError,TypeError):
             LOG.info("Qwen4 compiler: native Kitchen allocation context unavailable; using eager")
             return
         self.get_allocation_context=allocation_context
@@ -182,19 +190,22 @@ class DecodeCompiler:
     def _eligible(self, layer, x):
         if not self.active or self.inside or not x.is_cuda or x.shape[:2] != (1,1):
             return False
-        if getattr(layer,"_v_block",None) is None:
+        def skip(reason):
+            self.skips[reason]+=1
             return False
+        if getattr(layer,"_v_block",None) is None:
+            return skip("no_vbar_block")
         # Never capture a routing path that might synchronize IDs to the CPU.
         routed = getattr(getattr(layer,"mlp",None),"experts",None)
         if (routed is None or "gemv" not in getattr(routed,"_grouped_reported",())
                 or "gemv" in getattr(routed,"_grouped_failed",())):
-            return False
+            return skip("expert_fallback")
         for bank in (*routed.gate_up_proj.banks,*routed.down_proj.banks):
             if not getattr(bank,"_qwen4_grouped_checked",False):
-                return False
+                return skip("expert_not_warmed")
         mods = [m for m in layer.modules() if getattr(m,"_v",None) is not None]
         if not mods or len(mods)>64:
-            return False
+            return skip("vbar_module_count")
         # Patched/runtime-transformed weights, partial combined groups, or an
         # existing lease cannot be assumed capture-safe.
         members=set(mods)
@@ -204,10 +215,10 @@ class DecodeCompiler:
                     or getattr(m,"bias_function",())
                     or getattr(m,"weight_lowvram_function",None) is not None
                     or getattr(m,"bias_lowvram_function",None) is not None):
-                return False
+                return skip("nonresident_or_transformed_weight")
             group=getattr(m,"_combined_linear",None)
             if group is not None and not set(group.linears).issubset(members):
-                return False
+                return skip("partial_combined_linear")
         return True
 
     def _drain(self, seg):
@@ -255,7 +266,9 @@ class DecodeCompiler:
             return fn(x)
         seg.x.copy_(x)
         old_graph=getattr(seg.proxy,"_comfy_graph",None)
-        check = self.mode=="graph" and not seg.verified
+        # Verify capture and its first replay on a different token. A
+        # successful capture alone does not prove that changing inputs work.
+        check = self.mode=="graph" and seg.validation_passes<2
         before = state_copies(states) if check else ()
         def core():
             # No output or intermediate allocated inside the recorded scope
@@ -290,6 +303,9 @@ class DecodeCompiler:
             seg.replays+=1
         elif new_graph is not None:
             seg.captures+=1
+            if old_graph is not None:
+                seg.verified=False
+                seg.validation_passes=0
         if check and new_graph is not None:
             # First actual capture/replay: independently verify the output and
             # recurrent state. Leave the eager result/state in place on either
@@ -304,7 +320,8 @@ class DecodeCompiler:
                 self.inside=False
             try:
                 check_outputs(actual,expected,after,states)
-                seg.verified=True
+                seg.validation_passes+=1
+                seg.verified=seg.validation_passes>=2
             except AssertionError as exc:
                 self._discard(seg)
                 LOG.warning("Qwen4 compiler parity failed for %s; using eager: %s",kind,exc)
@@ -365,17 +382,18 @@ class DecodeCompiler:
                     self.mm.synchronize()
                 except Exception as e:
                     error=error or e
+                # Native cleanup aborts/destroys the allocation recorder
+                # first, then releases any pending prefetch lease.
+                try:
+                    self.native.cleanup_malloc_graph()
+                except Exception as e:
+                    error=error or e
                 for seg in self.segments.values():
                     try:
                         self._drain(seg)
                     except Exception as e:
                         error=error or e
-                try:
-                    self.native.cleanup_malloc_graph()
-                except Exception as e:
-                    error=error or e
-                finally:
-                    for seg in self.segments.values():
+                    finally:
                         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
                 counts={}
                 for kind in ("recurrent","mlp_tail"):
@@ -384,7 +402,8 @@ class DecodeCompiler:
                                   "captures":sum(s.captures for s in items),
                                   "replays":sum(s.replays for s in items),
                                   "disabled":sum(s.disabled for s in items)}
-                LOG.info("Qwen4 compiler complete: mode=%s steps=%d %s",self.mode,self.steps,counts)
+                LOG.info("Qwen4 compiler complete: mode=%s steps=%d %s skipped=%s",
+                         self.mode,self.steps,counts,dict(self.skips))
         finally:
             for layer,had,old in reversed(self.originals):
                 if had:
