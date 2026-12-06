@@ -645,8 +645,8 @@ memory management. GPU retention and throughput require runtime validation.
 
 The dedicated Qwen4 loader defaults to `decode_graph_group_size=3`.
 Use 1 for the previous per-layer execution or 2–4 to test larger
-consecutive recurrent segments. Groups never cross indexed attention
-or PLE layers. Native Comfy checks every VBAR block signature before
+consecutive recurrent segments. With static QSA graph mode enabled, mixed
+groups may include one indexed-attention layer. PLE remains a hard boundary. Native Comfy checks every VBAR block signature before
 replaying a multi-layer graph. Initial capture and first replay are
 compared to ordinary execution, including all recurrent states.
 Output recording and layer hooks disable grouping. The group size
@@ -664,8 +664,9 @@ Compare group sizes 1 and 3 with the same resident model, prompt,
 seed, maximum length and profiling disabled. Use steady decode
 (excludes the first 16 tokens) and report compiler diagnostics.
 Set profile_decode=true only for a separate CUDA trace if needed.
-QSA itself is still outside graph capture; persistent graphs across
-requests and MTP are not enabled by this change.
+When static QSA graphs are disabled, indexed attention remains outside
+graph capture. Persistent graphs across requests and MTP are not enabled
+by this change.
 
 
 ### Native memory admission
@@ -730,3 +731,35 @@ pressure, then Qwen4 again without restarting. Check resident block
 accounting, row parity, system available RAM, swap and throughput. Native
 file transfer and decommit behavior must be verified on the installed
 AIMDO version; CPU mock tests cannot establish hardware performance.
+
+
+### Mixed-layer graphs and direct indexed QSA decode
+
+With `decode_engine=graph`, `cache_mode=preallocated`, `qsa_attention=sdpa`,
+`decode_qsa_graph=true`, the compiler now partitions consecutive decoder
+layers into fixed-shape groups of up to `decode_graph_group_size` layers,
+including at most one static indexed-attention layer per group. PLE,
+uninitialized state, output recording, hooks, nonresident/transformed
+weights and incompatible cache shapes remain capture boundaries.
+Each mixed graph uses explicit rotary and compression-mask inputs and
+validates both output and every included cache state on initial capture
+and first replay. A failed parity check disables that group. Memory
+headroom still limits the admitted group size.
+
+For single-token static QSA, a Triton split-K indexed GQA implementation
+reads the original K/V cache at selected positions and merges partial
+softmax results. It avoids building the dense attention mask, repeating
+KV heads and materializing a gathered KV cache. The upstream indexer
+and its compression updates are unchanged. During ordinary warmup each
+layer is compared to upstream SDPA; the optimized kernel is retained only
+if numerical parity passes and its measured attention time is at least
+5% lower. Unsupported or slower geometries retain SDPA. No calibration
+or host index readback is performed during graph capture/replay.
+
+Benchmark with profiling disabled and an identical prompt/seed/max length.
+Use group size 3, then 4. Look for `Qwen4 compiler mixed groups`,
+`Qwen4 indexed QSA layer=...` and `mixed_group` in compiler completion.
+The CUDA-only kernel parity/replay test can be run from the ComfyUI venv
+with `python -m unittest discover -s tests -p test_qwen4_indexed_decode.py -v`
+while in the extension directory. CPU CI does not validate CUDA execution
+or establish a throughput gain.
