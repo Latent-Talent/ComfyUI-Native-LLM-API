@@ -13,6 +13,102 @@ from .prefill_quant import supported_linear, canonical_weight
 from .kernel_errors import fatal_cuda_error
 
 LOG=logging.getLogger("native_llm_api.qwen4.decode_quant")
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton=None
+
+_DENSE_TIMINGS={}
+_QUANT_TIMINGS={}
+
+if triton is not None:
+    @triton.jit
+    def _dense_dp4a(X,W,XS,WS,Y,K4:tl.constexpr,N:tl.constexpr,
+                    BN:tl.constexpr,BK:tl.constexpr):
+        rows=tl.program_id(0)*BN+tl.arange(0,BN)
+        cols=tl.arange(0,BK)
+        acc=tl.full((BN,BK),0,tl.int32)
+        for step in range(tl.cdiv(K4,BK)):
+            c=step*BK+cols
+            w=tl.load(W+rows[:,None]*K4+c[None,:],
+                      (rows[:,None]<N)&(c[None,:]<K4),0)
+            x=tl.load(X+c,c<K4,0)
+            acc=tl.inline_asm_elementwise(
+                "dp4a.s32.s32 $0, $1, $2, $3;",
+                constraints="=r,r,r,r",args=[w,x[None,:],acc],
+                dtype=tl.int32,is_pure=True,pack=1)
+        total=tl.sum(acc,1).to(tl.float32)
+        ws=tl.load(WS+rows,rows<N,0.).to(tl.float32)
+        xs=tl.load(XS).to(tl.float32)
+        tl.store(Y+rows,total*xs*ws,rows<N)
+
+
+def dense_dp4a(q,w,xscale,scale,dtype,tile):
+    if (triton is None or q.dtype!=torch.int8 or w.dtype!=torch.int8
+            or not q.is_contiguous() or not w.is_contiguous()
+            or not scale.is_contiguous() or scale.numel()!=w.shape[0]
+            or xscale.numel()!=1 or w.shape[1]%4):
+        raise ValueError("Incompatible packed dense INT8 GEMV layout")
+    n,k=w.shape
+    bn,bk=tile
+    out=torch.empty((1,n),device=q.device,dtype=dtype)
+    _dense_dp4a[(triton.cdiv(n,bn),)](
+        q.view(torch.int32),w.view(torch.int32),xscale,scale,out,
+        K4=k//4,N=n,BN=bn,BK=bk,num_warps=4,enable_fp_fusion=False)
+    return out
+
+
+def dense_timing(b,x,q,xscale,w,scale):
+    """Compare actual backend kernels under the caller's native weight lease.
+
+    Timing excludes casts and Python launch gaps, but still uses warm weights.
+    All transformed inputs/graphs are local to this lease. Exact parity with
+    the original Linear is separately checked for every real projection group.
+    """
+    from .grouped_experts import _graph_kernel_ms
+    key=(str(x.device),str(x.dtype),tuple(w.shape),str(scale.dtype))
+    if key in _DENSE_TIMINGS:
+        return _DENSE_TIMINGS[key]
+    baseline=lambda:b.int8_linear(x.reshape(1,-1),w,scale,None,x.dtype,
+                                  convrot=True,convrot_groupsize=256)
+    native=lambda:b.int8_gemv_dequant(q,w,xscale,scale,None,x.dtype)
+    expected=baseline()
+    torch.testing.assert_close(native(),expected,rtol=0,atol=0)
+    base_ms=_graph_kernel_ms(baseline,x.device)
+    best_ms=_graph_kernel_ms(native,x.device)
+    best=None
+    if triton is not None:
+        for tile in ((8,64),(16,64),(8,128)):
+            try:
+                fn=lambda:dense_dp4a(q,w,xscale,scale,x.dtype,tile)
+                torch.testing.assert_close(fn(),expected,rtol=0,atol=0)
+                ms=_graph_kernel_ms(fn,x.device)
+                if ms<best_ms*.95:
+                    best_ms,best=ms,tile
+            except Exception as exc:
+                if fatal_cuda_error(exc):
+                    raise
+                LOG.debug("Qwen4 dense DP4A candidate %s rejected: %s",tile,str(exc).splitlines()[0])
+    if len(_DENSE_TIMINGS)>=128:
+        _DENSE_TIMINGS.clear()
+    result=(base_ms,best_ms,best)
+    _DENSE_TIMINGS[key]=result
+    LOG.info("Qwen4 dense INT8 graph tuning: shape=%s fused_ms=%.4f shared_ms=%.4f tile=%s",
+             tuple(w.shape),base_ms,best_ms,best)
+    return result
+
+
+def shared_quantizer_ms(b,x):
+    from .grouped_experts import _graph_kernel_ms
+    key=(str(x.device),str(x.dtype),x.shape[-1])
+    if key not in _QUANT_TIMINGS:
+        if len(_QUANT_TIMINGS)>=32:
+            _QUANT_TIMINGS.clear()
+        _QUANT_TIMINGS[key]=_graph_kernel_ms(
+            lambda:b.quantize_int8_rowwise_convrot64(x.reshape(1,-1).contiguous(),256),
+            x.device)
+    return _QUANT_TIMINGS[key]
 
 
 def eligible_linear(mod):
@@ -68,9 +164,24 @@ def shared_decode_projections(owner, name, x, modules):
             return reference()
         q,xscale=b.quantize_int8_rowwise_convrot64(x.reshape(1,-1).contiguous(),256)
         actual=[]
-        for mod,enabled in zip(modules,eligible):
+        # Store only immutable tile choices, never live weight pointers.
+        plans=getattr(owner,"_qwen4_shared_decode_plans",None)
+        if plans is None:
+            plans=owner._qwen4_shared_decode_plans={}
+        tuning=decision is None
+        if tuning:
+            base_ms=0.
+            shared_ms=shared_quantizer_ms(b,x)
+            tiles=[]
+        else:
+            tiles=plans.get(key)
+            if tiles is None:
+                return reference()
+        for index,(mod,enabled) in enumerate(zip(modules,eligible)):
             if not enabled:
                 actual.append(mod(x))
+                if tuning:
+                    tiles.append(None)
                 continue
             ops.run_every_op()
             with ops.CastBiasWeightContext(
@@ -81,10 +192,27 @@ def shared_decode_projections(owner, name, x, modules):
                 if canonical is None or bias is not None:
                     raise RuntimeError("Native resident INT8 layout changed")
                 w,scale=canonical
-                scale=b._int8_weight_scale_arg(scale,x.device)
-                y=b.int8_gemv_dequant(q,w,xscale,scale,None,x.dtype)
+                scale=b._int8_weight_scale_arg(scale,x.device).reshape(-1)
+                if tuning:
+                    base,shared,tile=dense_timing(b,x,q,xscale,w,scale)
+                    base_ms+=base
+                    shared_ms+=shared
+                    tiles.append(tile)
+                else:
+                    tile=tiles[index]
+                y=(b.int8_gemv_dequant(q,w,xscale,scale,None,x.dtype) if tile is None
+                   else dense_dp4a(q,w,xscale,scale,x.dtype,tile))
                 actual.append(y.reshape(*x.shape[:-1],mod.out_features))
         actual=tuple(actual)
+        if tuning:
+            if shared_ms>=base_ms*.95:
+                checks[key]=False
+                LOG.debug("Qwen4 shared decode group %s retained fused native: %.4f vs %.4fms",
+                          name,base_ms,shared_ms)
+                return reference()
+            plans[key]=tuple(tiles)
+            LOG.debug("Qwen4 shared decode group %s selected: %.4f vs %.4fms",
+                      name,base_ms,shared_ms)
         if decision is True:
             return actual
         expected=reference()
