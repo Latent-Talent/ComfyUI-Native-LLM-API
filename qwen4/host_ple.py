@@ -67,12 +67,15 @@ class HostPLE:
 
     @contextmanager
     def prepare(self, ids, previous, cache, device):
-        timing = {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0}
+        timing = {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0,
+                  "requested": 0, "unique": 0, "cache_hits": 0, "backing_reads": 0, "io": {}}
         if not self.entries or not ids or torch.device(device).type not in ("cpu", "cuda"):
             yield timing
             return
         # All inputs are unpadded and host-owned. Never read a GPU cache to
         # reconstruct history. Cache initialized state is checked at consumption.
+        from .host_memory import io_snapshot, io_delta
+        before_io = io_snapshot() if len(ids) > 1 else {}
         started = perf_counter()
         rows = []
         shifted_cache = {}
@@ -87,9 +90,12 @@ class HostPLE:
             indices = host_ngram_ids(shifted_cache[key], mult, sizes, offsets,
                                      m.heads_per_ngram, len(ids))
             rows.append(table.lookup(indices, "cpu", m.ngram_embedding.dtype).flatten(-2))
+            for name,value in getattr(table,"last_lookup",{}).items():
+                timing[name] += value
         # One contiguous H2D upload, no per-layer blocking index transfers.
         host = torch.cat([row.reshape(-1) for row in rows])
         timing["host_ms"] = (perf_counter()-started)*1000
+        timing["io"] = io_delta(before_io,io_snapshot()) if before_io else {}
         timing["bytes"] = host.nbytes
         upload_started = perf_counter()
         if torch.device(device).type == "cuda":
