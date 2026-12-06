@@ -5,7 +5,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                       expert_execution="auto", ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False,
                       ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="eager",
                       prefill_gemm="baseline", prefill_row_cache="normal", prefill_pipeline=False,
-                      prefill_shared_quant=False, prefill_deltanet="reference", decode_graph_group_size=1):
+                      prefill_shared_quant=False, prefill_deltanet="reference", decode_graph_group_size=1, decode_qsa_graph=False):
     if vram_mode not in ("auto", "dynamic", "full"):
         raise ValueError("Invalid Qwen4 VRAM mode")
     if cache_mode not in ("resident", "preallocated", "paged"):
@@ -42,6 +42,8 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("Invalid Qwen4 shared projection or DeltaNet prefill mode")
     if type(decode_graph_group_size) is not int or not 1<=decode_graph_group_size<=4:
         raise ValueError("Qwen4 decode graph group size must be 1–4")
+    if type(decode_qsa_graph) is not bool:
+        raise ValueError("Qwen4 QSA graph mode must be boolean")
     return dict(vram_mode=vram_mode, cache_mode=cache_mode, expert_page_size=expert_page_size,
                 mtp_override=mtp_override, prefill_chunk_size=prefill_chunk_size,
                 profile_decode=profile_decode, expert_execution=expert_execution,
@@ -51,7 +53,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                 host_embedding_mode=host_embedding_mode, decode_engine=decode_engine,
                 prefill_gemm=prefill_gemm, prefill_row_cache=prefill_row_cache,
                 prefill_pipeline=prefill_pipeline, prefill_shared_quant=prefill_shared_quant,
-                prefill_deltanet=prefill_deltanet, decode_graph_group_size=decode_graph_group_size)
+                prefill_deltanet=prefill_deltanet, decode_graph_group_size=decode_graph_group_size, decode_qsa_graph=decode_qsa_graph)
 
 
 def resolve_settings(explicit, mode, forced=False):
@@ -85,7 +87,7 @@ _EXECUTION_DEFAULTS = dict(cache_mode="resident", mtp_override="node",
                            prefill_chunk_size=256, profile_decode=False,
                            profile_prefill=False, decode_engine="eager", prefill_gemm="baseline",
                            prefill_row_cache="normal", prefill_pipeline=False,
-                           prefill_shared_quant=False, prefill_deltanet="reference", decode_graph_group_size=1)
+                           prefill_shared_quant=False, prefill_deltanet="reference", decode_graph_group_size=1, decode_qsa_graph=False)
 
 
 def split_execution_settings(settings):
