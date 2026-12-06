@@ -106,6 +106,38 @@ def recurrent_groups(layers, limit):
     return groups
 
 
+def mixed_groups(layers, limit):
+    """Partition fixed-shape decoder units; at most one QSA per group.
+
+    PLE is a hard boundary. The pinned upstream decoder passes the same
+    compression mask and rotary tensors to every layer, including recurrent
+    layers. All of those tensors become explicit graph inputs.
+    """
+    groups={}
+    current=[]
+    has_qsa=False
+    def flush():
+        nonlocal has_qsa
+        if len(current)>1:
+            groups[current[0]]=tuple(current)
+        current.clear()
+        has_qsa=False
+    for i,layer in enumerate(layers):
+        kind=layer.layer_type
+        if getattr(layer,"ple",None) is not None or kind not in (
+                "linear_attention","indexed_attention"):
+            flush()
+            continue
+        if kind=="indexed_attention" and has_qsa:
+            flush()
+        current.append(i)
+        has_qsa=has_qsa or kind=="indexed_attention"
+        if len(current)>=limit:
+            flush()
+    flush()
+    return groups
+
+
 def admitted_group_size(requested, available_bytes):
     """Conservative per-request headroom heuristic, not a VRAM guarantee.
 
@@ -148,6 +180,7 @@ class DecodeCompiler:
         self.group_size = getattr(runtime,"decode_graph_group_size",1) if self.mode=="graph" else 1
         self.qsa_enabled = False
         self.groups = {}
+        self.mixed = {}
         self.completed = {}
         self.forward_methods = {}
         self.module_walks = {}
@@ -227,6 +260,12 @@ class DecodeCompiler:
                     if hidden_states is not result or kwargs.get("cache") is not cache:
                         raise RuntimeError("Qwen4 grouped decode layer order changed")
                     return hidden_states
+                if (self.active and not self.inside and self.qsa_enabled
+                        and _index in getattr(self,"mixed",{}) and not args
+                        and kwargs.get("conv_mask") is None):
+                    result=self.try_mixed(self.mixed[_index],hidden_states,kwargs)
+                    if result is not None:
+                        return result
                 if (self.active and not self.inside and mod.layer_type == "linear_attention"
                         and getattr(mod,"ple",None) is None
                         and kwargs.get("conv_mask") is None
@@ -265,6 +304,22 @@ class DecodeCompiler:
         self.qsa_enabled=bool(promote_qsa_cache(cache,self.runtime.config,capacity))
         if not self.qsa_enabled:
             LOG.info("Qwen4 static QSA unavailable for current cache layout")
+        else:
+            self.plan_groups(self.group_size)
+
+    def plan_groups(self,limit):
+        layers=self.runtime.transformer.layers
+        self.groups=recurrent_groups(layers,limit)
+        self.mixed={}
+        if self.qsa_enabled:
+            plan=mixed_groups(layers,limit)
+            self.mixed={i:ids for i,ids in plan.items()
+                        if any(layers[j].layer_type=="indexed_attention" for j in ids)}
+            # Use the same partition for recurrent groups; never overlap a
+            # mixed group with an independent group even if capture fails.
+            self.groups={i:ids for i,ids in plan.items() if i not in self.mixed}
+            LOG.info("Qwen4 compiler mixed groups: %s recurrent-only=%s",
+                     list(self.mixed.values()),list(self.groups.values()))
 
     def try_qsa(self,layer,index,x,kwargs,original):
         from .static_qsa import static_qsa_tensors
@@ -291,6 +346,58 @@ class DecodeCompiler:
             options={**kwargs,"position_embeddings":(cos,sin),"attention_mask":counts}
             return original(value,**options)
         return self.run(layer,x,"qsa",core,states,already_eligible=True,inputs=(*rope,mask))
+
+    def try_mixed(self,indices,x,kwargs):
+        from .static_qsa import static_qsa_tensors
+        cfg=self.runtime.transformer.config
+        if any(kwargs.get(k,False) or getattr(cfg,k,False)
+               for k in ("output_attentions","output_hidden_states","output_router_logits")):
+            return None
+        if kwargs.get("conv_mask") is not None:
+            return None
+        layers=tuple(self.runtime.transformer.layers[i] for i in indices)
+        if any(layer.training or getattr(layer,"ple",None) is not None
+               or layer._forward_hooks or layer._forward_pre_hooks or layer._backward_hooks
+               for layer in layers):
+            return None
+        cache=kwargs.get("cache")
+        rope=kwargs.get("position_embeddings")
+        mask=kwargs.get("attention_mask")
+        if (cache is None or not isinstance(rope,(tuple,list)) or len(rope)!=2
+                or not torch.is_tensor(mask) or mask.ndim!=2
+                or not all(torch.is_tensor(t) and t.device==x.device for t in (*rope,mask))):
+            return None
+        states=[]
+        for index,layer in zip(indices,layers):
+            if cache.is_recording_past(index):
+                return None
+            if layer.layer_type=="indexed_attention":
+                item=cache.layers[index]
+                tensors=static_qsa_tensors(item)
+                if not tensors or mask.shape[-1]!=item.max_cache_len+1:
+                    return None
+            elif layer.layer_type=="linear_attention":
+                tensors=recurrent_tensors(cache,index,self.device)
+            else:
+                return None
+            if not tensors or not all(t.device==x.device for t in tensors):
+                return None
+            states.extend(tensors)
+        seg=self.segments.get((id(layers[0]),"mixed_group"))
+        if seg is not None and seg.disabled:
+            return None
+        if not all(self._eligible(layer,x) for layer in layers):
+            return None
+        def core(value,cos,sin,counts):
+            options={**kwargs,"position_embeddings":(cos,sin),"attention_mask":counts}
+            for index in indices:
+                value=self.forward_methods[index](value,**options)
+            return value
+        result=self.run(layers[0],x,"mixed_group",core,tuple(states),roots=layers,
+                        already_eligible=True,inputs=(*rope,mask))
+        for index in indices[1:]:
+            self.completed[index]=(result,cache)
+        return result
 
     def try_group(self, indices, x, kwargs):
         # Output-recording hooks require every individual layer result.
@@ -500,7 +607,7 @@ class DecodeCompiler:
             raw_free,total=torch.cuda.mem_get_info(self.device)
             limit=admitted_group_size(self.group_size,available)
             if limit!=self.group_size:
-                self.groups=recurrent_groups(self.runtime.transformer.layers,limit)
+                self.plan_groups(limit)
             LOG.info("Qwen4 compiler VRAM: total=%.2f GiB raw_free=%.2f GiB native_available=%.2f GiB torch_allocated=%.2f GiB torch_reserved=%.2f GiB group_limit=%d (requested=%d)",
                      total/(1<<30),raw_free/(1<<30),available/(1<<30),
                      torch.cuda.memory_allocated(self.device)/(1<<30),
@@ -563,7 +670,7 @@ class DecodeCompiler:
                     finally:
                         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
                 counts={}
-                for kind in ("recurrent","recurrent_group","qsa","mlp_tail"):
+                for kind in ("recurrent","recurrent_group","qsa","mixed_group","mlp_tail"):
                     items=[s for s in self.segments.values() if s.kind==kind]
                     counts[kind]={"segments":len(items),"verified":sum(s.verified for s in items),
                                   "captures":sum(s.captures for s in items),
@@ -584,6 +691,8 @@ class DecodeCompiler:
             self.forward_methods.clear()
             self.module_walks.clear()
             self.groups.clear()
+            if hasattr(self,"mixed"):
+                self.mixed.clear()
             self.segments.clear()
             self._recorder=None
         if error is not None and exc_type is None:
