@@ -82,6 +82,13 @@ class LoaderSettingsTests(unittest.TestCase):
                 self.assertFalse(sentinel._qwen4_execution_options["profile_decode"])
                 self.assertTrue(second._qwen4_execution_options["profile_decode"])
                 self.assertEqual(second._qwen4_execution_options["mtp_override"], "2")
+                tuned,=node.load_clip("regular.safetensors","full","preallocated",16,"off",512,False,
+                                     prefill_gemm="tuned",prefill_row_cache="bypass",prefill_pipeline=True)
+                self.assertEqual(load.call_count,1)
+                self.assertIs(tuned.weights,sentinel.weights)
+                self.assertEqual(tuned._qwen4_execution_options["prefill_gemm"],"tuned")
+                self.assertEqual(tuned._qwen4_execution_options["prefill_row_cache"],"bypass")
+                self.assertTrue(tuned._qwen4_execution_options["prefill_pipeline"])
                 load.return_value = FakeClip()
                 third, = node.load_clip("regular.safetensors", "dynamic", "resident", 64, "2", 512, True)
                 self.assertEqual(load.call_count, 2)
