@@ -12,6 +12,9 @@ from time import perf_counter, sleep
 
 LOG=logging.getLogger("native_llm_api.qwen4.host_memory")
 GIB=1<<30
+# Same order of magnitude as native ComfyUI's pin pressure hysteresis.
+RAM_RECLAIM_MARGIN=512<<20
+RAM_RECLAIM_ATTEMPTS=3
 _RAM_BACKINGS = weakref.WeakValueDictionary()
 _RAM_LOCK = threading.RLock()
 
@@ -78,26 +81,43 @@ def request_native_host_ram(required, available, interrupt=lambda:None):
     before=available
     cached=0
     pins=0
-    LOG.info("Qwen4 native RAM admission: target=%.2f GiB available=%.2f GiB shortfall=%.2f GiB",
-             required/GIB,before/GIB,(required-before)/GIB)
-    interrupt()
-    if callable(release):
-        # extra_ram_release expects absolute free bytes, not a shortfall.
-        cached=release(int(required),free_active=False) or 0
-        available=available_bytes()
-    interrupt()
-    if available is not None and available<required and callable(free_pins):
-        shortfall=int(required-available)
-        policy=getattr(mm,"should_free_pins_for_ram_pressure",None)
-        # Respect ComfyUI's high-RAM and platform pressure policy.
-        if not getattr(getattr(mm,"args",None),"high_ram",False) and (
-                not callable(policy) or policy(shortfall)):
-            pins=free_pins(shortfall,evict_active=False) or 0
+    target=int(required)+RAM_RECLAIM_MARGIN
+    LOG.info("Qwen4 native RAM admission: target=%.2f GiB reclaim_goal=%.2f GiB available=%.2f GiB shortfall=%.2f GiB",
+             required/GIB,target/GIB,before/GIB,(required-before)/GIB)
+    for attempt in range(RAM_RECLAIM_ATTEMPTS):
+        interrupt()
+        if available is None or available>=required:
+            break
+        previous=available
+        if callable(release):
+            # extra_ram_release expects absolute free bytes, not a shortfall.
+            cached+=release(target,free_active=False) or 0
             available=available_bytes()
-            # Native execution also allows a brief decommit accounting delay.
-            if pins>(64<<20) and available is not None and available<required:
+        interrupt()
+        freed=0
+        if available is not None and available<required and callable(free_pins):
+            shortfall=int(required-available)
+            policy=getattr(mm,"should_free_pins_for_ram_pressure",None)
+            if not getattr(getattr(mm,"args",None),"high_ram",False) and (
+                    not callable(policy) or policy(shortfall)):
+                freed=free_pins(target-available,evict_active=False) or 0
+                pins+=freed
+                available=available_bytes()
+        if available is None or available>=required:
+            break
+        # Decommit accounting can lag the native release call. Recheck
+        # before a second eviction request; never waive the safety reserve.
+        if freed or available>previous:
+            for _ in range(3):
+                interrupt()
                 sleep(.05)
                 available=available_bytes()
+                if available is None or available>=required:
+                    break
+        if available is None or available>=required:
+            break
+        if not freed and available<=previous:
+            break
     LOG.info("Qwen4 native RAM admission result: cache_reported=%.2f GiB pins_reported=%.2f GiB available=%s target_met=%s",
              cached/GIB,pins/GIB,"unknown" if available is None else "%.2f GiB"%(available/GIB),
              available is not None and available>=required)
@@ -171,7 +191,10 @@ def _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity,recla
     for table in tables:
         interrupt()
         available=available_bytes()
-        if available is None or available<total-done+reserve_bytes:
+        remaining_required=total-done+max(0,int(reserve_bytes))
+        if available is not None and available<remaining_required and reclaim is not None:
+            available=reclaim(remaining_required,available,interrupt)
+        if available is None or available<remaining_required:
             if mode=="ram":
                 raise RuntimeError("Qwen4 host RAM budget changed during embedding copy")
             LOG.warning("Qwen4 host RAM budget changed; discarding temporary copy and retaining mapped tables")
