@@ -8,6 +8,7 @@ global ComfyUI pin stacks and no CUDA registration of the embedding tables.
 """
 from contextlib import contextmanager
 import logging
+import os
 import threading
 from time import perf_counter
 
@@ -15,6 +16,21 @@ from .host_memory import GIB, available_bytes, embedding_tables, request_native_
 
 LOG=logging.getLogger("native_llm_api.qwen4.native_host")
 BLOCK_BYTES=256<<20
+
+
+def admission_budget(capacity, committed, evicted, strict=False):
+    """Native storage is an acceleration cache; mapped sources stay valid.
+
+    Full RAM mode remains strict. Auto can avoid repeatedly copying blocks
+    that another ComfyUI model just reclaimed. Explicit lazy/eager policies
+    are useful for same-model versus alternating-workflow benchmarks.
+    """
+    if strict:
+        return capacity
+    policy=os.environ.get("QWEN4_PLE_ADMISSION","adaptive").strip().lower()
+    if policy=="lazy" or (policy=="adaptive" and evicted):
+        return committed
+    return capacity
 
 
 def file_slice(tensor):
@@ -110,6 +126,7 @@ class NativeEmbeddingStore:
         self.lock=threading.RLock()
         self.active=0
         self.committed=0
+        self.evicted=False
         self.tables=[_Table(t,self.lock,buffer_type,to_tensor,block_bytes) for t in tables]
         self.blocks=[b for t in self.tables for b in t.blocks]
         self.capacity=sum(b.size for b in self.blocks)
@@ -142,6 +159,7 @@ class NativeEmbeddingStore:
                 freed+=n
                 self.committed-=n
             if freed:
+                self.evicted=True
                 LOG.info("Qwen4 native PLE eviction: released %.2f GiB; resident %.2f/%.2f GiB",
                          freed/GIB,self.committed/GIB,self.capacity/GIB)
             return freed
@@ -152,7 +170,11 @@ class NativeEmbeddingStore:
         # No lookup thread may start while admission populates blocks.
         reserve_now=reserve if callable(reserve) else lambda:reserve
         with self.use(),self.lock:
-            missing=self.capacity-self.committed
+            budget=admission_budget(self.capacity,self.committed,self.evicted,strict)
+            missing=max(0,budget-self.committed)
+            if budget<self.capacity:
+                LOG.info("Qwen4 native PLE demand-driven admission: resident %.2f/%.2f GiB; remaining rows use mapped backing",
+                         self.committed/GIB,self.capacity/GIB)
             if missing:
                 available=available_bytes()
                 required=missing+max(0,int(reserve_now()))
@@ -163,6 +185,8 @@ class NativeEmbeddingStore:
                 for block in self.blocks:
                     if block.buffer is not None:
                         continue
+                    if self.committed+block.size>budget:
+                        break
                     interrupt()
                     available=available_bytes()
                     if available is None or available<block.size+max(0,int(reserve_now())):
