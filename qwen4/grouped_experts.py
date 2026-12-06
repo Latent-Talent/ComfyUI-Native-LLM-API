@@ -7,6 +7,8 @@ the fallback. A per-bank numerical check is performed before first use.
 """
 import logging
 from functools import lru_cache
+from contextvars import ContextVar
+from contextlib import contextmanager
 import torch
 
 LOG = logging.getLogger("native_llm_api.qwen4.grouped")
@@ -16,6 +18,59 @@ try:
     from triton.language.extra import libdevice
 except ImportError:
     triton = None
+
+_PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
+_GEMM_TILES = {}
+_BASE_TILE = (32,64)
+_TILE_CANDIDATES = ((32,64),(64,64),(64,128),(128,64),(32,128))
+
+
+@contextmanager
+def prefill_gemm_mode(mode):
+    token = _PREFILL_TUNE.set(mode == "tuned")
+    try:
+        yield
+    finally:
+        _PREFILL_TUNE.reset(token)
+
+
+def select_tile(timings, baseline=_BASE_TILE, threshold=.05):
+    """Require a material improvement over the known-good baseline."""
+    best=min(timings,key=timings.get)
+    return best if timings[best] < timings[baseline]*(1-threshold) else baseline
+
+
+def _tune_gemm(launch, output, key):
+    # This is deliberately outside decode/capture. Keep the bank lease and
+    # real routing plan alive; compare every candidate to the same baseline.
+    # No transformed weights, persistent large scratch or checkpoint changes.
+    from .kernel_errors import fatal_cuda_error
+    launch(_BASE_TILE)
+    expected=output.clone()
+    times={}
+    for tile in _TILE_CANDIDATES:
+        try:
+            launch(tile)  # compile/warm before measurement
+            torch.testing.assert_close(output,expected,rtol=0,atol=0)
+            start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(3):
+                launch(tile)
+            end.record()
+            end.synchronize()
+            times[tile]=start.elapsed_time(end)/3
+        except Exception as exc:
+            if fatal_cuda_error(exc) or tile==_BASE_TILE:
+                raise
+            LOG.info("Qwen4 prefill tile %s rejected: %s",tile,str(exc).splitlines()[0])
+    best=select_tile(times)
+    if len(_GEMM_TILES)>=128:
+        _GEMM_TILES.clear()
+    _GEMM_TILES[key]=best
+    LOG.info("Qwen4 prefill GEMM tuning: geometry=%s timings_ms=%s selected=%s",
+             key,{str(k):round(v,3) for k,v in times.items()},best)
+    return best
+
 
 def relative_scale_storage(scale):
     """Expose E4M3FN scale bytes without copying or widening the bank."""
@@ -308,7 +363,7 @@ def eligible(packed, x):
                 for b in packed.banks))
 
 
-def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=None):
+def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=None, tune=False):
     k, n, bits, group_size, rel, channel, cb = _geometry(weight, bank)
     if bits != 8:
         rel, rel_fp8 = relative_scale_storage(rel)
@@ -318,12 +373,26 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
         cb = decode_lut(bank, cb, xq.device)
     if plan is not None:
         order, offsets, starts, tile_expert = plan
-        _grouped_gemm[(tile_expert.numel(), triton.cdiv(n, 32))](
-            xq, xs, weight._qdata, rel, channel, cb,
-            route, order, offsets, starts, tile_expert, output,
-            K=k, N=n, ROW_BYTES=k * bits // 8, GROUP_SIZE=group_size,
-            BITS=bits, REL_FP8=rel_fp8, GROUP=group, TOPK=topk, FIRST=first, E=route.shape[0],
-            BM=16, BN=32, BK=64, num_warps=4)
+        def launch(tile):
+            bn,bk=tile
+            _grouped_gemm[(tile_expert.numel(), triton.cdiv(n,bn))](
+                xq, xs, weight._qdata, rel, channel, cb,
+                route, order, offsets, starts, tile_expert, output,
+                K=k, N=n, ROW_BYTES=k * bits // 8, GROUP_SIZE=group_size,
+                BITS=bits, REL_FP8=rel_fp8, GROUP=group, TOPK=topk, FIRST=first, E=route.shape[0],
+                BM=16, BN=bn, BK=bk, num_warps=4)
+        tile=_BASE_TILE
+        # Multi-page banks only write part of output, so whole-output parity
+        # and timing are restricted to whole banks. Bucket batch length to
+        # amortize tuning across layers and requests.
+        if (tune and _PREFILL_TUNE.get() and bank.num_experts==route.shape[0]
+                and ids.shape[0]>=64 and not torch.cuda.is_current_stream_capturing()):
+            key=(str(xq.device),k,n,bits,rel_fp8,str(channel.dtype),str(output.dtype),
+                 route.shape[0],topk,first,(ids.shape[0]-1).bit_length())
+            tile=_GEMM_TILES.get(key)
+            if tile is None:
+                tile=_tune_gemm(launch,output,key)
+        launch(tile)
         return
     if rel_fp8 and xq.is_contiguous() and not getattr(bank, "_qwen4_dp4a_failed", False):
         try:
@@ -384,7 +453,7 @@ def projection(packed, x, ids, first, plan=None):
                 expected = bank._expert_linear_impl(probe, w, b, 0)
                 torch.testing.assert_close(actual, expected, rtol=0.035, atol=0.03)
                 setattr(bank, check_key, True)
-            _launch(xq, xs, w, bank, route, ids, out, group, first, topk, plan)
+            _launch(xq, xs, w, bank, route, ids, out, group, first, topk, plan, tune=True)
     return out
 
 
