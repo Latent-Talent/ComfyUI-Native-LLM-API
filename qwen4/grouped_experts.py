@@ -25,6 +25,7 @@ _GEMM_TILES = {}
 _BASE_TILE = (32,64)
 _TILE_CANDIDATES = ((32,64),(64,64),(64,128),(128,64),(32,128))
 _DECODE_TILES = {}
+_DECODE_QUANTIZERS = {}
 _FUSED_DOWN_TILES = {}
 _FUSED_GATE_TILES = {}
 _FUSED_GATE_CANDIDATES = ((4,32,4),(8,32,4),(4,64,4),(8,64,4))
@@ -589,13 +590,60 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
         FIRST=first, BLOCK_N=4, BLOCK_K=256, num_warps=4)
 
 
+def quantize_decode_activation(x):
+    """Use Kitchen's single-launch ConvRot+INT8 kernel when bit-identical.
+
+    The old staged activation path allocates rotated/absmax scratch and
+    launches two kernels per projection. Decode has 80 expert projections
+    per token. The fused native quantizer can eliminate one launch each.
+    Never retain input or output tensors across graph capture scopes.
+    """
+    from comfy_kitchen.backends import cuda as b
+    staged=b.quantize_int8_convrot_staged
+    fast=getattr(b,"quantize_int8_rowwise_convrot64",None)
+    if (os.environ.get("QWEN4_FAST_DECODE_QUANT","auto").lower() in ("0","off","false")
+            or fast is None or not x.is_cuda or x.ndim!=2 or not x.is_contiguous()
+            or x.shape[0]>16 or x.shape[1]%256
+            or x.dtype not in (torch.bfloat16,torch.float16)):
+        return staged(x,256)
+    key=(str(x.device),str(x.dtype),tuple(x.shape))
+    decision=_DECODE_QUANTIZERS.get(key)
+    if decision is False:
+        return staged(x,256)
+    capturing=torch.cuda.is_current_stream_capturing()
+    if decision is True:
+        return fast(x,256)
+    if capturing:
+        return staged(x,256)
+    expected=staged(x,256)
+    try:
+        actual=fast(x,256)
+        torch.testing.assert_close(actual[0],expected[0],rtol=0,atol=0)
+        torch.testing.assert_close(actual[1],expected[1],rtol=0,atol=0)
+        # Require a second independent activation before selecting it.
+        checks=1 if decision is None else decision+1
+        _DECODE_QUANTIZERS[key]=True if checks>=2 else checks
+        if checks>=2:
+            LOG.info("Qwen4 decode ConvRot: single-launch quantizer verified %s",key)
+        return expected
+    except Exception as exc:
+        from .kernel_errors import fatal_cuda_error
+        if fatal_cuda_error(exc):
+            raise
+        _DECODE_QUANTIZERS[key]=False
+        LOG.info("Qwen4 decode ConvRot: staged quantizer retained %s (%s)",
+                 key,str(exc).splitlines()[0])
+        return expected
+
+
 def projection(packed, x, ids, first, plan=None):
     """Output one row per assignment, keeping expert IDs on the GPU."""
     from comfy_kitchen.backends.cuda import quantize_int8_convrot_staged
     topk = ids.shape[-1]
     ids = ids.contiguous()
     x = x.contiguous()
-    xq, xs = quantize_int8_convrot_staged(x, 256)
+    xq, xs = (quantize_decode_activation(x) if plan is None
+              else quantize_int8_convrot_staged(x, 256))
     key = str(x.device)
     routes = getattr(packed, "_qwen4_gpu_routes", None)
     if routes is None:
@@ -698,7 +746,7 @@ def _down_reduce_launch(down, middle, ids, scores, tile):
     ids = ids.contiguous()
     scores = scores.contiguous()
     order = ids.argsort(dim=-1, stable=True).contiguous()
-    xq, xs = quantize_int8_convrot_staged(middle, 256)
+    xq, xs = quantize_decode_activation(middle)
     routes = down._qwen4_gpu_routes
     route = routes[str(middle.device)]
     bn, bk4, warps = tile
@@ -824,7 +872,7 @@ def _gate_swiglu_launch(gate, x, ids, tile):
     bank = gate.banks[0]
     x = x.contiguous()
     ids = ids.contiguous()
-    xq, xs = quantize_int8_convrot_staged(x, 256)
+    xq, xs = quantize_decode_activation(x)
     route = gate._qwen4_gpu_routes[str(x.device)]
     bn, bk4, warps = tile
     with bank._cast_bank(x) as (weight, bias):
