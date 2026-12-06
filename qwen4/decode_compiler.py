@@ -179,6 +179,8 @@ class DecodeCompiler:
         self.mode = runtime.decode_engine
         self.group_size = getattr(runtime,"decode_graph_group_size",1) if self.mode=="graph" else 1
         self.qsa_enabled = False
+        self.attention_originals=[]
+        self.attention_selector=None
         self.groups = {}
         self.mixed = {}
         self.completed = {}
@@ -306,6 +308,9 @@ class DecodeCompiler:
             LOG.info("Qwen4 static QSA unavailable for current cache layout")
         else:
             self.plan_groups(self.group_size)
+            from .indexed_decode import install_static_attention
+            self.attention_originals,self.attention_selector=install_static_attention(
+                self.runtime.transformer.layers)
 
     def plan_groups(self,limit):
         layers=self.runtime.transformer.layers
@@ -680,6 +685,10 @@ class DecodeCompiler:
                 LOG.info("Qwen4 compiler complete: mode=%s steps=%d %s skipped=%s",
                          self.mode,self.steps,counts,dict(self.skips))
         finally:
+            if getattr(self,"attention_originals",None):
+                from .indexed_decode import restore_static_attention
+                restore_static_attention(self.attention_originals)
+                self.attention_originals.clear()
             for layer,had,old in reversed(self.originals):
                 if had:
                     layer.forward=old
