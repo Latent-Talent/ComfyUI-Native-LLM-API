@@ -29,15 +29,22 @@ def check_chunk_parity(actual, expected):
             raise AssertionError("FLA relative RMS error exceeds 1.2%")
 
 
-def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats):
+def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats,recurrent_step=False):
     # Validate independently on initial and continued chunks for each layer.
     key=(q.dtype,q.device,q.shape[2:],v.shape[2:],state is None)
+    if recurrent_step:
+        key=("recurrent",*key)
     checked=getattr(module,"_qwen4_fla_checked",set())
     failed=getattr(module,"_qwen4_fla_failed",set())
     kw=dict(g=g,beta=beta,initial_state=state,output_final_state=True,
             use_qk_l2norm_in_kernel=True)
     if key in failed:
         stats["reference"]+=1
+        return reference(q,k,v,**kw)
+    # All validation must finish during ordinary warmup, before graph
+    # recording. Do not compare tensors or switch kernels inside capture.
+    capturing=q.is_cuda and torch.cuda.is_current_stream_capturing()
+    if capturing and key not in checked:
         return reference(q,k,v,**kw)
     expected=None
     try:
@@ -54,17 +61,18 @@ def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats):
         return actual
     except Exception as exc:
         from .kernel_errors import fatal_cuda_error
-        if fatal_cuda_error(exc):
+        if fatal_cuda_error(exc) or capturing:
             raise
         failed.add(key)
         module._qwen4_fla_failed=failed
         stats["fallback"]+=1
-        LOG.warning("Qwen4 FLA prefill rejected at layer %s: %s",module.layer_idx,
+        LOG.warning("Qwen4 FLA %s rejected at layer %s: %s",
+                    "decode" if recurrent_step else "prefill",module.layer_idx,
                     str(exc).splitlines()[0])
         return expected if expected is not None else reference(q,k,v,**kw)
 
 
-def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats):
+def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,recurrent_step=False):
     # Mirrors pinned Qwen4MoeTextGatedDeltaNet.forward for seq_len>1,
     # ordinary (non-recording) cache, no packed/variable-length inputs.
     b,t,_=hidden_states.shape
@@ -80,21 +88,25 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
     k=k.reshape(b,t,-1,module.head_k_dim)
     v=v.reshape(b,t,-1,module.head_v_dim)
     g=-module.A_log.float().exp()*F.softplus(a.float()+module.dt_bias)
-    y,state=chunk_with_validation(module,fast,ref.torch_chunk_gated_delta_rule,
-                                    q,k,v,g,beta,recurrent,stats)
+    reference=ref.torch_recurrent_gated_delta_rule if recurrent_step else ref.torch_chunk_gated_delta_rule
+    y,state=chunk_with_validation(module,fast,reference,
+                                    q,k,v,g,beta,recurrent,stats,recurrent_step=recurrent_step)
     cache.update_recurrent_state(state,module.layer_idx)
     y=module.norm(y.reshape(-1,module.head_v_dim),z.reshape(-1,module.head_v_dim))
     return module.out_proj(y.reshape(b,t,-1))
 
 
 @contextmanager
-def prefill_delta_context(model,mode,device):
+def prefill_delta_context(model,mode,device,recurrent_step=False):
     stats=Counter()
     if mode!="fla" or device.type!="cuda":
         yield stats
         return
     try:
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fast
+        if recurrent_step:
+            from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule as fast
+        else:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fast
         from transformers.models.qwen4_moe import modeling_qwen4_moe as ref
         cls=ref.Qwen4MoeTextGatedDeltaNet
     except (ImportError,AttributeError,RuntimeError) as exc:
@@ -113,7 +125,9 @@ def prefill_delta_context(model,mode,device):
                 # nonstandard kwargs. Cache mutation only occurs in the known
                 # ordinary branch; kernel fallback never repeats convolution.
                 if (self.training or not hidden_states.is_cuda or hidden_states.ndim!=3
-                        or hidden_states.shape[1]<2 or cache is None or attention_mask is not None
+                        or (hidden_states.shape[1]!=1 if recurrent_step else hidden_states.shape[1]<2)
+                        or cache is None or attention_mask is not None
+                        or (recurrent_step and cache.get_recurrent_state(self.layer_idx,state_idx=0) is None)
                         or cache.is_recording_past(self.layer_idx)
                         or cache.get_recurrent_states_to_keep(self.layer_idx)
                         or any(kwargs.get(k) is not None for k in
@@ -126,7 +140,8 @@ def prefill_delta_context(model,mode,device):
                         or self.dt_bias.device!=hidden_states.device):
                     stats["reference"]+=1
                     return _original(hidden_states,cache=cache,attention_mask=attention_mask,**kwargs)
-                return _ordinary_prefill(self,hidden_states,cache,attention_mask,kwargs,fast,ref,stats)
+                return _ordinary_prefill(self,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,
+                                         recurrent_step=recurrent_step)
             mod.forward=MethodType(wrapped,mod)
         yield stats
     finally:
@@ -135,4 +150,5 @@ def prefill_delta_context(model,mode,device):
                 mod.forward=old
             else:
                 del mod.forward
-        LOG.info("Qwen4 prefill DeltaNet: %s",dict(stats))
+        LOG.info("Qwen4 %s DeltaNet: %s (Python dispatch counts; graph replays excluded)",
+                 "decode" if recurrent_step else "prefill",dict(stats))
