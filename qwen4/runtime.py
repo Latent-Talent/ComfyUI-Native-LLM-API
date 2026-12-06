@@ -662,6 +662,7 @@ class Qwen4TextEncoder(nn.Module):
         self.hyper_fusion = settings.get("hyper_fusion", False)
         self.ple_batch_lookup = settings.get("ple_batch_lookup", True)
         self.profile_prefill = settings.get("profile_prefill", False)
+        self.host_embedding_mode = settings.get("host_embedding_mode", "auto")
         if self.ple_batch_lookup:
             from .host_ple import HostPLE
             self.host_ple = HostPLE(model)
@@ -734,7 +735,8 @@ class Qwen4TextEncoder(nn.Module):
     @contextmanager
     def prepare_ple(self, ids, previous, cache, device):
         if self.host_ple is None:
-            yield {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0}
+            yield {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0,
+                   "requested": 0, "unique": 0, "cache_hits": 0, "backing_reads": 0, "io": {}}
         else:
             with self.host_ple.prepare(ids, previous, cache, device) as stats:
                 yield stats
@@ -872,6 +874,9 @@ class Qwen4TextEncoder(nn.Module):
                 LOG.info("Qwen4 prefill chunk complete: %.3fs; PLE host %.1fms enqueue %.1fms selected %.2f MiB layers=%d; resident weights %.2f GiB",
                          clock()-chunk_start, stats["host_ms"], stats["enqueue_ms"],
                          stats["bytes"]/(1<<20), stats["layers_used"], patcher.loaded_size()/(1<<30))
+                LOG.info("Qwen4 PLE lookup: backing=%s requested=%d unique=%d cache_hits=%d backing_reads=%d process_io_delta=%s",
+                         self.host_embedding_mode, stats["requested"], stats["unique"],
+                         stats["cache_hits"], stats["backing_reads"], stats["io"])
             del embeds, pos
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
@@ -881,6 +886,9 @@ class Qwen4TextEncoder(nn.Module):
             LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
             generated = []
+            ple_decode_ms = 0.
+            ple_decode_steps = 0
+            ple_decode_hits = ple_decode_reads = 0
             for _ in range(max_length):
                 mm.throw_exception_if_processing_interrupted()
                 nxt = sample_token(logits, history + generated, gen, do_sample, temperature, top_k,
@@ -891,8 +899,9 @@ class Qwen4TextEncoder(nn.Module):
                 report_generated_tokens(generated)
                 if len(generated) % 32 == 0:
                     elapsed = perf_counter() - decode_started
-                    LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s",
-                             len(generated), len(generated) / max(elapsed, 1e-9))
+                    LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s; PLE host %.2fms/forward hits=%d backing_reads=%d",
+                             len(generated), len(generated) / max(elapsed, 1e-9),
+                             ple_decode_ms/max(1,ple_decode_steps), ple_decode_hits, ple_decode_reads)
                 if len(generated) >= max_length:
                     break
                 decode_position = None
@@ -903,13 +912,17 @@ class Qwen4TextEncoder(nn.Module):
                 # path. Never synchronize per layer unless explicitly requested.
                 context_len = self.host_ple.context_len if self.host_ple is not None else 0
                 context = (history[-context_len:] + generated[-context_len-1:-1])[-context_len:] if context_len else []
-                with self.prepare_ple([nxt], context, cache, device), ExitStack() as diagnostics:
+                with self.prepare_ple([nxt], context, cache, device) as stats, ExitStack() as diagnostics:
                     if self.profile_decode and len(generated) == 8:
                         diagnostics.enter_context(profile_decode_step(self, device))
                     out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
                                            position_ids=decode_position, cache=cache, use_cache=True)
                     cache = out.cache
                     logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+                ple_decode_ms += stats["host_ms"]
+                ple_decode_steps += 1
+                ple_decode_hits += stats["cache_hits"]
+                ple_decode_reads += stats["backing_reads"]
             finished = clock()
             report_experts(self)
             log_cache_storage("final", cache)
@@ -993,8 +1006,19 @@ def build_clip(path, arguments, force_full=False):
         identity = f"{os.path.realpath(path)}:{os.stat(path).st_size}:{os.stat(path).st_mtime_ns}"
         if mode == "dynamic":
             adapt_text_direct_modules(model)
+        from .host_memory import configure_host_embeddings
+        plan = manifest.get("memory_plan", {})
+        # Account for future native pin/weight backing, the largest auxiliary
+        # model and other process/OS allocations, before copying host tables.
+        reserve = (int(plan.get("text_weights_bytes", 16 << 30))
+                   + max(int(plan.get("mtp_bytes", 0)), int(plan.get("vision_bytes", 0)))
+                   + (6 << 30))
+        host_mode = configure_host_embeddings(
+            model, settings.get("host_embedding_mode", "auto"), reserve,
+            interrupt=mm.throw_exception_if_processing_interrupted)
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
                                    mode=mode, settings=settings).eval()
+        runtime.host_embedding_mode = host_mode
         if getattr(config, "num_mtp_layers", None) and any(k.startswith("mtp.") for k in weights.keys):
             from .mtp import MTPSource
             runtime.mtp_source = MTPSource(path, config, refs, dtype)
