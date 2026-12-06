@@ -265,8 +265,9 @@ class RuntimeTests(unittest.TestCase):
                                ple_input_ids=ids,cache=prepared,use_cache=True)
                 torch.testing.assert_close(ra.last_hidden_state,rb.last_hidden_state,
                                            rtol=1e-4,atol=1e-5)
-                torch.testing.assert_close(ordinary.get_conv_state(1,state_idx=2),
-                                           prepared.get_conv_state(1,state_idx=2))
+                for m,_,_ in host.entries:
+                    torch.testing.assert_close(ordinary.get_conv_state(m.layer_idx,state_idx=2),
+                                               prepared.get_conv_state(m.layer_idx,state_idx=2))
                 self.assertTrue(all(getattr(m,"_qwen4_prepared",None) is None
                                     for m,_,_ in host.entries))
                 past.extend(tokens)
