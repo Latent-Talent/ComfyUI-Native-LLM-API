@@ -4,8 +4,7 @@ No CUDA allocations are made by the planner. CPU table objects are deliberately
 not nn.Modules/Parameters: generic model .to(cuda) must not relocate them.
 The native runtime will supply the Qwen4-specific n-gram IDs.
 """
-from collections import Counter
-from bisect import bisect_right
+from collections import Counter, OrderedDict
 import math
 import re
 
@@ -118,79 +117,178 @@ class CPUEmbeddingTable:
             raise ValueError("Embedding shape differs from manifest")
         return table
 
-    def lookup(self, ids, device=None, dtype=None):
+    def gather_sorted(self, indices, dtype):
+        """Gather only requested rows. NumPy avoids PyTorch's CPU thread pool
+        for these small, random, memory-bound operations. BF16 source data is
+        read as raw uint16, not converted or expanded in its entirety.
+        """
+        import numpy as np
         import torch
-        if ids.dtype not in (torch.int32, torch.int64):
-            raise TypeError("Embedding IDs must be int32 or int64")
-        target = ids.device if device is None else torch.device(device)
-        dtype = dtype or (torch.bfloat16 if self.scale is not None else self.weight.dtype)
-        if not dtype.is_floating_point:
-            raise TypeError("Embedding output dtype must be floating point")
-        flat = ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
-        if flat.numel() and (int(flat.min()) < 0 or int(flat.max()) >= self.rows):
-            raise IndexError("Embedding ID out of range")
-        # Allocate only the final selected rows on the target, never the table.
-        with torch.no_grad():
-            result = torch.empty((flat.numel(), self.width), device=target, dtype=dtype)
-            for start in range(0, flat.numel(), self.chunk_rows):
-                local = flat[start:start + self.chunk_rows]
-                rows = self.weight.index_select(0, local)
+        indices = np.asarray(indices, dtype=np.int64)
+        if not len(indices):
+            return torch.empty((0, self.width), dtype=dtype)
+        pieces = []
+        for start in range(0, len(indices), self.chunk_rows):
+            local = indices[start:start+self.chunk_rows]
+            if self.weight.dtype == torch.int8 and self.scale.dtype in (
+                    torch.float16, torch.float32, torch.float64):
+                rows = self.weight.numpy()[local].astype(np.float32)
+                scales = self.scale.numpy()[local].astype(np.float32, copy=False)
+                out = torch.from_numpy(rows * scales)
+            elif self.scale is None and self.weight.dtype == torch.bfloat16:
+                out = torch.from_numpy(self.weight.view(torch.uint16).numpy()[local]).view(torch.bfloat16)
+            elif self.scale is None and self.weight.dtype in (torch.float16,torch.float32,torch.float64):
+                out = torch.from_numpy(self.weight.numpy()[local])
+            else:
+                ix = torch.from_numpy(local)
+                out = self.weight.index_select(0, ix)
                 if self.scale is not None:
-                    rows = rows.float() * self.scale.index_select(0, local).float()
-                result[start:start + local.numel()].copy_(rows.to(dtype=dtype))
-            return result.reshape(*ids.shape, self.width)
+                    out = out.float() * self.scale.index_select(0, ix).float()
+            pieces.append(out.to(dtype=dtype))
+        return pieces[0] if len(pieces)==1 else torch.cat(pieces,dim=0)
+
+    def lookup(self, ids, device=None, dtype=None):
+        import numpy as np
+        import torch
+        target, dtype, flat = _lookup_args(ids, device, dtype or (
+            torch.bfloat16 if self.scale is not None else self.weight.dtype), self.rows)
+        unique, inverse = np.unique(flat, return_inverse=True)
+        with torch.no_grad():
+            rows = self.gather_sorted(unique, dtype)
+            result = _take_rows(rows, inverse)
+        return result.reshape(*ids.shape,self.width).to(target)
+
+
+def _raw_array(tensor):
+    """A zero-copy CPU view suitable for gathering BF16 without conversion."""
+    import torch
+    return (tensor.view(torch.uint16) if tensor.dtype == torch.bfloat16 else tensor).numpy()
+
+
+def _take_rows(rows, indices):
+    import torch
+    try:
+        result = torch.from_numpy(_raw_array(rows)[indices])
+        return result.view(torch.bfloat16) if rows.dtype == torch.bfloat16 else result
+    except TypeError:
+        return rows.index_select(0,torch.from_numpy(indices))
+
+
+def _lookup_args(ids, device, dtype, limit):
+    import torch
+    if ids.dtype not in (torch.int32,torch.int64):
+        raise TypeError("Embedding IDs must be int32 or int64")
+    if not dtype.is_floating_point:
+        raise TypeError("Embedding output dtype must be floating point")
+    flat = ids.detach().to(device="cpu",dtype=torch.long).reshape(-1).numpy()
+    if flat.size and (flat.min()<0 or flat.max()>=limit):
+        raise IndexError("Embedding ID out of range")
+    return (ids.device if device is None else torch.device(device)),dtype,flat
+
+
+class _RowCache:
+    """Bounded per-table LRU for immutable decoded embedding rows."""
+    def __init__(self,width,dtype,capacity=32768):
+        import torch
+        self.capacity = min(capacity,(32<<20)//(width*torch.empty((),dtype=dtype).element_size()))
+        self.capacity = max(1,self.capacity)
+        self.data = torch.empty((self.capacity,width),dtype=dtype)
+        self.entries = OrderedDict()
+        self.next_slot = 0
+
+    def get(self,ids):
+        hits,slots,misses = [],[],[]
+        for i,row in enumerate(ids):
+            row=int(row)
+            slot=self.entries.get(row)
+            if slot is None:
+                misses.append(i)
+            else:
+                self.entries.move_to_end(row)
+                hits.append(i)
+                slots.append(slot)
+        return hits,slots,misses
+
+    def put(self,ids,rows):
+        import numpy as np
+        slots=[]
+        for row in ids:
+            if self.next_slot < self.capacity:
+                slot=self.next_slot
+                self.next_slot+=1
+            else:
+                _,slot=self.entries.popitem(last=False)
+            self.entries[int(row)]=slot
+            slots.append(slot)
+        # If the request exceeds capacity, the last occurrence of each slot
+        # wins in NumPy advanced assignment. Only retain the final capacity.
+        _raw_array(self.data)[np.asarray(slots[-self.capacity:],dtype=np.int64)] = _raw_array(rows)[-self.capacity:]
 
 
 class ShardedCPUEmbedding:
-    """Contiguous shards in explicit architecture-defined order; no hashing here."""
-    def __init__(self, tables):
-        self.tables = tuple(tables)
+    """Ordered shards with sorted, deduplicated reads and a bounded row cache."""
+    def __init__(self,tables,cache_rows=32768):
+        self.tables=tuple(tables)
         if not self.tables:
             raise ValueError("At least one shard required")
-        self.width = self.tables[0].width
-        self.ends = []
+        self.width=self.tables[0].width
+        self.ends=[]
         for table in self.tables:
-            if table.width != self.width:
+            if table.width!=self.width:
                 raise ValueError("Embedding shard width mismatch")
-            self.ends.append((self.ends[-1] if self.ends else 0) + table.rows)
+            self.ends.append((self.ends[-1] if self.ends else 0)+table.rows)
+        self.cache_rows=max(0,int(cache_rows))
+        self._cache=None
+        self.last_lookup={}
 
-    def lookup(self, ids, device=None, dtype=None):
+    def _gather(self,ids,dtype):
+        import numpy as np
         import torch
-        if ids.dtype not in (torch.int32, torch.int64):
-            raise TypeError("Embedding IDs must be int32 or int64")
-        target = ids.device if device is None else torch.device(device)
-        dtype = dtype or torch.bfloat16
-        if not dtype.is_floating_point:
-            raise TypeError("Embedding output dtype must be floating point")
-        flat = ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
-        if flat.numel() and (int(flat.min()) < 0 or int(flat.max()) >= self.ends[-1]):
-            raise IndexError("Sharded embedding ID out of range")
+        result=torch.empty((len(ids),self.width),dtype=dtype)
+        if not len(ids):
+            return result
+        # Sorted IDs let us group by shard with binary-search boundaries,
+        # avoiding scans of all tokens for every shard.
+        boundaries=np.searchsorted(ids,np.asarray(self.ends,dtype=np.int64))
+        first=0
+        for i,end in enumerate(boundaries):
+            if end>first:
+                base=self.ends[i-1] if i else 0
+                rows=self.tables[i].gather_sorted(ids[first:end]-base,dtype)
+                try:
+                    _raw_array(result)[first:end]=_raw_array(rows)
+                except TypeError:
+                    result[first:end].copy_(rows)
+            first=end
+        return result
+
+    def lookup(self,ids,device=None,dtype=None):
+        import numpy as np
+        import torch
+        target,dtype,flat=_lookup_args(ids,device,dtype or torch.bfloat16,self.ends[-1])
+        unique,inverse=np.unique(flat,return_inverse=True)
         with torch.no_grad():
-            # Assemble selected rows on the host. Avoid one GPU transfer
-            # and index-copy kernel per active shard (especially during decode).
-            result = torch.empty((flat.numel(), self.width), dtype=dtype, device="cpu")
-            if 0 < flat.numel() <= 32:
-                # Tiny PLE lookups: avoid several PyTorch CPU sort/nonzero/
-                # index-select launches per shard. Each row is read once.
-                by_shard = {}
-                for pos, index in enumerate(flat.tolist()):
-                    shard = bisect_right(self.ends, index)
-                    base = self.ends[shard-1] if shard else 0
-                    by_shard.setdefault(shard, ([], []))
-                    by_shard[shard][0].append(pos)
-                    by_shard[shard][1].append(index-base)
-                for shard, (positions, local_ids) in by_shard.items():
-                    p = torch.tensor(positions,dtype=torch.long)
-                    rows = self.tables[shard].lookup(torch.tensor(local_ids,dtype=torch.long),"cpu",dtype)
-                    result.index_copy_(0,p,rows)
-            elif flat.numel():
-                shard_ids = torch.bucketize(flat, torch.tensor(self.ends[:-1]), right=True)
-                for i in shard_ids.unique().tolist():
-                    positions = (shard_ids == i).nonzero(as_tuple=True)[0]
-                    base = self.ends[i - 1] if i else 0
-                    table = self.tables[i]
-                    for start in range(0, positions.numel(), table.chunk_rows):
-                        p = positions[start:start + table.chunk_rows]
-                        rows = table.lookup(flat.index_select(0, p) - base, "cpu", dtype)
-                        result.index_copy_(0, p, rows)
-            return result.reshape(*ids.shape, self.width).to(target)
+            cacheable=(self.cache_rows>0 and len(unique)>0 and
+                       dtype in (torch.float16,torch.bfloat16,torch.float32,torch.float64))
+            if cacheable:
+                if self._cache is None or self._cache.data.dtype!=dtype:
+                    self._cache=_RowCache(self.width,dtype,self.cache_rows)
+                cache=self._cache
+                hits,slots,misses=cache.get(unique)
+                rows=torch.empty((len(unique),self.width),dtype=dtype)
+                output=_raw_array(rows)
+                if hits:
+                    output[hits]=_raw_array(cache.data)[slots]
+                if misses:
+                    missing_ids=unique[misses]
+                    missing_rows=self._gather(missing_ids,dtype)
+                    output[misses]=_raw_array(missing_rows)
+                    cache.put(missing_ids,missing_rows)
+            else:
+                rows=self._gather(unique,dtype)
+                hits=[]
+                misses=unique
+            self.last_lookup={"requested":len(flat),"unique":len(unique),
+                              "cache_hits":len(hits),"backing_reads":len(misses)}
+            result=_take_rows(rows,inverse)
+        return result.reshape(*ids.shape,self.width).to(target)
