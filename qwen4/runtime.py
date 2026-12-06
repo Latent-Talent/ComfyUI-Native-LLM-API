@@ -666,6 +666,7 @@ class Qwen4TextEncoder(nn.Module):
         self.profile_prefill = settings.get("profile_prefill", False)
         self.decode_engine = settings.get("decode_engine", "eager")
         self.decode_graph_group_size = settings.get("decode_graph_group_size", 1)
+        self.decode_qsa_graph = settings.get("decode_qsa_graph", False)
         self.prefill_gemm = settings.get("prefill_gemm", "baseline")
         self.prefill_row_cache = settings.get("prefill_row_cache", "normal")
         self.prefill_pipeline = settings.get("prefill_pipeline", False)
@@ -932,6 +933,7 @@ class Qwen4TextEncoder(nn.Module):
             log_cache_storage("prefill", cache)
             LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
+            compiler.prepare_qsa(cache,len(history)+max_length)
             from .decode_sampling import DecodeSampler
             sampler = DecodeSampler(logits, history, gen, do_sample, temperature, top_k,
                                     top_p, min_p, repetition_penalty, presence_penalty)
