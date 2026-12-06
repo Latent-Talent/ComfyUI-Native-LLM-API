@@ -6,11 +6,14 @@ serializing every layer with GPU-to-host index reads. Keep the reference
 cache update at the original point of execution. No speculative history is
 inferred; MTP and other callers continue through the upstream forward.
 """
+import logging
 from contextlib import contextmanager
 from time import perf_counter
 from types import MethodType
 import torch
 import torch.nn.functional as F
+
+LOG = logging.getLogger("native_llm_api.qwen4.host_ple")
 
 
 def host_ngram_ids(shifted, multipliers, sizes, offsets, heads_per_ngram, length):
@@ -64,7 +67,7 @@ class HostPLE:
 
     @contextmanager
     def prepare(self, ids, previous, cache, device):
-        timing = {"host_ms": 0., "enqueue_ms": 0., "bytes": 0}
+        timing = {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0}
         if not self.entries or not ids or torch.device(device).type not in ("cpu", "cuda"):
             yield timing
             return
@@ -91,8 +94,16 @@ class HostPLE:
         upload_started = perf_counter()
         if torch.device(device).type == "cuda":
             # pin_memory is bounded by this forward's selected rows, not table size.
-            host = host.pin_memory()
-        packed = host.to(device=device, non_blocking=True)
+            if not getattr(self, "_pin_failed", False):
+                try:
+                    host = host.pin_memory()
+                except RuntimeError as exc:
+                    from .kernel_errors import fatal_cuda_error
+                    if fatal_cuda_error(exc):
+                        raise
+                    self._pin_failed = True
+                    LOG.warning("Qwen4 selected-row pinned host buffer unavailable; using ordinary upload: %s", exc)
+        packed = host.to(device=device, non_blocking=host.is_pinned())
         timing["enqueue_ms"] = (perf_counter()-upload_started)*1000
         parts = packed.split([x.numel() for x in rows])
         try:
@@ -100,5 +111,7 @@ class HostPLE:
                 m._qwen4_prepared = (cache, (1,len(ids)), part.view(original.shape), not previous)
             yield timing
         finally:
+            timing["layers_used"] = sum(getattr(m, "_qwen4_prepared", None) is None
+                                        for m,_,_ in self.entries)
             for m,_,_ in self.entries:
                 m._qwen4_prepared = None
