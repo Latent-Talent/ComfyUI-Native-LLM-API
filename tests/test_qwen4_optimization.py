@@ -27,6 +27,11 @@ class OptimizationTests(unittest.TestCase):
                 assignments.extend(rows.tolist())
             self.assertEqual(sorted(assignments), list(range(ids.numel())))
 
+    def test_prefill_tile_selection_requires_material_improvement(self):
+        from qwen4.grouped_experts import select_tile
+        self.assertEqual(select_tile({(32,64):1.,(64,64):.97}),(32,64))
+        self.assertEqual(select_tile({(32,64):1.,(64,64):.6}),(64,64))
+
     def test_staged_bank_cast_once_per_projection_and_reference_parity(self):
         from qwen4.runtime import PackedBank, RoutedExperts
         from torch import nn
@@ -191,6 +196,19 @@ class OptimizationTests(unittest.TestCase):
                                 "Packed DP4A must actually dispatch on CUDA")
                 self.assertFalse(getattr(bank,"_qwen4_dp4a_failed",False))
             self.assertFalse(getattr(d,"_qwen4_reduce_failed",False))
+            # Whole-bank geometry exercises the tuned prefill path, unlike
+            # the multi-page cases above. Require parity and actual selection.
+            from qwen4.grouped_experts import prefill_gemm_mode,_GEMM_TILES
+            g=PackedBank([Bank(4,512,256,bits)],[(0,i) for i in range(4)])
+            d=PackedBank([Bank(4,256,256,bits)],[(0,i) for i in range(4)])
+            x=torch.randn(128,256,device="cuda",dtype=torch.bfloat16)
+            ids=torch.stack([torch.randperm(4,device="cuda")[:2] for _ in range(128)])
+            scores=torch.rand(128,2,device="cuda",dtype=x.dtype)
+            base=grouped_decode(g,d,x,ids,scores,torch.nn.functional.silu)
+            with prefill_gemm_mode("tuned"):
+                actual=grouped_decode(g,d,x,ids,scores,torch.nn.functional.silu)
+            torch.testing.assert_close(actual,base,rtol=0,atol=0)
+            self.assertTrue(any(k[3]==bits for k in _GEMM_TILES))
 
 
     def test_sparse_attention_selection_and_duplicates(self):
