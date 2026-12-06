@@ -183,7 +183,7 @@ class VisionSource:
 
     @torch.no_grad()
     def _build(self, text_patcher):
-        from safetensors import safe_open
+        from .checkpoint_reader import checkpoint_reader
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
         # Instantiate on CPU to initialize nonpersistent rotary buffers correctly.
         cfg = self.config.vision_config
@@ -191,7 +191,7 @@ class VisionSource:
         tower = Qwen4MoeVisionModel(cfg).eval()
         prefix = "model.visual."
         from .residency import castable_vision_linears
-        with safe_open(str(self.path), framework="pt", device="cpu") as reader:
+        with checkpoint_reader(self.path,dynamic=text_patcher.is_dynamic()) as reader:
             state = {k[len(prefix):]: reader.get_tensor(k)
                      for k in reader.keys() if k.startswith(prefix)}
             if not state:
