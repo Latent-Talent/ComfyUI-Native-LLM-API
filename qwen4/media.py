@@ -4,6 +4,7 @@ Only installed compatibility processor classes and bundled configuration are use
 Python is executed, no duplicate language model is loaded.
 """
 import logging
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import torch
@@ -169,6 +170,8 @@ class VisionSource:
         self.path = path
         self.config = Qwen4MoeConfig.from_dict(config)
         self.dtype = dtype
+        self._vision_patcher = None
+        self._vision_key = None
 
     def weight_bytes(self):
         from safetensors import safe_open
@@ -179,16 +182,15 @@ class VisionSource:
                        for k in reader.keys() if k.startswith("model.visual."))
 
     @torch.no_grad()
-    def encode(self, model, ids, payload, device, text_patcher, scratch):
+    def _build(self, text_patcher):
         from safetensors import safe_open
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
-        import comfy.model_management as mm
         # Instantiate on CPU to initialize nonpersistent rotary buffers correctly.
         cfg = self.config.vision_config
         cfg._attn_implementation = "sdpa"
         tower = Qwen4MoeVisionModel(cfg).eval()
         prefix = "model.visual."
-        from .residency import managed_auxiliary, castable_vision_linears
+        from .residency import castable_vision_linears
         with safe_open(str(self.path), framework="pt", device="cpu") as reader:
             state = {k[len(prefix):]: reader.get_tensor(k)
                      for k in reader.keys() if k.startswith(prefix)}
@@ -201,8 +203,45 @@ class VisionSource:
         tower.to(dtype=self.dtype)
         if text_patcher.is_dynamic():
             castable_vision_linears(tower, self.dtype)
-        vision = Qwen4CLIPVisionEncoder(tower).eval()
-        with managed_auxiliary(vision, text_patcher, scratch, joint=False) as active:
+        return Qwen4CLIPVisionEncoder(tower).eval()
+
+    @contextmanager
+    def _managed_vision(self, text_patcher, scratch):
+        from .residency import managed_auxiliary,prepare_auxiliary,release_auxiliary,load_managed
+        if not text_patcher.is_dynamic():
+            # Full residency may not fit both models. Preserve sequential mode.
+            with managed_auxiliary(self._build(text_patcher),text_patcher,scratch,joint=False) as active:
+                yield active
+            return
+        key=(str(text_patcher.load_device),str(text_patcher.offload_device),self.dtype)
+        if self._vision_patcher is None or self._vision_key!=key:
+            if self._vision_patcher is not None:
+                release_auxiliary(self._vision_patcher)
+                self._vision_patcher=None
+            self._vision_patcher=prepare_auxiliary(self._build(text_patcher),text_patcher)
+            self._vision_key=key
+            LOG.info("Qwen4 vision patcher initialized for native joint residency")
+        else:
+            LOG.info("Qwen4 reusing native vision patcher")
+        vision=self._vision_patcher
+        before=text_patcher.loaded_size()
+        try:
+            # Both models stay under native memory management; no permanent
+            # VRAM reservation or raw CUDA tensor caching.
+            load_managed([text_patcher,vision],scratch)
+            LOG.info("Qwen4 joint vision admission: text resident %.2f -> %.2f GiB; vision %.2f GiB",
+                     before/(1<<30),text_patcher.loaded_size()/(1<<30),vision.loaded_size()/(1<<30))
+            yield vision.model
+        finally:
+            if hasattr(vision,"set_in_use_by_current_prompt"):
+                vision.set_in_use_by_current_prompt(False)
+            LOG.info("Qwen4 vision finished: text resident %.2f GiB; vision %.2f GiB",
+                     text_patcher.loaded_size()/(1<<30),vision.loaded_size()/(1<<30))
+
+    @torch.no_grad()
+    def encode(self, model, ids, payload, device, text_patcher, scratch):
+        import comfy.model_management as mm
+        with self._managed_vision(text_patcher,scratch) as active:
             # Embedding lookup only uses the deliberately host-resident table.
             embeds = model.embed_tokens(ids)
             for key, grid, token in (("pixel_values", "image_grid_thw", self.config.image_token_id),
