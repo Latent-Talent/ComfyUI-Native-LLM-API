@@ -55,6 +55,7 @@ class Qwen4CLIPLoader:
             "prefill_row_cache": (["normal","bypass"], {"default":"normal","tooltip":"Bypass the decoded PLE row cache during prefill only to measure fresh-row lookup. All transformer layers still execute, even in normal mode."}),
             "prefill_pipeline": ("BOOLEAN", {"default":True,"tooltip":"Experimental one-chunk CPU PLE lookahead for RAM-backed tables; overlaps host preparation with GPU prefill. Disabled while profiling."}),
             "decode_engine": (["eager", "allocations", "graph"], {"default": "graph", "tooltip": "Experimental: allocations uses native AIMDO allocation recording for fixed decode segments; graph additionally captures and replays recurrent blocks and stateless MLP tails. Requires dynamic VRAM, preallocated cache, whole expert banks, hyper fusion and auto experts. No reload when changed."}),
+            "decode_graph_group_size": ("INT", {"default":3,"min":1,"max":4,"step":1,"tooltip":"Maximum consecutive non-PLE recurrent layers in one native CUDA graph. 1 retains per-layer graphs; larger groups reduce dispatch but pin more weights per segment. QSA and PLE remain boundaries. Graph mode only."}),
             "host_embedding_mode": (["auto", "mapped", "ram"], {"default": "auto", "tooltip": "Auto copies immutable CPU embeddings into anonymous RAM only if host memory can also accommodate model weights and safety reserve. Mapped uses checkpoint-backed pages and a bounded hot-row cache. RAM requires sufficient available host memory; it is not GPU or pinned storage."}),
         }}
 
@@ -76,14 +77,14 @@ class Qwen4CLIPLoader:
                   ple_convolution="auto", qsa_attention="sdpa", layer_prefetch=False, hyper_fusion=True,
                   ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="graph",
                   prefill_gemm="tuned", prefill_row_cache="normal", prefill_pipeline=True,
-                  prefill_shared_quant=True, prefill_deltanet="fla"):
+                  prefill_shared_quant=True, prefill_deltanet="fla", decode_graph_group_size=3):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
                                      mtp_override, prefill_chunk_size, profile_decode,
                                      expert_execution, ple_convolution, qsa_attention, layer_prefetch, hyper_fusion,
                                      ple_batch_lookup, profile_prefill, host_embedding_mode, decode_engine, prefill_gemm, prefill_row_cache, prefill_pipeline,
-                                     prefill_shared_quant, prefill_deltanet)
+                                     prefill_shared_quant, prefill_deltanet, decode_graph_group_size)
         path = checkpoint_path(folder_paths, clip_name)
         if "." in __package__:
             from ..shared_clip_cache import shared_clip_cache
