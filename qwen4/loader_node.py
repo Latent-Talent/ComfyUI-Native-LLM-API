@@ -36,25 +36,25 @@ class Qwen4CLIPLoader:
         return {"required": {
             "clip_name": (model_names(folder_paths), {"tooltip": "Select a converted Qwen4 v2 checkpoint from the standard text_encoders folders or models/LLM."}),
             "vram_mode": (["auto", "dynamic", "full"], {"default": "auto", "tooltip": "Auto chooses native AIMDO when supported. Dynamic requires AIMDO. Full keeps all text weights resident for baseline comparison."}),
-            "cache_mode": (["resident", "preallocated", "paged"], {"default": "resident", "tooltip": "Resident grows ordinary GPU KV storage. Preallocated reserves fixed-capacity GPU KV arrays to avoid repeated history copies. Paged uses experimental writable AIMDO storage and requires dynamic VRAM."}),
-            "expert_page_size": ("INT", {"default": 16, "min": 1, "max": 256, "step": 1, "tooltip": "Maximum experts per pageable bank, including the MTP head. Ignored in full mode; 256 uses whole precision groups."}),
-            "mtp_override": (["node", "off", "auto", "2"], {"default": "node", "tooltip": "Node follows Generate Text. Auto benchmarks target-only versus speculative decode on longer requests and falls back if slower. Off forces ordinary decode; 2 forces one draft token per verification pass. Profiling disables MTP."}),
-            "prefill_chunk_size": ("INT", {"default": 256, "min": 1, "max": 1024, "step": 1, "tooltip": "Maximum tokens per prompt prefill forward. Larger chunks may improve throughput but require more scratch VRAM."}),
+            "cache_mode": (["resident", "preallocated", "paged"], {"default": "preallocated", "tooltip": "Resident grows ordinary GPU KV storage. Preallocated reserves fixed-capacity GPU KV arrays to avoid repeated history copies. Paged uses experimental writable AIMDO storage and requires dynamic VRAM."}),
+            "expert_page_size": ("INT", {"default": 256, "min": 1, "max": 256, "step": 1, "tooltip": "Maximum experts per pageable bank, including the MTP head. Ignored in full mode; 256 uses whole precision groups."}),
+            "mtp_override": (["node", "off", "auto", "2"], {"default": "off", "tooltip": "Node follows Generate Text. Auto benchmarks target-only versus speculative decode on longer requests and falls back if slower. Off forces ordinary decode; 2 forces one draft token per verification pass. Profiling disables MTP."}),
+            "prefill_chunk_size": ("INT", {"default": 1024, "min": 1, "max": 1024, "step": 1, "tooltip": "Maximum tokens per prompt prefill forward. Larger chunks may improve throughput but require more scratch VRAM."}),
             "profile_decode": ("BOOLEAN", {"default": False, "tooltip": "Profile a single ordinary decode step with synchronous layer timings. Disables MTP and should be off when measuring normal throughput."}),
         }, "optional": {
             "expert_execution": (["auto", "staged", "reference"], {"default": "auto", "tooltip": "Auto uses GPU-routed grouped packed GEMV/GEMM when compatible, with numerical self-check and native staged fallback. Staged leases each bank once per projection. Reference uses original per-expert calls."}),
             "ple_convolution": (["auto", "torch", "reference"], {"default": "auto", "tooltip": "Auto uses the fused dilated PLE kernel when available. Torch uses direct PyTorch convolution; reference retains upstream dispatch."}),
-            "qsa_attention": (["eager", "sdpa", "sparse"], {"default": "eager", "tooltip": "SDPA uses PyTorch fused attention with the reference mask. Sparse gathers selected KV rows at long context during small-batch decoding, with reference fallback. Benchmark separately."}),
+            "qsa_attention": (["eager", "sdpa", "sparse"], {"default": "sdpa", "tooltip": "SDPA uses PyTorch fused attention with the reference mask. Sparse gathers selected KV rows at long context during small-batch decoding, with reference fallback. Benchmark separately."}),
             "layer_prefetch": ("BOOLEAN", {"default": False, "tooltip": "Experimental native AIMDO resident-layer prefetch. Only leases fully resident VBAR groups; falls back to ordinary casts on misses. Benchmark separately."}),
-            "hyper_fusion": ("BOOLEAN", {"default": False, "tooltip": "Experimental fused HyperConnection mixing and reinjection. Keeps ComfyUI projections and checks numerical parity before use."}),
+            "hyper_fusion": ("BOOLEAN", {"default": True, "tooltip": "Experimental fused HyperConnection mixing and reinjection. Keeps ComfyUI projections and checks numerical parity before use."}),
             "ple_batch_lookup": ("BOOLEAN", {"default": True, "tooltip": "Batch selected PLE embedding rows on CPU, upload once per ordinary forward. Disable to compare upstream per-layer lookup."}),
             "profile_prefill": ("BOOLEAN", {"default": False, "tooltip": "Synchronize and profile the first prefill chunk. Use only for diagnosis, not throughput benchmarking."}),
-            "prefill_shared_quant": ("BOOLEAN", {"default":False,"tooltip":"Experimental: share ConvRot INT8 activations across sibling projections, using native Kitchen CUTLASS GEMM and exact parity guards. Prefill only."}),
-            "prefill_deltanet": (["reference","fla"], {"default":"reference","tooltip":"Optional Flash Linear Attention chunk kernels for ordinary prefill. Requires installed fla-core. Checks output and recurrent-state parity; falls back when unavailable."}),
-            "prefill_gemm": (["baseline","tuned"], {"default":"baseline","tooltip":"Tuned tests alternative packed INT8 Tensor Core tiles on actual routed prompt data and keeps only parity-checked improvements. First run includes tuning cost."}),
+            "prefill_shared_quant": ("BOOLEAN", {"default":True,"tooltip":"Experimental: share ConvRot INT8 activations across sibling projections, using native Kitchen CUTLASS GEMM and exact parity guards. Prefill only."}),
+            "prefill_deltanet": (["reference","fla"], {"default":"fla","tooltip":"Optional Flash Linear Attention chunk kernels for ordinary prefill. Requires installed fla-core. Checks output and recurrent-state parity; falls back when unavailable."}),
+            "prefill_gemm": (["baseline","tuned"], {"default":"tuned","tooltip":"Tuned tests alternative packed INT8 Tensor Core tiles on actual routed prompt data and keeps only parity-checked improvements. First run includes tuning cost."}),
             "prefill_row_cache": (["normal","bypass"], {"default":"normal","tooltip":"Bypass the decoded PLE row cache during prefill only to measure fresh-row lookup. All transformer layers still execute, even in normal mode."}),
-            "prefill_pipeline": ("BOOLEAN", {"default":False,"tooltip":"Experimental one-chunk CPU PLE lookahead for RAM-backed tables; overlaps host preparation with GPU prefill. Disabled while profiling."}),
-            "decode_engine": (["eager", "allocations", "graph"], {"default": "eager", "tooltip": "Experimental: allocations uses native AIMDO allocation recording for fixed decode segments; graph additionally captures and replays recurrent blocks and stateless MLP tails. Requires dynamic VRAM, preallocated cache, whole expert banks, hyper fusion and auto experts. No reload when changed."}),
+            "prefill_pipeline": ("BOOLEAN", {"default":True,"tooltip":"Experimental one-chunk CPU PLE lookahead for RAM-backed tables; overlaps host preparation with GPU prefill. Disabled while profiling."}),
+            "decode_engine": (["eager", "allocations", "graph"], {"default": "graph", "tooltip": "Experimental: allocations uses native AIMDO allocation recording for fixed decode segments; graph additionally captures and replays recurrent blocks and stateless MLP tails. Requires dynamic VRAM, preallocated cache, whole expert banks, hyper fusion and auto experts. No reload when changed."}),
             "host_embedding_mode": (["auto", "mapped", "ram"], {"default": "auto", "tooltip": "Auto copies immutable CPU embeddings into anonymous RAM only if host memory can also accommodate model weights and safety reserve. Mapped uses checkpoint-backed pages and a bounded hot-row cache. RAM requires sufficient available host memory; it is not GPU or pinned storage."}),
         }}
 
@@ -73,10 +73,10 @@ class Qwen4CLIPLoader:
 
     def load_clip(self, clip_name, vram_mode, cache_mode, expert_page_size,
                   mtp_override, prefill_chunk_size, profile_decode, expert_execution="auto",
-                  ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False,
-                  ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="eager",
-                  prefill_gemm="baseline", prefill_row_cache="normal", prefill_pipeline=False,
-                  prefill_shared_quant=False, prefill_deltanet="reference"):
+                  ple_convolution="auto", qsa_attention="sdpa", layer_prefetch=False, hyper_fusion=True,
+                  ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="graph",
+                  prefill_gemm="tuned", prefill_row_cache="normal", prefill_pipeline=True,
+                  prefill_shared_quant=True, prefill_deltanet="fla"):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
