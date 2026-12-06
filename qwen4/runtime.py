@@ -888,7 +888,16 @@ class Qwen4TextEncoder(nn.Module):
                             from .decode_trace import trace_decode_step
                             diagnostics.enter_context(trace_decode_step(device,phase="prefill"))
                         if embeds is None:
-                            out = self.transformer(input_ids=x, cache=cache, use_cache=True)
+                            embedding=self.transformer.embed_tokens
+                            if isinstance(embedding,CPUEmbedding):
+                                # Prompt IDs are already on the host.
+                                selected=embedding.table.lookup(
+                                    torch.tensor([ids_chunk],dtype=torch.long,device="cpu"),
+                                    device,embedding.dtype)
+                                out=self.transformer(inputs_embeds=selected,ple_input_ids=x,
+                                                     cache=cache,use_cache=True)
+                            else:
+                                out = self.transformer(input_ids=x, cache=cache, use_cache=True)
                         else:
                             out = self.transformer(inputs_embeds=embeds[:, start:start+chunk_size].to(device),
                                                    ple_input_ids=x, position_ids=pos[:, :, start:start+chunk_size],
