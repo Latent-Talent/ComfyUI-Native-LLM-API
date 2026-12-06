@@ -1102,6 +1102,8 @@ def build_clip(path, arguments, force_full=False):
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
                                    mode=mode, settings=settings).eval()
         runtime.host_embedding_mode = host_mode
+        runtime.host_embedding_requested = settings.get("host_embedding_mode", "auto")
+        runtime.host_embedding_reserve = reserve
         if getattr(config, "num_mtp_layers", None) and any(k.startswith("mtp.") for k in weights.keys):
             from .mtp import MTPSource
             runtime.mtp_source = MTPSource(path, config, refs, dtype)
@@ -1147,6 +1149,18 @@ def build_clip(path, arguments, force_full=False):
                 tokens, self.patcher.load_device, getattr(self, "_qwen4_max_length", 512),
                 speculative=getattr(self, "_qwen4_speculative", False) and runtime.mtp_source is not None)
             load_managed([self.patcher], required)
+            # GPU admission may have released additional host backing after
+            # construction. Retry auto-mode mapped tables here, including
+            # reused CLIP instances, under the same generation lock.
+            with runtime.generation_lock:
+                if (runtime.host_embedding_mode == "mapped"
+                        and runtime.host_embedding_requested == "auto"):
+                    runtime.host_embedding_mode = configure_host_embeddings(
+                        runtime.transformer, "auto", runtime.host_embedding_reserve,
+                        interrupt=mm.throw_exception_if_processing_interrupted,
+                        identity=runtime.identity, reclaim=request_native_host_ram)
+                    if runtime.host_embedding_mode == "ram":
+                        LOG.info("Qwen4 mapped embeddings promoted to RAM after native admission")
             runtime.set_clip_options({"qwen4_patcher": weakref.ref(self.patcher)})
             return self.patcher
 
