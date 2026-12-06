@@ -26,6 +26,8 @@ _BASE_TILE = (32,64)
 _TILE_CANDIDATES = ((32,64),(64,64),(64,128),(128,64),(32,128))
 _DECODE_TILES = {}
 _FUSED_DOWN_TILES = {}
+_FUSED_GATE_TILES = {}
+_FUSED_GATE_CANDIDATES = ((4,32,4),(8,32,4),(4,64,4),(8,64,4))
 _FUSED_DOWN_CANDIDATES = ((4, 32, 4), (4, 64, 4), (8, 32, 4))
 # (output rows per CTA, packed groups of four inputs per CTA, warps).
 # Preserve the existing verified launch as baseline.
@@ -308,6 +310,56 @@ if triton is not None:
             value = tl.sum(tl.where(ei[:, None] == j, weighted, 0.), 0)
             result = (result + value).to(OUT.dtype.element_ty).to(tl.float32)
         tl.store(OUT + rows, result, rows < N)
+
+    @triton.jit
+    def _w3a8_gate_swiglu(X4, XS, W, SR, SC, LUT, ROUTE, IDS, OUT,
+                           K: tl.constexpr, H: tl.constexpr,
+                           BN: tl.constexpr, BK4: tl.constexpr):
+        # One CTA computes matching gate/up channels for a routed expert.
+        # Keep both dot products and the intermediate activation in registers.
+        # Packed weight layout and ConvRot activation quantization are unchanged.
+        a = tl.program_id(0)
+        rows = tl.program_id(1) * BN + tl.arange(0, BN)
+        branch = tl.arange(0, 2)
+        expert = tl.load(IDS + a).to(tl.int32)
+        local = tl.load(ROUTE + 2 * expert + 1).to(tl.int32)
+        r = local * (2 * H) + branch[:, None] * H + rows[None, :]
+        kr = tl.arange(0, BK4)
+        acc = tl.full((2, BN, BK4), 0, tl.int32)
+        for step in range(tl.cdiv(K // 4, BK4)):
+            c = step * BK4 + kr
+            mask = ((rows[None, :, None] < H) & (c[None, None, :] < K // 4))
+            base = r[:, :, None] * (K * 3 // 8)
+            lo = tl.load(W + base + c[None, None, :], mask, 0).to(tl.int32)
+            hi = tl.load(W + base + K // 4 + c[None, None, :] // 2,
+                         mask, 0).to(tl.int32)
+            hi = (hi >> ((c[None, None, :] % 2) * 4)) & 15
+            c0 = (lo & 3) | ((hi & 1) << 2)
+            c1 = ((lo >> 2) & 3) | ((hi & 2) << 1)
+            c2 = ((lo >> 4) & 3) | (hi & 4)
+            c3 = ((lo >> 6) & 3) | ((hi & 8) >> 1)
+            scale = tl.load(SR + r[:, :, None] * (K // 16)
+                            + c[None, None, :] // 4, mask, 0).to(tl.int32) * 8
+            w0 = tl.load(LUT + scale + c0, mask, 0).to(tl.int32) & 255
+            w1 = tl.load(LUT + scale + c1, mask, 0).to(tl.int32) & 255
+            w2 = tl.load(LUT + scale + c2, mask, 0).to(tl.int32) & 255
+            w3 = tl.load(LUT + scale + c3, mask, 0).to(tl.int32) & 255
+            wp = w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
+            xp = tl.load(X4 + c, c < K // 4, 0)
+            acc = tl.inline_asm_elementwise(
+                "dp4a.s32.s32 $0, $1, $2, $3;",
+                constraints="=r,r,r,r", args=[wp, xp[None, None, :], acc],
+                dtype=tl.int32, is_pure=True, pack=1)
+        total = tl.sum(acc, 2).to(tl.float32)
+        channel = tl.load(SC + r, rows[None, :] < H, 0.).to(tl.float32)
+        scale_x = tl.load(XS).to(tl.float32)
+        projected = (total * scale_x * channel).to(OUT.dtype.element_ty).to(tl.float32)
+        # Pick gate and up separately, matching the native projection layout.
+        g = tl.sum(tl.where(branch[:, None] == 0, projected, 0.), 0)
+        u = tl.sum(tl.where(branch[:, None] == 1, projected, 0.), 0)
+        # Match PyTorch SiLU's output cast before the subsequent multiplication.
+        silu = (g / (1. + libdevice.exp(-g))).to(OUT.dtype.element_ty).to(tl.float32)
+        tl.store(OUT + a * H + rows, silu * u, rows < H)
 
     @triton.jit
     def _grouped_gemv(X, XS, W, SR, SC, CB, ROUTE, IDS, OUT,
@@ -761,12 +813,143 @@ def _try_fused_down(down, middle, ids, scores, dtype):
         return reference
 
 
+def _gate_swiglu_reference(gate, x, ids, activation, plan=None):
+    gate_up = projection(gate, x, ids, True, plan)
+    g, u = gate_up.chunk(2, dim=-1)
+    return activation(g) * u
+
+
+def _gate_swiglu_launch(gate, x, ids, tile):
+    from comfy_kitchen.backends.cuda import quantize_int8_convrot_staged
+    bank = gate.banks[0]
+    x = x.contiguous()
+    ids = ids.contiguous()
+    xq, xs = quantize_int8_convrot_staged(x, 256)
+    route = gate._qwen4_gpu_routes[str(x.device)]
+    bn, bk4, warps = tile
+    with bank._cast_bank(x) as (weight, bias):
+        geo = _geometry(weight, bank)
+        if geo is None or bias is not None:
+            raise RuntimeError("Fused W3A8 gate/up bank is incompatible")
+        k, n, bits, _, rel, channel, cb = geo
+        rel, fp8 = relative_scale_storage(rel)
+        if bits != 3 or not fp8 or n % 2:
+            raise RuntimeError("Fused gate/up requires packed W3A8 with FP8 relative scales")
+        lut = decode_lut(bank, cb, x.device)
+        h = n // 2
+        out = torch.empty((ids.numel(), h), device=x.device, dtype=x.dtype)
+        _w3a8_gate_swiglu[(ids.numel(), triton.cdiv(h,bn))](
+            xq.view(torch.int32), xs, weight._qdata, rel, channel, lut,
+            route, ids, out, K=k, H=h, BN=bn, BK4=bk4, num_warps=warps,
+            enable_fp_fusion=False)
+    return out
+
+
+def _is_silu(activation):
+    return (activation is torch.nn.functional.silu
+            or type(activation) is torch.nn.SiLU
+            or (type(activation).__name__ == "SiLUActivation"
+                and type(activation).__module__ == "transformers.activations"))
+
+
+def _try_fused_gate(gate, x, ids, activation):
+    """Fused gate/up+SiLU+multiply, with two independent real-token checks.
+
+    Do not change the checkpoint, activation quantizer, or rounding contract.
+    Benchmark complete stages, including native weight casting. Reject any
+    candidate that changes the reference result on either warm-up token.
+    """
+    if (os.environ.get("QWEN4_FUSED_GATE", "auto").lower() in ("0","off","false")
+            or triton is None or not x.is_cuda or len(gate.banks) != 1
+            or x.shape[0] != 1 or ids.ndim != 2 or ids.shape[0] != 1
+            or not 1 <= ids.shape[-1] <= 16 or not _is_silu(activation)):
+        return None
+    bank = gate.banks[0]
+    geometry = _geometry(getattr(bank,"weight",None),bank)
+    if (geometry is None or geometry[2] != 3 or geometry[1] % 2
+            or geometry[4].dtype != torch.float8_e4m3fn
+            or bank.num_experts != len(gate.route)):
+        return None
+    key = (str(x.device),geometry[0],geometry[1],ids.shape[-1],
+           str(x.dtype),str(geometry[5].dtype),bank.num_experts)
+    decision = getattr(gate,"_qwen4_fused_gate_decision",None)
+    capture = torch.cuda.is_current_stream_capturing()
+    from .kernel_errors import fatal_cuda_error
+    if decision is not None and decision[0] == key:
+        tile, checks = decision[1:]
+        if tile is None:
+            return None
+        if checks >= 2:
+            try:
+                return _gate_swiglu_launch(gate,x,ids,tile)
+            except Exception as exc:
+                if fatal_cuda_error(exc) or capture:
+                    raise
+                gate._qwen4_fused_gate_decision=(key,None,0)
+                LOG.warning("Qwen4 fused gate unavailable; using native projection: %s",exc)
+                return None
+        if capture:
+            return None
+        reference = _gate_swiglu_reference(gate,x,ids,activation)
+        try:
+            torch.testing.assert_close(_gate_swiglu_launch(gate,x,ids,tile),
+                                       reference,rtol=0,atol=0)
+            gate._qwen4_fused_gate_decision=(key,tile,checks+1)
+        except Exception as exc:
+            if fatal_cuda_error(exc):
+                raise
+            gate._qwen4_fused_gate_decision=(key,None,0)
+            LOG.warning("Qwen4 fused gate second-token parity failed: %s",exc)
+        return reference
+    if capture:
+        return None
+    reference = _gate_swiglu_reference(gate,x,ids,activation)
+    if key in _FUSED_GATE_TILES and _FUSED_GATE_TILES[key] is None:
+        gate._qwen4_fused_gate_decision=(key,None,0)
+        return reference
+    tile = _FUSED_GATE_TILES.get(key)
+    try:
+        if tile is None:
+            baseline_ms = _down_reduce_timed(
+                lambda: _gate_swiglu_reference(gate,x,ids,activation))
+            candidates = {}
+            for candidate in _FUSED_GATE_CANDIDATES:
+                try:
+                    fn = lambda: _gate_swiglu_launch(gate,x,ids,candidate)
+                    torch.testing.assert_close(fn(),reference,rtol=0,atol=0)
+                    candidates[candidate] = _down_reduce_timed(fn)
+                except Exception as exc:
+                    if fatal_cuda_error(exc):
+                        raise
+                    LOG.info("Qwen4 fused gate tile %s rejected: %s",candidate,
+                             str(exc).splitlines()[0])
+            if candidates:
+                best = min(candidates,key=candidates.get)
+                if candidates[best] < baseline_ms*.95:
+                    tile=best
+            if len(_FUSED_GATE_TILES)>=128:
+                _FUSED_GATE_TILES.clear()
+            _FUSED_GATE_TILES[key]=tile
+            LOG.info("Qwen4 fused gate tuning: geometry=%s separate_ms=%.4f fused_ms=%s selected=%s",
+                     key,baseline_ms,{str(t):round(v,4) for t,v in candidates.items()},tile)
+        if tile is not None:
+            torch.testing.assert_close(_gate_swiglu_launch(gate,x,ids,tile),
+                                       reference,rtol=0,atol=0)
+        gate._qwen4_fused_gate_decision=(key,tile,1 if tile is not None else 0)
+    except Exception as exc:
+        if fatal_cuda_error(exc):
+            raise
+        gate._qwen4_fused_gate_decision=(key,None,0)
+        LOG.warning("Qwen4 fused gate validation failed: %s",exc)
+    return reference
+
+
 def grouped_decode(gate, down, x, ids, scores, activation):
     # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
     plan = make_plan(ids, len(gate.route)) if x.shape[0] > 8 else None
-    gate_up = projection(gate, x, ids, True, plan)
-    g, u = gate_up.chunk(2, dim=-1)
-    middle = activation(g) * u
+    middle = _try_fused_gate(gate,x,ids,activation) if x.shape[0] == 1 else None
+    if middle is None:
+        middle = _gate_swiglu_reference(gate,x,ids,activation,plan)
     if x.shape[0] == 1:
         fused = _try_fused_down(down, middle, ids, scores, x.dtype)
         if fused is not None:
