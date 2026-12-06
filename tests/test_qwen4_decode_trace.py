@@ -19,10 +19,16 @@ class DecodeTraceTests(unittest.TestCase):
                          event("kernel1","CUDA",3000,5000),
                          event("kernel2","CUDA",6000,7000),
                          event("other GPU","CUDA",0,9000,1),
+                         event("qwen4.decoder","CUDA",0,12000),
+                         event("qwen4.decoder","CPU",0,14000),
+                         SimpleNamespace(name="annotated range",device_type=SimpleNamespace(name="CUDA"),
+                             device_index=0,is_user_annotation=True,
+                             time_range=SimpleNamespace(start=0,end=15000)),
                          event("cudaLaunchKernel","CPU",0,200),
                          event("cudaLaunchKernel","CPU",500,800),
                          event("aten::linear","CPU",0,8000)],0)
         self.assertEqual(stats["gpu_events"],3)
+        self.assertEqual(stats["host_phases_ms"],{"qwen4.decoder":14.})
         self.assertEqual(stats["gpu_busy_ms"],5.)
         self.assertEqual(stats["gpu_span_ms"],6.)
         self.assertEqual(stats["gpu_gaps_ms"],1.)
