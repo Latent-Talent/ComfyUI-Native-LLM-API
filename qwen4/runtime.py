@@ -156,7 +156,22 @@ def report_experts(model):
                 counts["staged_" + kind] += 1
             for kind in module._reference_reported:
                 counts["reference_" + kind] += 1
+    banks = Counter()
+    for module in model.modules():
+        if isinstance(module, PackedBank):
+            for bank in module.banks:
+                if getattr(bank, "_qwen4_dp4a_used", False):
+                    banks["dp4a"] += 1
+                if getattr(bank, "_qwen4_dp4a_failed", False):
+                    banks["dp4a_fallback"] += 1
+                if getattr(bank, "_qwen4_decode_tables", None):
+                    banks["scale_lut"] += 1
+            if getattr(module, "_qwen4_reduce_checked", False):
+                banks["fused_reduce"] += 1
+            if getattr(module, "_qwen4_reduce_failed", False):
+                banks["reduce_fallback"] += 1
     LOG.info("Qwen4 optimized expert dispatch (layer counts): %s", dict(counts))
+    LOG.info("Qwen4 expert kernel details (bank/projection counts): %s", dict(banks))
 
 
 def report_quantization(model):
@@ -200,6 +215,19 @@ def profile_decode_step(model, device, phase="decode"):
         handles.append(module.register_forward_hook(after))
     # These are non-overlapping major layer blocks. Do not profile their
     # children as well, which would double-count time.
+    layer_start = {}
+    if phase == "prefill":
+        for i, layer in enumerate(model.transformer.layers):
+            def start_layer(mod, args, index=i):
+                sync()
+                layer_start[index] = perf_counter()
+            def end_layer(mod, args, output, index=i):
+                sync()
+                LOG.info("Qwen4 prefill profile layer %d/%d: %.2fms",
+                         index+1, len(model.transformer.layers),
+                         (perf_counter()-layer_start.pop(index))*1000)
+            handles.append(layer.register_forward_pre_hook(start_layer))
+            handles.append(layer.register_forward_hook(end_layer))
     for name, module in model.named_modules():
         if name == "lm_head":
             register(module, "lm_head")
