@@ -186,6 +186,12 @@ class OptimizationTests(unittest.TestCase):
                 expected=model.reference_forward(x,ids,scores)
                 result=grouped_decode(g,d,x,ids,scores,model.act_fn)
                 torch.testing.assert_close(result,expected,rtol=.06,atol=.05)
+            for bank in (*g.banks,*d.banks):
+                self.assertTrue(getattr(bank,"_qwen4_dp4a_used",False),
+                                "Packed DP4A must actually dispatch on CUDA")
+                self.assertFalse(getattr(bank,"_qwen4_dp4a_failed",False))
+            self.assertFalse(getattr(d,"_qwen4_reduce_failed",False))
+
 
     def test_sparse_attention_selection_and_duplicates(self):
         from qwen4.qsa import selected_attention
@@ -241,3 +247,28 @@ class OptimizationTests(unittest.TestCase):
                 torch.testing.assert_close(y,reference_mix(x,g,4,128),rtol=.015,atol=.008)
                 w=torch.rand(1,n,4,device=device,dtype=x.dtype)*2
                 torch.testing.assert_close(inject(x,y,w),reference_inject(x,y,w),rtol=.015,atol=.008)
+
+    def test_decode_lut_exact_integer_grid(self):
+        from qwen4.grouped_experts import _host_decode_lut
+        for bits in (3,4):
+            cb=torch.linspace(-1,1,2**bits)
+            scales=torch.arange(256,dtype=torch.int32).to(torch.uint8).view(torch.float8_e4m3fn).float()
+            expected=(scales[:,None]*cb).round().clamp(-127,127).to(torch.int8)
+            actual=_host_decode_lut(tuple(cb.tolist()))
+            torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+
+    def test_cuda_fused_expert_reduction(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from qwen4.grouped_experts import reduce_experts, triton
+        if triton is None:
+            self.skipTest("Triton required")
+        for dtype in (torch.float16,torch.bfloat16):
+            for n in (1,2,17):
+                ids=torch.randint(0,256,(n,8),device="cuda")
+                values=torch.randn(n*8,2048,device="cuda",dtype=dtype)
+                for scores_dtype in (dtype,torch.float32):
+                    scores=torch.rand(n,8,device="cuda",dtype=scores_dtype)
+                    torch.testing.assert_close(
+                        reduce_experts(values,ids,scores,dtype),
+                        reduce_experts(values,ids,scores,dtype,fused=False),rtol=0,atol=0)
