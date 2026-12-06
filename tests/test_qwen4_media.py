@@ -71,3 +71,36 @@ class MediaTests(unittest.TestCase):
                 self.assertEqual(tokens["qwen4"], [[(1, 1.0), (9, 1.0), (2, 1.0)]])
         self.assertEqual(tokenizer.backend.apply_chat_template.call_count, 2)
         self.assertEqual(processor.apply_chat_template.call_count, 2)
+
+
+    def test_dynamic_vision_joint_admission_reuses_patcher_and_clears_activity(self):
+        from unittest.mock import Mock, patch
+        from qwen4.media import VisionSource
+        source=VisionSource.__new__(VisionSource)
+        source.dtype=torch.bfloat16
+        source._vision_patcher=None
+        source._vision_key=None
+        source._build=Mock(return_value=object())
+        text=Mock()
+        text.is_dynamic.return_value=True
+        text.load_device=torch.device("cuda:0")
+        text.offload_device=torch.device("cpu")
+        text.loaded_size.return_value=15*(1<<30)
+        vision=Mock()
+        vision.loaded_size.return_value=843*(1<<20)
+        with patch("qwen4.residency.prepare_auxiliary",return_value=vision) as prepare, \
+             patch("qwen4.residency.load_managed") as load, \
+             patch("qwen4.residency.release_auxiliary") as release:
+            with source._managed_vision(text,4*(1<<30)) as active:
+                self.assertIs(active,vision.model)
+            with self.assertRaisesRegex(RuntimeError,"cancel"):
+                with source._managed_vision(text,4*(1<<30)) as active:
+                    self.assertIs(active,vision.model)
+                    raise RuntimeError("cancel")
+            self.assertEqual(prepare.call_count,1)
+            self.assertEqual(source._build.call_count,1)
+            self.assertEqual(load.call_count,2)
+            load.assert_called_with([text,vision],4*(1<<30))
+            self.assertEqual(vision.set_in_use_by_current_prompt.call_count,2)
+            vision.set_in_use_by_current_prompt.assert_called_with(False)
+            release.assert_not_called()
