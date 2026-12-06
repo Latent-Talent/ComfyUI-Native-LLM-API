@@ -622,3 +622,17 @@ compilation/validation pass. The counters in `Qwen4 prefill shared
 quantization` and `Qwen4 prefill DeltaNet` prove dispatch or fallback;
 the settings alone do not. CPU CI checks control flow and reference
 math; actual CUDA numerical parity and throughput remain GPU tests.
+
+
+### Native multimodal residency
+
+Dynamic Qwen4 requests now retain a single lazy vision patcher per text
+runtime/device and admit both patchers together via native model management.
+The vision patcher is marked inactive after encoding; AIMDO may evict it
+as needed. Do not force a cache flush or reload the text patcher after
+every vision forward. Full residency keeps the sequential load/offload
+policy. This is not an image-feature cache; different images and repeated
+images still execute the vision tower. The vision residency log reports
+text/vision loaded bytes before and after admission, so actual retention
+can be verified. The extra vision weights remain subject to normal native
+memory management. GPU retention and throughput require runtime validation.
