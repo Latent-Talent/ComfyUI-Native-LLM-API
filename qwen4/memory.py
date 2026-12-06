@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import math
 import re
+import threading
 
 _ROW_CACHE_BYPASS = ContextVar("qwen4_row_cache_bypass", default=False)
 
@@ -277,6 +278,13 @@ class ShardedCPUEmbedding:
         self.cache_rows=max(0,int(cache_rows))
         self._cache=None
         self.last_lookup={}
+        self._lookup_lock=threading.RLock()
+
+    def lookup_with_stats(self,ids,device=None,dtype=None):
+        # Prefill lookahead may coexist with an eager reference fallback.
+        with self._lookup_lock:
+            rows=self.lookup(ids,device,dtype)
+            return rows,dict(self.last_lookup)
 
     def _gather(self,ids,dtype):
         import numpy as np
@@ -300,6 +308,10 @@ class ShardedCPUEmbedding:
         return result
 
     def lookup(self,ids,device=None,dtype=None):
+        with self._lookup_lock:
+            return self._lookup(ids,device,dtype)
+
+    def _lookup(self,ids,device=None,dtype=None):
         import numpy as np
         import torch
         target,dtype,flat=_lookup_args(ids,device,dtype or torch.bfloat16,self.ends[-1])
