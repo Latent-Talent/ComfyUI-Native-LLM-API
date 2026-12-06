@@ -467,3 +467,17 @@ threads can contribute). A backing read is a logical row gather, not
 necessarily a physical storage read. Decode logs include average CPU PLE
 preparation time. These measurements distinguish host paging from GPU
 compute and do not require environment settings.
+
+
+### Reusing the loaded encoder during benchmarking
+
+The dedicated loader now separates model construction settings from request
+settings. Changing profile_decode, profile_prefill, cache_mode,
+prefill_chunk_size, or mtp_override reuses the clean cached CLIP and applies
+those options only inside the generation lock. Changing model construction
+options (including expert paging, device residency and installed optimization
+hooks) may still rebuild the encoder. Live models retain immutable anonymous
+host embedding tensors by exact checkpoint identity, without creating another
+20 GiB RAM copy or holding them alive after all owners are gone. Explicit
+mapped backing bypasses RAM sharing. Memory viewers may report each model's
+logical table bytes even when the physical backing is shared.
