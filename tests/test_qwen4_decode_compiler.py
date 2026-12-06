@@ -256,6 +256,115 @@ class CompilerTests(unittest.TestCase):
                 self.assertIsNone(c.try_mixed((0,1,2,3),x,{"cache":cache,
                     "position_embeddings":rope,"attention_mask":mask,"output_hidden_states":True}))
 
+    def test_multi_qsa_spans_preserve_ple_boundary(self):
+        from qwen4.decode_compiler import mixed_groups
+        layers=[SimpleNamespace(layer_type=k,ple=p) for k,p in (
+            ("linear_attention",None),("indexed_attention",None),
+            ("linear_attention",None),("indexed_attention",None),
+            ("linear_attention",None),("linear_attention",object()),
+            ("linear_attention",None),("indexed_attention",None))]
+        self.assertEqual(mixed_groups(layers,8,multi_qsa=True),
+                         {0:(0,1,2,3,4),6:(6,7)})
+        self.assertEqual(mixed_groups(layers,8),{0:(0,1,2),3:(3,4),6:(6,7)})
+
+    def test_decode_span_respects_small_explicit_groups(self):
+        from unittest.mock import patch
+        from qwen4.decode_compiler import decode_span
+        with patch.dict("os.environ",{"QWEN4_DECODE_GRAPH_SPAN":"8"}):
+            self.assertEqual(decode_span(1),1)
+            self.assertEqual(decode_span(3),3)
+            self.assertEqual(decode_span(4),8)
+        with patch.dict("os.environ",{"QWEN4_DECODE_GRAPH_SPAN":"999"}):
+            self.assertEqual(decode_span(4),16)
+        with patch.dict("os.environ",{"QWEN4_DECODE_GRAPH_SPAN":"invalid"}):
+            self.assertEqual(decode_span(4),4)
+
+    def test_direct_scheduler_skips_only_completed_layers(self):
+        from qwen4.decode_compiler import DecodeCompiler
+        c=DecodeCompiler.__new__(DecodeCompiler)
+        c.active=True
+        c.direct_verified=True
+        c.direct_calls=c.direct_skipped=0
+        c.completed={}
+        c._direct_eligible=lambda *a:True
+        owner=object()
+        initial=torch.ones(1,1,4)
+        c._direct_inputs=lambda *a:(initial,{"cache":owner})
+        counts=[0]*5
+        def first(x,cache):
+            for i in range(3):
+                counts[i]+=1
+                x=x+1
+            for i in (1,2):
+                c.completed[i]=(x,cache)
+            return x
+        def forbidden(*args,**kwargs):
+            self.fail("Already executed layer was invoked again")
+        def fourth(x,cache):
+            counts[3]+=1
+            return x+1
+        def fifth(x,cache):
+            counts[4]+=1
+            return x+1
+        c.runtime=SimpleNamespace(transformer=SimpleNamespace(
+            layers=[first,forbidden,forbidden,fourth,fifth],
+            config=SimpleNamespace(num_hidden_layers=5),
+            hyper_connection_mixer=lambda x:x*2))
+        y=c.direct_forward(None,None,owner)
+        torch.testing.assert_close(y,torch.full_like(initial,12))
+        self.assertEqual(counts,[1]*5)
+        self.assertEqual(c.direct_skipped,2)
+        self.assertEqual(c.direct_calls,1)
+        self.assertFalse(c.completed)
+
+    def test_direct_scheduler_declines_unverified_path(self):
+        from qwen4.decode_compiler import DecodeCompiler
+        c=DecodeCompiler.__new__(DecodeCompiler)
+        c.active=True
+        c.direct_verified=False
+        self.assertIsNone(c.direct_forward(None,None,None))
+
+    def test_direct_probe_checks_reference_layer_inputs_and_order(self):
+        from qwen4.decode_compiler import DecodeCompiler
+        from torch import nn
+        class Layer(nn.Module):
+            def forward(self,x,**kwargs):
+                return x+1
+        c=DecodeCompiler.__new__(DecodeCompiler)
+        c.active=False
+        c.direct_probed=c.direct_verified=False
+        c._direct_eligible=lambda *a:True
+        layers=nn.ModuleList([Layer(),Layer()])
+        c.runtime=SimpleNamespace(transformer=SimpleNamespace(
+            layers=layers,config=SimpleNamespace(num_hidden_layers=2)))
+        x=torch.ones(1,1,4)
+        cache=object()
+        options={"cache":cache,"attention_mask":torch.ones(1,2)}
+        c._direct_inputs=lambda *a:(x,options)
+        with c.probe_direct(None,None,cache):
+            y=layers[0](x,**options)
+            layers[1](y,**options)
+        self.assertTrue(c.direct_verified)
+        self.assertTrue(all(not layer._forward_pre_hooks for layer in layers))
+        c.direct_probed=c.direct_verified=False
+        with c.probe_direct(None,None,cache):
+            y=layers[0](x+1,**options)
+            layers[1](y,**options)
+        self.assertFalse(c.direct_verified)
+        self.assertTrue(all(not layer._forward_pre_hooks for layer in layers))
+
+    def test_native_ple_adaptive_admission_budget(self):
+        from unittest.mock import patch
+        from qwen4.native_host import admission_budget
+        with patch.dict("os.environ",{"QWEN4_PLE_ADMISSION":"adaptive"}):
+            self.assertEqual(admission_budget(100,40,False),100)
+            self.assertEqual(admission_budget(100,40,True),40)
+            self.assertEqual(admission_budget(100,40,True,strict=True),100)
+        with patch.dict("os.environ",{"QWEN4_PLE_ADMISSION":"lazy"}):
+            self.assertEqual(admission_budget(100,0,False),0)
+        with patch.dict("os.environ",{"QWEN4_PLE_ADMISSION":"eager"}):
+            self.assertEqual(admission_budget(100,40,True),100)
+
     def test_sampling_matches_reference_for_same_seed(self):
         from qwen4.runtime import sample_token
         from qwen4.decode_sampling import DecodeSampler
