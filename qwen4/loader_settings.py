@@ -62,3 +62,38 @@ def override_mtp(args, kwargs, mode):
     else:
         kwargs["mtp"] = mode
     return args, kwargs
+
+
+# Only request-local flags that do not change weights, hooks, config, or model
+# construction. Structural flags remain part of the loader identity.
+_EXECUTION_DEFAULTS = dict(cache_mode="resident", mtp_override="node",
+                           prefill_chunk_size=256, profile_decode=False,
+                           profile_prefill=False)
+
+
+def split_execution_settings(settings):
+    execution = {k: settings[k] for k in _EXECUTION_DEFAULTS}
+    structural = {**settings, **_EXECUTION_DEFAULTS}
+    return structural, execution
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def scoped_execution_options(runtime, options, dynamic):
+    unknown = set(options) - set(_EXECUTION_DEFAULTS)
+    if unknown:
+        raise ValueError("Unsupported Qwen4 execution override: " + str(unknown))
+    saved = {k: getattr(runtime,k) for k in options}
+    try:
+        for k,v in options.items():
+            # ComfyUI can delegate a dynamic CLIP clone to full residency.
+            # Such a delegate must use ordinary resident cache storage.
+            if k == "cache_mode" and v == "paged" and not dynamic:
+                v = "resident"
+            setattr(runtime,k,v)
+        yield
+    finally:
+        for k,v in saved.items():
+            setattr(runtime,k,v)
