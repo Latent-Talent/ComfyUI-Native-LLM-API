@@ -2,7 +2,8 @@
 
 
 def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, prefill_chunk_size, profile_decode,
-                      expert_execution="auto", ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False):
+                      expert_execution="auto", ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False,
+                      ple_batch_lookup=True, profile_prefill=False):
     if vram_mode not in ("auto", "dynamic", "full"):
         raise ValueError("Invalid Qwen4 VRAM mode")
     if cache_mode not in ("resident", "preallocated", "paged"):
@@ -25,11 +26,14 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("Invalid QSA attention mode")
     if type(layer_prefetch) is not bool or type(hyper_fusion) is not bool:
         raise ValueError("Layer prefetch and HyperConnection fusion must be boolean")
+    if type(ple_batch_lookup) is not bool or type(profile_prefill) is not bool:
+        raise ValueError("PLE batch lookup and prefill profiling must be boolean")
     return dict(vram_mode=vram_mode, cache_mode=cache_mode, expert_page_size=expert_page_size,
                 mtp_override=mtp_override, prefill_chunk_size=prefill_chunk_size,
                 profile_decode=profile_decode, expert_execution=expert_execution,
                 ple_convolution=ple_convolution, qsa_attention=qsa_attention,
-                layer_prefetch=layer_prefetch, hyper_fusion=hyper_fusion)
+                layer_prefetch=layer_prefetch, hyper_fusion=hyper_fusion,
+                ple_batch_lookup=ple_batch_lookup, profile_prefill=profile_prefill)
 
 
 def resolve_settings(explicit, mode, forced=False):
