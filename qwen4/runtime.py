@@ -585,7 +585,7 @@ class Qwen4Tokenizer:
             rendered = self.backend.apply_chat_template(
                 messages, tokenize=False, add_generation_prompt=True,
                 enable_thinking=bool(kwargs.get("thinking")),
-                reasoning_effort="high" if kwargs.get("thinking") else "none")
+                reasoning_effort="high" if kwargs.get("thinking") else "off")
             ids = self.backend.encode(rendered, add_special_tokens=False)
         if not ids:
             raise ValueError("Qwen4 prompt tokenized to zero tokens")
