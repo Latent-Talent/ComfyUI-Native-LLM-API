@@ -890,17 +890,23 @@ class Qwen4TextEncoder(nn.Module):
             log_cache_storage("prefill", cache)
             LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
+            from .decode_sampling import DecodeSampler
+            sampler = DecodeSampler(logits, history, gen, do_sample, temperature, top_k,
+                                    top_p, min_p, repetition_penalty, presence_penalty)
+            decode_ids = torch.empty((1,1), device=device, dtype=torch.long)
+            decode_positions = torch.empty((3,1,1), device=device, dtype=torch.long)
+            decode_delta = None if delta is None else delta.to(device)
             generated = []
             ple_decode_ms = 0.
             ple_decode_steps = 0
             ple_decode_hits = ple_decode_reads = 0
             for _ in range(max_length):
                 mm.throw_exception_if_processing_interrupted()
-                nxt = sample_token(logits, history + generated, gen, do_sample, temperature, top_k,
-                                   top_p, min_p, repetition_penalty, presence_penalty)
+                nxt = sampler.sample(logits)
                 if nxt in self.stop_ids:
                     break
                 generated.append(nxt)
+                sampler.append(nxt)
                 report_generated_tokens(generated)
                 if len(generated) % 32 == 0:
                     elapsed = perf_counter() - decode_started
@@ -909,10 +915,11 @@ class Qwen4TextEncoder(nn.Module):
                              ple_decode_ms/max(1,ple_decode_steps), ple_decode_hits, ple_decode_reads)
                 if len(generated) >= max_length:
                     break
-                decode_position = None
-                if delta is not None:
-                    decode_position = (torch.full((3, 1, 1), len(history) + len(generated) - 1,
-                                                  device=device, dtype=torch.long) + delta.to(device))
+                decode_ids.fill_(nxt)
+                decode_positions.fill_(len(history) + len(generated) - 1)
+                if decode_delta is not None:
+                    decode_positions.add_(decode_delta)
+                decode_position = decode_positions
                 # One diagnostic token only, outside the regular steady-state
                 # path. Never synchronize per layer unless explicitly requested.
                 context_len = self.host_ple.context_len if self.host_ple is not None else 0
@@ -924,9 +931,19 @@ class Qwen4TextEncoder(nn.Module):
                         # Separate activity trace: no synchronous module hooks.
                         from .decode_trace import trace_decode_step
                         diagnostics.enter_context(trace_decode_step(device))
+                    # Token is already known on CPU; do not synchronize a
+                    # GPU index back to the host for the CPU-resident table.
+                    embedding = self.transformer.embed_tokens
+                    input_embeds = (embedding.table.lookup(
+                        torch.tensor([[nxt]],dtype=torch.long),device,embedding.dtype)
+                        if isinstance(embedding,CPUEmbedding) else None)
                     with compiler.step(len(generated)):
-                        out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
-                                               position_ids=decode_position, cache=cache, use_cache=True)
+                        if input_embeds is None:
+                            out = self.transformer(input_ids=decode_ids,
+                                                   position_ids=decode_position, cache=cache, use_cache=True)
+                        else:
+                            out = self.transformer(inputs_embeds=input_embeds,ple_input_ids=decode_ids,
+                                                   position_ids=decode_position,cache=cache,use_cache=True)
                         cache = out.cache
                     logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
                 ple_decode_ms += stats["host_ms"]
