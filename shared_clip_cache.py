@@ -159,12 +159,12 @@ class SharedClipCache:
             return factory()
         key = ((identity,), directory, "__qwen4_configured__", tuple(sorted(structural.items())), False)
         with self._lock:
-            cached = self._hot_clip if self._hot_key == key else self._clips.get(key)
+            # Only the retained clean wrapper is eligible; live node outputs
+            # may carry patches or custom options applied by consumers.
+            cached = self._hot_clip if self._hot_key == key else None
             if cached is not None:
                 clone = cached.clone()
                 self._clips[key] = clone
-                if self._hot_key != key:
-                    self._hot_clip, self._hot_key = clone.clone(), key
                 self._reused += 1
                 LOG.info("Qwen4 reusing CLIP weights; execution options are workflow-local")
                 return clone
