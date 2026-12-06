@@ -437,3 +437,33 @@ the reason and falls back before generation starts. No checkpoint conversion
 is required if the existing v2 file contains MTP weights. GPU inference,
 acceptance and throughput remain unverified; compare the same prompt using
 off versus 2 before relying on speculative decoding.
+
+
+### Diagnosing slow host PLE lookup
+
+The PLE tables are not GPU weights. `ple_batch_lookup=true` hashes the prompt
+on the host and uploads only the selected rows. Sorted, deduplicated gathers
+and a bounded decoded-row cache reduce redundant checkpoint-backed reads.
+The cache is per sharded table, bounded by 32 MiB and 32768 rows; it does not
+change the checkpoint's precision.
+
+`host_embedding_mode` controls the backing:
+- `auto`: copy tables sequentially into anonymous host RAM only if the
+  available-memory check covers the table bytes, model weight backing,
+  largest auxiliary model, and a 6 GiB safety margin; otherwise stay mapped.
+- `mapped`: retain safetensors-backed storage and the hot-row cache.
+- `ram`: require enough available RAM for the sequential copy. It is neither
+  pinned memory nor a guarantee against OS swapping. Insufficient budget
+  produces an explicit error instead of deliberately overcommitting RAM.
+
+A RAM copy increases initial load time and can use significant host memory;
+benchmark cold load separately from warm prefill. For the 20 GiB embedding
+checkpoint, avoid keeping multiple loaders with anonymous copies active.
+
+Prefill logs include requested and unique rows, cache hits, actual backing
+reads, process major/minor page faults, storage read bytes, and swap changes
+where supported. Process-wide counters are approximate attribution (other
+threads can contribute). A backing read is a logical row gather, not
+necessarily a physical storage read. Decode logs include average CPU PLE
+preparation time. These measurements distinguish host paging from GPU
+compute and do not require environment settings.
