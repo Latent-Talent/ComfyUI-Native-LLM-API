@@ -111,6 +111,26 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(io_delta({"major_faults":3,"read_bytes":8},{"major_faults":7,"read_bytes":24}),
                          {"major_faults":4,"read_bytes":16})
 
+    def test_identical_checkpoint_reuses_ram_before_budget_check(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from qwen4.host_memory import configure_host_embeddings
+        def make():
+            table=CPUEmbeddingTable(torch.arange(12,dtype=torch.int8).reshape(3,4),torch.ones(3,1))
+            model=SimpleNamespace(modules=lambda:[SimpleNamespace(table=table)])
+            return model,table
+        a,ta=make()
+        b,tb=make()
+        c,tc=make()
+        with patch("qwen4.host_memory.available_bytes",return_value=1<<30):
+            self.assertEqual(configure_host_embeddings(a,"ram",100,identity="same-file"),"ram")
+        with patch("qwen4.host_memory.available_bytes",return_value=0):
+            self.assertEqual(configure_host_embeddings(b,"auto",100,identity="same-file"),"ram")
+            self.assertEqual(configure_host_embeddings(c,"auto",100,identity="other-file"),"mapped")
+        self.assertIs(ta.weight,tb.weight)
+        self.assertIs(ta.scale,tb.scale)
+        self.assertIsNot(ta.weight,tc.weight)
+
     def test_gpu_selected_rows_only(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA unavailable")
