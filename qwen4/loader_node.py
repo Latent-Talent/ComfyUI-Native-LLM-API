@@ -1,7 +1,7 @@
 """Dedicated workflow-local Qwen4 CLIP loader and benchmark controls."""
 from pathlib import Path
 
-from .loader_settings import validate_settings
+from .loader_settings import validate_settings, split_execution_settings
 
 LLM_PREFIX = "[LLM] "
 
@@ -76,11 +76,20 @@ class Qwen4CLIPLoader:
                                      expert_execution, ple_convolution, qsa_attention, layer_prefetch, hyper_fusion,
                                      ple_batch_lookup, profile_prefill, host_embedding_mode)
         path = checkpoint_path(folder_paths, clip_name)
-        # Explicit test settings must not reuse the stock loader's hot model.
-        # The normal node execution cache reuses unchanged workflow outputs.
-        clip = maybe_load({"ckpt_paths": [path],
-                           "embedding_directory": folder_paths.get_folder_paths("embeddings"),
-                           "model_options": {"qwen4_settings": settings}})
+        if "." in __package__:
+            from ..shared_clip_cache import shared_clip_cache
+        else:
+            from shared_clip_cache import shared_clip_cache
+        structural, execution = split_execution_settings(settings)
+        embeddings = folder_paths.get_folder_paths("embeddings")
+        clip = shared_clip_cache.load_configured_qwen4(
+            path, embeddings, structural,
+            lambda: maybe_load({"ckpt_paths": [path],
+                               "embedding_directory": embeddings,
+                               "model_options": {"qwen4_settings": structural}}))
         if clip is None:
             raise ValueError("Qwen4 CLIP Loader requires a recognized converted Qwen4 checkpoint")
+        if execution["cache_mode"] == "paged" and not clip.patcher.is_dynamic():
+            raise RuntimeError("Paged cache requires native dynamic VRAM")
+        clip._qwen4_execution_options = execution
         return (clip,)
