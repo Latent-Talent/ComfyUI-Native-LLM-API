@@ -990,14 +990,17 @@ class Qwen4TextEncoder(nn.Module):
                         torch.tensor([[nxt]],dtype=torch.long,device="cpu"),device,embedding.dtype)
                         if isinstance(embedding,CPUEmbedding) else None)
                     with compiler.step(len(generated)):
-                        if input_embeds is None:
-                            out = self.transformer(input_ids=decode_ids,
-                                                   position_ids=decode_position, cache=cache, use_cache=True)
-                        else:
-                            out = self.transformer(inputs_embeds=input_embeds,ple_input_ids=decode_ids,
-                                                   position_ids=decode_position,cache=cache,use_cache=True)
-                        cache = out.cache
-                    logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
+                        hidden = compiler.direct_forward(decode_ids, decode_position, cache, input_embeds)
+                        if hidden is None:
+                            if input_embeds is None:
+                                out = self.transformer(input_ids=decode_ids,
+                                                       position_ids=decode_position, cache=cache, use_cache=True)
+                            else:
+                                out = self.transformer(inputs_embeds=input_embeds,ple_input_ids=decode_ids,
+                                                       position_ids=decode_position,cache=cache,use_cache=True)
+                            cache = out.cache
+                            hidden = out.last_hidden_state
+                    logits = self.lm_head(hidden[:, -1, :])[0]
                 ple_decode_ms += stats["host_ms"]
                 ple_decode_steps += 1
                 ple_decode_hits += stats["cache_hits"]
