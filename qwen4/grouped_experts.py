@@ -23,6 +23,12 @@ _PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
 _GEMM_TILES = {}
 _BASE_TILE = (32,64)
 _TILE_CANDIDATES = ((32,64),(64,64),(64,128),(128,64),(32,128))
+_DECODE_TILES = {}
+# (output rows per CTA, packed groups of four inputs per CTA, warps).
+# Preserve the existing verified launch as baseline.
+_DECODE_BASE_TILE = (8,64,4)
+_DECODE_TILE_CANDIDATES = (_DECODE_BASE_TILE, (4,64,4), (8,32,4),
+                           (8,128,4), (16,32,4), (4,128,4))
 
 
 @contextmanager
@@ -69,6 +75,44 @@ def _tune_gemm(launch, output, key):
     _GEMM_TILES[key]=best
     LOG.info("Qwen4 prefill GEMM tuning: geometry=%s timings_ms=%s selected=%s",
              key,{str(k):round(v,3) for k,v in times.items()},best)
+    return best
+
+
+def _tune_decode(launch, output, key):
+    """Tune only a complete resident bank, outside CUDA graph capture.
+
+    All candidates must reproduce the existing DP4A output exactly. Time the
+    real routed projection under its native bank lease; never retain a cast
+    pointer or allocate transformed weights. A failed candidate is not retried
+    for this geometry until process restart (or bounded cache eviction).
+    """
+    from .kernel_errors import fatal_cuda_error
+    launch(_DECODE_BASE_TILE)
+    expected = output.clone()
+    times = {}
+    for tile in _DECODE_TILE_CANDIDATES:
+        try:
+            launch(tile)
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(8):
+                launch(tile)
+            end.record()
+            end.synchronize()
+            times[tile] = start.elapsed_time(end) / 8
+        except Exception as exc:
+            if fatal_cuda_error(exc) or tile == _DECODE_BASE_TILE:
+                raise
+            LOG.info("Qwen4 decode tile %s rejected: %s", tile,
+                     str(exc).splitlines()[0])
+    best = select_tile(times, baseline=_DECODE_BASE_TILE)
+    if len(_DECODE_TILES) >= 128:
+        _DECODE_TILES.clear()
+    _DECODE_TILES[key] = best
+    LOG.info("Qwen4 decode DP4A tuning: geometry=%s timings_ms=%s selected=%s",
+             key, {str(k): round(v, 4) for k,v in times.items()}, best)
     return best
 
 
@@ -396,11 +440,26 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
         return
     if rel_fp8 and xq.is_contiguous() and not getattr(bank, "_qwen4_dp4a_failed", False):
         try:
-            _grouped_dp4a[(ids.numel(), triton.cdiv(n, 8))](
-                xq.view(torch.int32), xs, weight._qdata, rel, channel, cb,
-                route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
-                BITS=bits, GROUP=group, TOPK=topk, FIRST=first, BN=8,
-                BK4=64, num_warps=4)
+            def launch(tile):
+                bn, bk4, warps = tile
+                _grouped_dp4a[(ids.numel(), triton.cdiv(n, bn))](
+                    xq.view(torch.int32), xs, weight._qdata, rel, channel, cb,
+                    route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
+                    BITS=bits, GROUP=group, TOPK=topk, FIRST=first, BN=bn,
+                    BK4=bk4, num_warps=warps)
+            tile = _DECODE_BASE_TILE
+            # Multi-page banks only write a subset of output. Never tune
+            # these or the synthetic single-expert correctness probe.
+            if tune and bank.num_experts == route.shape[0]:
+                key = (str(xq.device), k, n, bits, str(channel.dtype),
+                       str(output.dtype), route.shape[0], topk, first,
+                       ids.shape[0])
+                cached = _DECODE_TILES.get(key)
+                if cached is not None:
+                    tile = cached
+                elif not torch.cuda.is_current_stream_capturing():
+                    tile = _tune_decode(launch, output, key)
+            launch(tile)
             bank._qwen4_dp4a_used = True
             return
         except Exception as exc:
