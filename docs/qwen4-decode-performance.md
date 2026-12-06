@@ -40,8 +40,10 @@ throughput runs.
 
 Relevant console output:
 
-- `Qwen4 decode DP4A tuning`
-- `Qwen4 fused gate tuning` and `Qwen4 fused down tuning`
+- `Qwen4 decode DP4A graph tuning`
+- `Qwen4 fused gate graph tuning` and `Qwen4 fused down graph tuning`
+- `Qwen4 decode ConvRot` and `Qwen4 shared decode INT8`
+- `Qwen4 steady token timing` (automatic, tokens 64–71)
 - `Qwen4 direct decode input/ordering parity`
 - `Qwen4 compiler complete` including direct_tokens and bypassed_wrappers
 - `Qwen4 expert kernel details`, including fused_w3a8_gate/fused_w3a8_down
@@ -67,6 +69,9 @@ runs so that compiled graphs and cached tuning decisions cannot carry over.
 | QWEN4_FUSED_DOWN | auto | 0 for separate projection and reduction |
 | QWEN4_PLE_ADMISSION | adaptive | eager to repopulate; lazy for demand-driven mapped backing |
 | QWEN4_TRACE_FILE | unset | absolute path for optional Chrome CUDA trace export |
+| QWEN4_FAST_DECODE_QUANT | auto | 0 to retain staged expert activation quantizer |
+| QWEN4_SHARED_DECODE_QUANT | auto | 0 to retain separate dense sibling projections |
+| QWEN4_DECODE_TIMING | auto | 0 to disable bounded steady-token event timing |
 
 Explicit RAM embedding mode still requires full native PLE admission regardless
 of the adaptive policy.
@@ -90,3 +95,7 @@ The final command requires NVIDIA CUDA and Triton. It exercises synthetic
 canonical INT3 weights directly; runtime guards additionally check actual model
 banks. A CPU-only CI pass cannot validate GPU code generation or performance.
 No particular tokens/s target is guaranteed by these changes.
+
+## Decode tuning and automatic phase accounting
+
+The new decode DP4A and fused-stage tuner measures stateless warm-cache CUDA graph replay with native weight leases held. This excludes common activation quantization, casting and Python launch gaps from the fused-versus-separate comparison. It is still a microbenchmark: warm-cache kernel timings cannot predict a 40-layer cold-weight traversal. If optional tuning is unavailable, the verified baseline is retained. Single-launch Kitchen ConvRot is independently checked against the staged INT8 quantizer; sibling DeltaNet projections share a quantized activation only after exact parity on two inputs. The automatic steady-token timing records eight complete tokens without per-token synchronization; it reports host phase wall times and CUDA stream intervals (including waits), not GPU utilization. For an actual kernel activity breakdown, use the existing optional profiler.
