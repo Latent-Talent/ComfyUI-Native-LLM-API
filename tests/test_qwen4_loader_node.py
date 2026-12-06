@@ -59,19 +59,56 @@ class LoaderSettingsTests(unittest.TestCase):
             self.assertEqual(checkpoint_path(fp, "[LLM] test.safetensors"), str(root / "LLM" / "test.safetensors"))
             with self.assertRaises(ValueError):
                 checkpoint_path(fp, "[LLM] ../regular.safetensors")
+            from shared_clip_cache import shared_clip_cache
+            class FakeClip:
+                def __init__(self, weights=None):
+                    self.weights = object() if weights is None else weights
+                def clone(self):
+                    return FakeClip(self.weights)
+            shared_clip_cache.clear()
+            self.addCleanup(shared_clip_cache.clear)
             node = Qwen4CLIPLoader()
             with patch.dict(sys.modules, {"folder_paths": fp}), patch("qwen4.loader.maybe_load") as load:
-                sentinel = object()
+                sentinel = FakeClip()
                 load.return_value = sentinel
                 self.assertEqual(node.load_clip("regular.safetensors", "full", "resident", 16,
                                                 "off", 256, False), (sentinel,))
                 settings = load.call_args.args[0]["model_options"]["qwen4_settings"]
                 self.assertEqual(settings["vram_mode"], "full")
-                node.load_clip("regular.safetensors", "dynamic", "resident", 64, "2", 512, True)
+                second, = node.load_clip("regular.safetensors", "full", "preallocated", 16, "2", 512, True)
+                self.assertEqual(load.call_count, 1)
+                self.assertIs(second.weights, sentinel.weights)
+                self.assertIsNot(second, sentinel)
+                self.assertFalse(sentinel._qwen4_execution_options["profile_decode"])
+                self.assertTrue(second._qwen4_execution_options["profile_decode"])
+                self.assertEqual(second._qwen4_execution_options["mtp_override"], "2")
+                load.return_value = FakeClip()
+                third, = node.load_clip("regular.safetensors", "dynamic", "resident", 64, "2", 512, True)
+                self.assertEqual(load.call_count, 2)
+                self.assertIsNot(third.weights, sentinel.weights)
                 self.assertEqual(settings["vram_mode"], "full")
                 new = load.call_args.args[0]["model_options"]["qwen4_settings"]
                 self.assertEqual(new["expert_page_size"], 64)
-                self.assertEqual(new["mtp_override"], "2")
+                self.assertEqual(new["mtp_override"], "node")
+                self.assertEqual(third._qwen4_execution_options["mtp_override"], "2")
                 load.return_value = None
                 with self.assertRaises(ValueError):
                     node.load_clip("regular.safetensors", "full", "resident", 16, "off", 256, False)
+
+
+    def test_runtime_settings_scoped_and_restored_on_error(self):
+        from qwen4.loader_settings import scoped_execution_options, split_execution_settings
+        wanted = validate_settings("dynamic", "paged", 256, "off", 512, True)
+        structural, execution = split_execution_settings(wanted)
+        self.assertFalse(structural["profile_decode"])
+        runtime = types.SimpleNamespace(**structural)
+        with self.assertRaisesRegex(RuntimeError, "test exception"):
+            with scoped_execution_options(runtime, execution, dynamic=True):
+                self.assertTrue(runtime.profile_decode)
+                self.assertEqual(runtime.cache_mode, "paged")
+                self.assertEqual(runtime.prefill_chunk_size, 512)
+                raise RuntimeError("test exception")
+        self.assertEqual(vars(runtime), structural)
+        with scoped_execution_options(runtime, execution, dynamic=False):
+            self.assertEqual(runtime.cache_mode, "resident")
+        self.assertEqual(vars(runtime), structural)
