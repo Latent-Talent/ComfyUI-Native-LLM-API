@@ -574,3 +574,51 @@ With `profile_prefill=true`, the second chunk gets a CPU/CUDA timeline trace
 without per-module synchronization. Profiling and tile tuning runs are not
 throughput measurements. Actual GPU performance, numerical parity of new
 tile variants, and peak scratch VRAM require validation on the target GPU.
+
+
+### Additional prefill acceleration
+
+Two independent, workflow-local experimental options:
+
+- `prefill_shared_quant=true`: reuse one native ConvRot INT8 activation
+  across compatible sibling projections (DeltaNet input projections,
+  QSA query/key/value/index projections, HyperConnection input/injection,
+  and shared expert gate/up). Uses native Kitchen CUTLASS on canonical
+  per-channel INT8 weights, inside ordinary Comfy cast leases. No weight
+  concatenation or permanent device weight storage. Exact output parity
+  is checked against each original projection before accepting it.
+  Unsupported, patched, or incompatible projections remain on the
+  native path. Requires the installed Kitchen version to expose its
+  prequantized CUTLASS and fused quantizer interfaces.
+
+- `prefill_deltanet=fla`: optional Flash Linear Attention chunk recurrence
+  for ordinary unmasked prefill. It preserves the pinned Qwen4
+  convolution, projections, gate calculation and cache update. Compare
+  attention output and FP32 recurrent state against the pinned reference
+  for initial and continued chunks, per layer. Reject a kernel on parity
+  failure and continue with the reference recurrence without advancing
+  the cache twice. Decode and MTP are not intercepted.
+
+Install only the optional FLA kernel package, if not already installed,
+without replacing the existing ComfyUI PyTorch/Triton environment:
+
+```bash
+cd ~/ComfyUI
+.venv/bin/python -m pip show fla-core
+# If missing, inspect the install plan before proceeding:
+.venv/bin/python -m pip install --dry-run 'fla-core==0.6.1'
+.venv/bin/python -m pip install --no-deps 'fla-core==0.6.1'
+.venv/bin/python -c 'from fla.ops.gated_delta_rule import chunk_gated_delta_rule; print("FLA import OK")'
+```
+
+FLA is optional; no dependency installation is performed by the node.
+If imports or parity fail, retain the reference path. Check dependency
+compatibility before installing anything else.
+
+Benchmark a resident model with fresh text prompts, row cache bypass,
+no profiling, one generated token, MTP off. Compare each option
+independently with the same prompt and seed, after the initial
+compilation/validation pass. The counters in `Qwen4 prefill shared
+quantization` and `Qwen4 prefill DeltaNet` prove dispatch or fallback;
+the settings alone do not. CPU CI checks control flow and reference
+math; actual CUDA numerical parity and throughput remain GPU tests.
