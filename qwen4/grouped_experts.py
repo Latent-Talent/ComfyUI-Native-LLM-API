@@ -321,6 +321,7 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
                 route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
                 BITS=bits, GROUP=group, TOPK=topk, FIRST=first, BN=8,
                 BK4=64, num_warps=4)
+            bank._qwen4_dp4a_used = True
             return
         except Exception as exc:
             from .kernel_errors import fatal_cuda_error
@@ -374,6 +375,46 @@ def projection(packed, x, ids, first, plan=None):
     return out
 
 
+if triton is not None:
+    @triton.jit
+    def _reduce_experts(V, S, ORDER, OUT, H: tl.constexpr, TOPK: tl.constexpr,
+                        BLOCK: tl.constexpr):
+        token = tl.program_id(0)
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        # Match reference ascending-expert accumulation, including the
+        # original output dtype's rounding after every weighted addition.
+        acc = tl.full((BLOCK,), 0, tl.float32)
+        for j in tl.static_range(TOPK):
+            slot = tl.load(ORDER + token * TOPK + j).to(tl.int32)
+            value = tl.load(V + (token * TOPK + slot) * H + col,
+                            col < H, 0.0).to(tl.float32)
+            score = tl.load(S + token * TOPK + slot).to(tl.float32)
+            weighted = (value * score).to(OUT.dtype.element_ty).to(tl.float32)
+            acc = (acc + weighted).to(OUT.dtype.element_ty).to(tl.float32)
+        tl.store(OUT + token * H + col, acc, col < H)
+
+
+def reduce_experts(values, ids, scores, dtype, fused=True):
+    order = ids.argsort(dim=-1, stable=True).contiguous()
+    n, topk = ids.shape
+    h = values.shape[-1]
+    if (fused and triton is not None and values.is_cuda
+            and values.dtype == dtype and dtype in (torch.bfloat16, torch.float16)
+            and scores.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and 1 <= topk <= 16):
+        output = torch.empty((n,h), device=values.device, dtype=dtype)
+        _reduce_experts[(n,triton.cdiv(h,256))](
+            values.contiguous(), scores.contiguous(), order, output,
+            h, topk, 256, num_warps=4, enable_fp_fusion=False)
+        return output
+    values = (values.reshape(n,topk,h) * scores.unsqueeze(-1)).to(dtype)
+    values = values.gather(1, order.unsqueeze(-1).expand_as(values))
+    out = torch.zeros((n,h),device=values.device,dtype=dtype)
+    for j in range(topk):
+        out.add_(values[:,j])
+    return out
+
+
 def grouped_decode(gate, down, x, ids, scores, activation):
     # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
     plan = make_plan(ids, len(gate.route)) if x.shape[0] > 8 else None
@@ -381,11 +422,18 @@ def grouped_decode(gate, down, x, ids, scores, activation):
     g, u = gate_up.chunk(2, dim=-1)
     values = projection(down, activation(g) * u, ids, False, plan)
     # Match ascending expert accumulation (BF16 contribution rounding).
-    order = ids.argsort(dim=-1, stable=True)
-    values = values.reshape(*ids.shape, -1)
-    values = (values * scores.unsqueeze(-1)).to(x.dtype)
-    values = values.gather(1, order.unsqueeze(-1).expand_as(values))
-    out = torch.zeros_like(x)
-    for j in range(ids.shape[-1]):
-        out.add_(values[:, j])
-    return out
+    fused = not getattr(down, "_qwen4_reduce_failed", False)
+    try:
+        out = reduce_experts(values, ids, scores, x.dtype, fused=fused)
+        if fused and not getattr(down, "_qwen4_reduce_checked", False):
+            expected = reduce_experts(values, ids, scores, x.dtype, fused=False)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+            down._qwen4_reduce_checked = True
+        return out
+    except Exception as exc:
+        from .kernel_errors import fatal_cuda_error
+        if fatal_cuda_error(exc):
+            raise
+        down._qwen4_reduce_failed = True
+        LOG.warning("Qwen4 fused expert reduction unavailable; using native reduction: %s", exc)
+        return reduce_experts(values, ids, scores, x.dtype, fused=False)
