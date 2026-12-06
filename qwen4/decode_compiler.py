@@ -117,7 +117,7 @@ def admitted_group_size(requested, available_bytes):
 
 
 class Segment:
-    def __init__(self, layer, x, kind, tensors, roots=None):
+    def __init__(self, layer, x, kind, tensors, roots=None, inputs=()):
         # The proxy owns only compiler metadata. Use the real decoder unit as
         # the queue root; its _v_block describes all managed weight addresses.
         self.proxy = torch.nn.Module()
@@ -129,6 +129,8 @@ class Segment:
         self.x = torch.empty_like(x)
         self.y = torch.empty_like(x)
         self.state_id = tensor_identity(tensors)
+        self.inputs = tuple(torch.empty_like(t) for t in inputs)
+        self.input_specs = tuple((tuple(t.shape),t.dtype,t.device) for t in inputs)
         self.disabled = False
         self.verified = False
         self.validation_passes = 0
@@ -144,6 +146,7 @@ class DecodeCompiler:
         self.device = device
         self.mode = runtime.decode_engine
         self.group_size = getattr(runtime,"decode_graph_group_size",1) if self.mode=="graph" else 1
+        self.qsa_enabled = False
         self.groups = {}
         self.completed = {}
         self.forward_methods = {}
@@ -238,11 +241,56 @@ class DecodeCompiler:
                     if states:
                         return self.run(mod, hidden_states, "recurrent",
                             lambda x:_original(x,*args,**kwargs), states)
+                if (self.active and not self.inside and self.qsa_enabled
+                        and mod.layer_type=="indexed_attention" and getattr(mod,"ple",None) is None
+                        and not args and kwargs.get("conv_mask") is None):
+                    result=self.try_qsa(mod,_index,hidden_states,kwargs,_original)
+                    if result is not None:
+                        return result
                 return _original(hidden_states,*args,**kwargs)
             layer.forward = MethodType(wrapped,layer)
         LOG.info("Qwen4 compiler: %s, recurrent group limit=%d groups=%s",
                  self.mode,self.group_size,list(self.groups.values()))
         return self
+
+    def prepare_qsa(self,cache,capacity):
+        if (not self.enabled or self.mode!="graph"
+                or not getattr(self.runtime,"decode_qsa_graph",False)
+                or self.runtime.qsa_attention!="sdpa"):
+            return
+        if self.mm.get_free_memory(self.device)<(768<<20):
+            LOG.info("Qwen4 static QSA skipped: insufficient available VRAM")
+            return
+        from .static_qsa import promote_qsa_cache
+        self.qsa_enabled=bool(promote_qsa_cache(cache,self.runtime.config,capacity))
+        if not self.qsa_enabled:
+            LOG.info("Qwen4 static QSA unavailable for current cache layout")
+
+    def try_qsa(self,layer,index,x,kwargs,original):
+        from .static_qsa import static_qsa_tensors
+        cfg=self.runtime.transformer.config
+        if any(kwargs.get(k,False) or getattr(cfg,k,False)
+               for k in ("output_attentions","output_hidden_states","output_router_logits")):
+            return None
+        if layer.training or layer._forward_hooks or layer._forward_pre_hooks or layer._backward_hooks:
+            return None
+        cache=kwargs.get("cache")
+        if cache is None or cache.is_recording_past(index):
+            return None
+        states=static_qsa_tensors(cache.layers[index])
+        rope=kwargs.get("position_embeddings")
+        mask=kwargs.get("attention_mask")
+        if (not states or not isinstance(rope,(tuple,list)) or len(rope)!=2
+                or not torch.is_tensor(mask) or mask.ndim!=2
+                or mask.shape[-1]!=cache.layers[index].max_cache_len+1
+                or not all(torch.is_tensor(t) and t.device==x.device for t in (*rope,mask))):
+            return None
+        if not self._eligible(layer,x):
+            return None
+        def core(value,cos,sin,counts):
+            options={**kwargs,"position_embeddings":(cos,sin),"attention_mask":counts}
+            return original(value,**options)
+        return self.run(layer,x,"qsa",core,states,already_eligible=True,inputs=(*rope,mask))
 
     def try_group(self, indices, x, kwargs):
         # Output-recording hooks require every individual layer result.
@@ -346,22 +394,25 @@ class DecodeCompiler:
         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
         seg.disabled=True
 
-    def run(self, layer, x, kind, fn, states=(), roots=None, already_eligible=False):
+    def run(self, layer, x, kind, fn, states=(), roots=None, already_eligible=False, inputs=()):
         if not already_eligible and not self._eligible(layer,x):
-            return fn(x)
+            return fn(x,*inputs)
         key=(id(layer),kind)
         seg=self.segments.get(key)
         if seg is None:
             # Recorder is paused between segments; these buffers must outlive
             # every recorded allocation scope and every replay.
-            seg=self.segments[key]=Segment(layer,x,kind,states,roots)
+            seg=self.segments[key]=Segment(layer,x,kind,states,roots,inputs)
         roots=tuple(roots) if roots is not None else (layer,)
         if (seg.disabled or seg.state_id!=tensor_identity(states)
                 or seg.x.shape!=x.shape or seg.x.dtype!=x.dtype
                 or seg.roots!=roots
-                or seg.block_ids!=tuple(root._v_block for root in roots)):
-            return fn(x)
+                or seg.block_ids!=tuple(root._v_block for root in roots)
+                or seg.input_specs!=tuple((tuple(t.shape),t.dtype,t.device) for t in inputs)):
+            return fn(x,*inputs)
         seg.x.copy_(x)
+        for target,value in zip(seg.inputs,inputs):
+            target.copy_(value)
         old_graph=getattr(seg.proxy,"_comfy_graph",None)
         # Verify capture and its first replay on a different token. A
         # successful capture alone does not prove that changing inputs work.
@@ -372,7 +423,7 @@ class DecodeCompiler:
             # escapes into the next segment.
             self.inside=True
             try:
-                seg.y.copy_(fn(seg.x))
+                seg.y.copy_(fn(seg.x,*seg.inputs))
             finally:
                 self.inside=False
         # Same native queue contract used by ComfyUI's llama encoder.
@@ -415,7 +466,7 @@ class DecodeCompiler:
             restore_state(states,before)
             self.inside=True
             try:
-                expected=fn(x)
+                expected=fn(x,*inputs)
             finally:
                 self.inside=False
             try:
@@ -512,7 +563,7 @@ class DecodeCompiler:
                     finally:
                         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
                 counts={}
-                for kind in ("recurrent","recurrent_group","mlp_tail"):
+                for kind in ("recurrent","recurrent_group","qsa","mlp_tail"):
                     items=[s for s in self.segments.values() if s.kind==kind]
                     counts[kind]={"segments":len(items),"verified":sum(s.verified for s in items),
                                   "captures":sum(s.captures for s in items),
