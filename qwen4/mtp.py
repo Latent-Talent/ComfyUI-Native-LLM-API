@@ -62,7 +62,7 @@ class MTPSource:
         self.path, self.config, self.refs, self.dtype = path, config, refs, dtype
 
     def build(self, device, dynamic=False, page_size=None, execution="auto", attention="eager", layer_prefetch=False, hyper_fusion=False):
-        from safetensors import safe_open
+        from .checkpoint_reader import checkpoint_reader
         import comfy.ops
         from .bundle import read_manifest
         from .runtime import WeightReader, RoutedExperts
@@ -77,7 +77,7 @@ class MTPSource:
         cfg.num_mtp_layers = None
         cfg.mtp_layer_types = None
         cfg._attn_implementation = "eager" if attention == "sparse" else attention
-        with safe_open(str(self.path), framework="pt", device="cpu") as reader:
+        with checkpoint_reader(self.path,dynamic=dynamic) as reader:
             keys = [k for k in reader.keys() if k.startswith("mtp.")]
             if not keys:
                 raise ValueError("Checkpoint has no embedded Qwen4 MTP weights")
