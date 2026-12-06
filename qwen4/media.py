@@ -96,7 +96,7 @@ def prepare_media(processor, config, text, kwargs, return_word_ids=False):
     rendered = processor.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True,
         enable_thinking=bool(kwargs.get("thinking")),
-        reasoning_effort="high" if kwargs.get("thinking") else "none")
+        reasoning_effort="high" if kwargs.get("thinking") else "off")
     # Input images are already decoded. ComfyUI video sockets supply frames
     # at an assumed 24 FPS; use upstream sampling and timestamp generation.
     options = {"text": [rendered], "return_tensors": "pt",
