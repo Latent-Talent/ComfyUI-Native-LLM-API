@@ -140,8 +140,16 @@ def _tune_decode(launch, output, key):
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
             times[tile] = _graph_kernel_ms(lambda: launch(tile),output.device)
         except Exception as exc:
-            if fatal_cuda_error(exc) or tile == _DECODE_BASE_TILE:
+            if fatal_cuda_error(exc):
                 raise
+            if tile == _DECODE_BASE_TILE:
+                # A microbenchmark incompatibility is not a kernel failure.
+                # Keep the verified DP4A baseline instead of selecting the
+                # much slower scalar grouped fallback.
+                _DECODE_TILES[key]=_DECODE_BASE_TILE
+                LOG.info("Qwen4 DP4A graph tuning unavailable; retaining baseline: %s",
+                         str(exc).splitlines()[0])
+                return _DECODE_BASE_TILE
             LOG.info("Qwen4 decode tile %s rejected: %s", tile,
                      str(exc).splitlines()[0])
     best = select_tile(times, baseline=_DECODE_BASE_TILE)
@@ -643,7 +651,15 @@ def quantize_decode_activation(x):
         return staged(x,256)
     capturing=torch.cuda.is_current_stream_capturing()
     if decision is True:
-        return fast(x,256)
+        try:
+            return fast(x,256)
+        except Exception as exc:
+            from .kernel_errors import fatal_cuda_error
+            if fatal_cuda_error(exc) or capturing:
+                raise
+            _DECODE_QUANTIZERS[key]=False
+            LOG.warning("Qwen4 fused decode quantizer unavailable; retaining staged path: %s",exc)
+            return staged(x,256)
     if capturing:
         return staged(x,256)
     expected=staged(x,256)
