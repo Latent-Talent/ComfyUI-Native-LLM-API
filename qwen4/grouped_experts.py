@@ -6,6 +6,7 @@ CUDA banks are eligible; reference native expert_linear remains
 the fallback. A per-bank numerical check is performed before first use.
 """
 import logging
+from functools import lru_cache
 import torch
 
 LOG = logging.getLogger("native_llm_api.qwen4.grouped")
@@ -23,6 +24,28 @@ def relative_scale_storage(scale):
     if scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
         raise ValueError(f"Unsupported grouped relative scale dtype: {scale.dtype}")
     return scale, False
+
+
+@lru_cache(maxsize=128)
+def _host_decode_lut(codebook):
+    """Exactly the INT8 grid used by Kitchen's packed MMA backend."""
+    scales = torch.arange(256, dtype=torch.int32).to(torch.uint8).view(torch.float8_e4m3fn).float()
+    levels = torch.tensor(codebook, dtype=torch.float32)
+    return (scales[:, None] * levels[None, :]).round().clamp(-127, 127).to(torch.int8).contiguous()
+
+
+def decode_lut(bank, codebook, device):
+    # No references to VBAR storage survive the cast. A few KiB of immutable
+    # derived data per bank, created once for a frozen checkpoint, is safe.
+    key = str(device)
+    cache = getattr(bank, "_qwen4_decode_tables", None)
+    if cache is None:
+        cache = bank._qwen4_decode_tables = {}
+    if key not in cache:
+        original = getattr(getattr(getattr(bank, "weight", None), "_params", None), "codebook", None)
+        source = original if original is not None and original.device.type == "cpu" else codebook
+        cache[key] = _host_decode_lut(tuple(source.detach().float().cpu().tolist())).to(device)
+    return cache[key]
 
 
 if triton is not None:
@@ -51,6 +74,68 @@ if triton is not None:
         i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         value = _load_relative_scale(SRC + i, i < N, True)
         tl.store(DST + i, value, i < N)
+
+    @triton.jit
+    def _grid_value(SR, CB, CODE, MASK, BITS: tl.constexpr, FP8: tl.constexpr):
+        if FP8:
+            scale_byte = tl.load(SR, MASK, 0).to(tl.int32)
+            return tl.load(CB + scale_byte * (1 << BITS) + CODE, MASK, 0).to(tl.int32)
+        else:
+            rel = tl.load(SR, MASK, 0.0).to(tl.float32)
+            level = tl.load(CB + CODE).to(tl.float32)
+            return tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int32)
+
+    @triton.jit
+    def _grouped_dp4a(X4, XS, W, SR, SC, LUT, ROUTE, IDS, OUT,
+                      K: tl.constexpr, N: tl.constexpr, ROW_BYTES: tl.constexpr,
+                      BITS: tl.constexpr, GROUP: tl.constexpr, TOPK: tl.constexpr,
+                      FIRST: tl.constexpr, BN: tl.constexpr, BK4: tl.constexpr):
+        a = tl.program_id(0)
+        rows = tl.program_id(1) * BN + tl.arange(0, BN)
+        e = tl.load(IDS + a).to(tl.int32)
+        group = tl.load(ROUTE + 2 * e)
+        local = tl.load(ROUTE + 2 * e + 1)
+        if group == GROUP:
+            r = local * N + rows
+            kr = tl.arange(0, BK4)
+            acc = tl.full((BN, BK4), 0, tl.int32)
+            src = a // TOPK if FIRST else a
+            for step in range(tl.cdiv(K // 4, BK4)):
+                c = step * BK4 + kr
+                mask = (rows[:, None] < N) & (c[None, :] < K // 4)
+                base = r[:, None] * ROW_BYTES
+                scale = tl.load(SR + r[:, None] * (K // 16) + c[None, :] // 4,
+                                mask, 0).to(tl.int32) * (1 << BITS)
+                if BITS == 3:
+                    lo = tl.load(W + base + c[None, :], mask, 0).to(tl.int32)
+                    hi = tl.load(W + base + K // 4 + c[None, :] // 2,
+                                 mask, 0).to(tl.int32)
+                    hi = (hi >> ((c[None, :] % 2) * 4)) & 15
+                    c0 = (lo & 3) | ((hi & 1) << 2)
+                    c1 = ((lo >> 2) & 3) | ((hi & 2) << 1)
+                    c2 = ((lo >> 4) & 3) | (hi & 4)
+                    c3 = ((lo >> 6) & 3) | ((hi & 8) >> 1)
+                else:
+                    lo = tl.load(W + base + c[None, :] * 2, mask, 0).to(tl.int32)
+                    hi = tl.load(W + base + c[None, :] * 2 + 1, mask, 0).to(tl.int32)
+                    c0 = lo & 15
+                    c1 = (lo >> 4) & 15
+                    c2 = hi & 15
+                    c3 = (hi >> 4) & 15
+                w0 = tl.load(LUT + scale + c0, mask, 0).to(tl.int32) & 255
+                w1 = tl.load(LUT + scale + c1, mask, 0).to(tl.int32) & 255
+                w2 = tl.load(LUT + scale + c2, mask, 0).to(tl.int32) & 255
+                w3 = tl.load(LUT + scale + c3, mask, 0).to(tl.int32) & 255
+                wp = w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
+                xp = tl.load(X4 + src * (K // 4) + c, c < K // 4, 0)
+                acc = tl.inline_asm_elementwise(
+                    "dp4a.s32.s32 $0, $1, $2, $3;",
+                    constraints="=r,r,r,r", args=[wp, xp[None, :], acc],
+                    dtype=tl.int32, is_pure=True, pack=1)
+            total = tl.sum(acc, 1).to(tl.float32)
+            channel = tl.load(SC + r, rows < N, 0.0).to(tl.float32)
+            scale_x = tl.load(XS + src).to(tl.float32)
+            tl.store(OUT + a * N + rows, total * scale_x * channel, rows < N)
 
     @triton.jit
     def _grouped_gemv(X, XS, W, SR, SC, CB, ROUTE, IDS, OUT,
@@ -82,11 +167,9 @@ if triton is not None:
                     else:
                         byte = tl.load(W + base + c[None, :] // 2, mask, 0).to(tl.int32)
                         code = (byte >> (4 * (c[None, :] % 2))) & 15
-                    rel = _load_relative_scale(
+                    qw = _grid_value(
                         SR + r[:, None] * (K // GROUP_SIZE) + c[None, :] // GROUP_SIZE,
-                        mask, REL_FP8)
-                    level = tl.load(CB + code).to(tl.float32)
-                    qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int32)
+                        CB, code, mask, BITS, REL_FP8)
                 qx = tl.load(X + src * K + c, c < K, 0).to(tl.int32)
                 acc += qw * qx[None, :]
             total = tl.sum(acc, 1).to(tl.float32)
@@ -136,11 +219,9 @@ if triton is not None:
                         else:
                             byte = tl.load(W + base + c[:, None] // 2, mask, 0).to(tl.int32)
                             code = (byte >> (4 * (c[:, None] % 2))) & 15
-                        rel = _load_relative_scale(
+                        qw = _grid_value(
                             SR + r[None, :] * (K // GROUP_SIZE) + c[:, None] // GROUP_SIZE,
-                            mask, REL_FP8)
-                        level = tl.load(CB + code).to(tl.float32)
-                        qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int8)
+                            CB, code, mask, BITS, REL_FP8).to(tl.int8)
                     acc = tl.dot(x, qw, acc)
                 sc = tl.load(SC + r, rows < N, 0).to(tl.float32)
                 xs = tl.load(XS + src, valid, 0).to(tl.float32)
@@ -222,6 +303,8 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
         rel, rel_fp8 = relative_scale_storage(rel)
     else:
         rel_fp8 = False
+    if rel_fp8:
+        cb = decode_lut(bank, cb, xq.device)
     if plan is not None:
         order, offsets, starts, tile_expert = plan
         _grouped_gemm[(tile_expert.numel(), triton.cdiv(n, 32))](
@@ -231,6 +314,20 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
             BITS=bits, REL_FP8=rel_fp8, GROUP=group, TOPK=topk, FIRST=first, E=route.shape[0],
             BM=16, BN=32, BK=64, num_warps=4)
         return
+    if rel_fp8 and xq.is_contiguous() and not getattr(bank, "_qwen4_dp4a_failed", False):
+        try:
+            _grouped_dp4a[(ids.numel(), triton.cdiv(n, 8))](
+                xq.view(torch.int32), xs, weight._qdata, rel, channel, cb,
+                route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
+                BITS=bits, GROUP=group, TOPK=topk, FIRST=first, BN=8,
+                BK4=64, num_warps=4)
+            return
+        except Exception as exc:
+            from .kernel_errors import fatal_cuda_error
+            if fatal_cuda_error(exc):
+                raise
+            bank._qwen4_dp4a_failed = True
+            LOG.warning("Qwen4 packed DP4A unavailable; using scalar grouped GEMV: %s", exc)
     _grouped_gemv[(ids.numel(), triton.cdiv(n, 4))](
         xq, xs, weight._qdata, rel, channel, cb,
         route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
