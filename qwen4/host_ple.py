@@ -85,7 +85,7 @@ class HostPLE:
                                      m.heads_per_ngram, len(ids))
             rows.append(table.lookup(indices, "cpu", m.ngram_embedding.dtype).flatten(-2))
         # One contiguous H2D upload, no per-layer blocking index transfers.
-        host = torch.cat(rows, dim=-1)
+        host = torch.cat([row.reshape(-1) for row in rows])
         timing["host_ms"] = (perf_counter()-started)*1000
         timing["bytes"] = host.nbytes
         upload_started = perf_counter()
@@ -94,12 +94,10 @@ class HostPLE:
             host = host.pin_memory()
         packed = host.to(device=device, non_blocking=True)
         timing["enqueue_ms"] = (perf_counter()-upload_started)*1000
-        parts = packed.split([x.shape[-1] for x in rows], dim=-1)
+        parts = packed.split([x.numel() for x in rows])
         try:
-            for (m,_,_), part in zip(self.entries, parts):
-                # A contiguous per-layer view is not necessary for linear input;
-                # explicitly preserve the original flattened token geometry.
-                m._qwen4_prepared = (cache, (1,len(ids)), part.contiguous(), not previous)
+            for (m,_,_), part, original in zip(self.entries, parts, rows):
+                m._qwen4_prepared = (cache, (1,len(ids)), part.view(original.shape), not previous)
             yield timing
         finally:
             for m,_,_ in self.entries:
