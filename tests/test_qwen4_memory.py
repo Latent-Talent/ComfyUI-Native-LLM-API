@@ -62,6 +62,55 @@ class LookupTests(unittest.TestCase):
         torch.testing.assert_close(table.lookup(ids, "cpu", torch.float32),
                                    torch.tensor([[7.,8.], [1.,2.], [5.,6.], [3.,4.], [7.,8.]]))
 
+    def test_sorted_deduplicated_sharded_reads_and_cache_eviction(self):
+        from unittest.mock import patch
+        a=CPUEmbeddingTable(torch.arange(24,dtype=torch.int8).reshape(6,4),
+                            torch.arange(1,7,dtype=torch.float32)[:,None])
+        b=CPUEmbeddingTable(torch.arange(24,48,dtype=torch.float32).reshape(6,4).bfloat16())
+        expected=torch.cat((a.weight.float()*a.scale,b.weight.float()))
+        table=ShardedCPUEmbedding([a,b],cache_rows=4)
+        for dtype in (torch.float32,torch.bfloat16,torch.float16):
+            with patch.object(a,"gather_sorted",wraps=a.gather_sorted) as ga, \
+                 patch.object(b,"gather_sorted",wraps=b.gather_sorted) as gb:
+                ids=torch.tensor([[10,1,10],[7,1,2]])
+                result=table.lookup(ids,"cpu",dtype)
+                torch.testing.assert_close(result,expected.to(dtype)[ids],rtol=0,atol=0)
+                self.assertEqual(table.last_lookup,{"requested":6,"unique":4,"cache_hits":0,"backing_reads":4})
+                self.assertEqual(ga.call_args.args[0].tolist(),[1,2])
+                self.assertEqual(gb.call_args.args[0].tolist(),[1,4])
+                ga.reset_mock()
+                gb.reset_mock()
+                torch.testing.assert_close(table.lookup(ids.flip(0),"cpu",dtype),
+                                           expected.to(dtype)[ids.flip(0)],rtol=0,atol=0)
+                self.assertEqual(table.last_lookup["cache_hits"],4)
+                ga.assert_not_called()
+                gb.assert_not_called()
+                ids=torch.arange(12)
+                torch.testing.assert_close(table.lookup(ids,"cpu",dtype),expected.to(dtype),rtol=0,atol=0)
+                self.assertLessEqual(len(table._cache.entries),4)
+                for ids in (torch.tensor([11,5,1,7,11]),torch.tensor([1,7,1]),torch.tensor([],dtype=torch.long)):
+                    torch.testing.assert_close(table.lookup(ids,"cpu",dtype),
+                                               expected.to(dtype)[ids],rtol=0,atol=0)
+
+    def test_anonymous_ram_backing_and_budget(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from qwen4.host_memory import configure_host_embeddings,io_delta
+        table=CPUEmbeddingTable(torch.arange(12,dtype=torch.int8).reshape(3,4),torch.ones(3,1))
+        old=table.weight
+        model=SimpleNamespace(modules=lambda:[SimpleNamespace(table=ShardedCPUEmbedding([table]))])
+        with patch("qwen4.host_memory.available_bytes",return_value=0):
+            self.assertEqual(configure_host_embeddings(model,"auto",100),"mapped")
+            self.assertIs(table.weight,old)
+            with self.assertRaises(RuntimeError):
+                configure_host_embeddings(model,"ram",100)
+        with patch("qwen4.host_memory.available_bytes",return_value=1<<30):
+            self.assertEqual(configure_host_embeddings(model,"ram",100),"ram")
+        self.assertNotEqual(table.weight.data_ptr(),old.data_ptr())
+        torch.testing.assert_close(table.weight,old,rtol=0,atol=0)
+        self.assertEqual(io_delta({"major_faults":3,"read_bytes":8},{"major_faults":7,"read_bytes":24}),
+                         {"major_faults":4,"read_bytes":16})
+
     def test_gpu_selected_rows_only(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA unavailable")
