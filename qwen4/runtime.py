@@ -1034,14 +1034,18 @@ def build_clip(path, arguments, force_full=False):
             result.__dict__.update(base.__dict__)
             # Core can rebuild a separate non-dynamic model for a delegated clone.
             result.cond_stage_model = result.patcher.model
+            if hasattr(self, "_qwen4_execution_options"):
+                result._qwen4_execution_options = dict(self._qwen4_execution_options)
             attach_host_accounting(result.patcher)
             return result
 
         def generate(self, tokens, *args, **kwargs):
             runtime = self.cond_stage_model
             # CLIP clones may share the same runtime/options; serialize generation.
-            with runtime.generation_lock:
-                from .loader_settings import override_mtp
+            from .loader_settings import override_mtp, scoped_execution_options
+            with runtime.generation_lock, scoped_execution_options(
+                    runtime, getattr(self, "_qwen4_execution_options", {}),
+                    dynamic=self.patcher.is_dynamic()):
                 args, kwargs = override_mtp(args, kwargs, runtime.mtp_override)
                 self._qwen4_max_length = kwargs.get("max_length", args[1] if len(args) > 1 else 256)
                 self._qwen4_speculative = kwargs.get("mtp", args[9] if len(args) > 9 else True) not in (False, None, "off") and not runtime.profile_decode
