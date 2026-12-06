@@ -421,7 +421,10 @@ class DecodeCompiler:
                     # Identity suffices after exact first-layer comparison.
                     for key,value in first_options.items():
                         assert kwargs.get(key) is value
-                assert not (set(kwargs)-set(options)-{"hidden_states"})
+                extra=set(kwargs)-set(options)-{"hidden_states"}
+                # Transformers may propagate explicit disabled output flags.
+                assert all(k in ("output_attentions","output_hidden_states","output_router_logits")
+                           and kwargs[k] in (None,False) for k in extra)
             except Exception as exc:
                 if fatal_cuda_error(exc):
                     raise
