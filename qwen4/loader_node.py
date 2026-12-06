@@ -49,6 +49,8 @@ class Qwen4CLIPLoader:
             "hyper_fusion": ("BOOLEAN", {"default": False, "tooltip": "Experimental fused HyperConnection mixing and reinjection. Keeps ComfyUI projections and checks numerical parity before use."}),
             "ple_batch_lookup": ("BOOLEAN", {"default": True, "tooltip": "Batch selected PLE embedding rows on CPU, upload once per ordinary forward. Disable to compare upstream per-layer lookup."}),
             "profile_prefill": ("BOOLEAN", {"default": False, "tooltip": "Synchronize and profile the first prefill chunk. Use only for diagnosis, not throughput benchmarking."}),
+            "prefill_shared_quant": ("BOOLEAN", {"default":False,"tooltip":"Experimental: share ConvRot INT8 activations across sibling projections, using native Kitchen CUTLASS GEMM and exact parity guards. Prefill only."}),
+            "prefill_deltanet": (["reference","fla"], {"default":"reference","tooltip":"Optional Flash Linear Attention chunk kernels for ordinary prefill. Requires installed fla-core. Checks output and recurrent-state parity; falls back when unavailable."}),
             "prefill_gemm": (["baseline","tuned"], {"default":"baseline","tooltip":"Tuned tests alternative packed INT8 Tensor Core tiles on actual routed prompt data and keeps only parity-checked improvements. First run includes tuning cost."}),
             "prefill_row_cache": (["normal","bypass"], {"default":"normal","tooltip":"Bypass the decoded PLE row cache during prefill only to measure fresh-row lookup. All transformer layers still execute, even in normal mode."}),
             "prefill_pipeline": ("BOOLEAN", {"default":False,"tooltip":"Experimental one-chunk CPU PLE lookahead for RAM-backed tables; overlaps host preparation with GPU prefill. Disabled while profiling."}),
@@ -73,13 +75,15 @@ class Qwen4CLIPLoader:
                   mtp_override, prefill_chunk_size, profile_decode, expert_execution="auto",
                   ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False,
                   ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="eager",
-                  prefill_gemm="baseline", prefill_row_cache="normal", prefill_pipeline=False):
+                  prefill_gemm="baseline", prefill_row_cache="normal", prefill_pipeline=False,
+                  prefill_shared_quant=False, prefill_deltanet="reference"):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
                                      mtp_override, prefill_chunk_size, profile_decode,
                                      expert_execution, ple_convolution, qsa_attention, layer_prefetch, hyper_fusion,
-                                     ple_batch_lookup, profile_prefill, host_embedding_mode, decode_engine, prefill_gemm, prefill_row_cache, prefill_pipeline)
+                                     ple_batch_lookup, profile_prefill, host_embedding_mode, decode_engine, prefill_gemm, prefill_row_cache, prefill_pipeline,
+                                     prefill_shared_quant, prefill_deltanet)
         path = checkpoint_path(folder_paths, clip_name)
         if "." in __package__:
             from ..shared_clip_cache import shared_clip_cache
