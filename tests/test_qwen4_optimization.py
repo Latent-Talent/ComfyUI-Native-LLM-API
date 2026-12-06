@@ -97,6 +97,42 @@ class OptimizationTests(unittest.TestCase):
                 w = torch.randn(8192,4,device="cuda",dtype=dtype)
                 torch.testing.assert_close(fused_conv(x,w,3), reference_conv(x,w,3),rtol=.02,atol=.01)
 
+    def test_fp8_relative_scale_storage(self):
+        from qwen4.grouped_experts import relative_scale_storage
+        source = torch.arange(256, dtype=torch.int32).to(torch.uint8).view(torch.float8_e4m3fn)
+        storage, is_fp8 = relative_scale_storage(source)
+        self.assertTrue(is_fp8)
+        self.assertEqual(storage.dtype, torch.uint8)
+        self.assertEqual(storage.data_ptr(), source.data_ptr())
+        self.assertEqual(storage.nbytes, source.nbytes)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            source = torch.ones(16, dtype=dtype)
+            storage, is_fp8 = relative_scale_storage(source)
+            self.assertFalse(is_fp8)
+            self.assertIs(storage, source)
+
+    def test_cuda_fp8_relative_scale_decode(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from qwen4.grouped_experts import triton, relative_scale_storage
+        if triton is None:
+            self.skipTest("Triton required")
+        from qwen4.grouped_experts import _decode_e4m3fn_test_kernel
+        # Exercise every E4M3FN byte (including subnormals, signed zeros,
+        # exponent-15 finite values, and NaNs), plus a masked tail.
+        raw = torch.arange(256, dtype=torch.int32, device="cuda").to(torch.uint8)
+        for n in (253, 256):
+            source = raw[:n].view(torch.float8_e4m3fn)
+            storage, is_fp8 = relative_scale_storage(source)
+            self.assertTrue(is_fp8)
+            result = torch.empty(n, device="cuda", dtype=torch.float32)
+            _decode_e4m3fn_test_kernel[(triton.cdiv(n, 128),)](
+                storage, result, n, 128)
+            torch.testing.assert_close(result, source.float(),
+                                       rtol=0, atol=0, equal_nan=True)
+            self.assertTrue(torch.signbit(result[0]) == torch.signbit(source.float()[0]))
+            self.assertTrue(torch.signbit(result[128]) == torch.signbit(source.float()[128]))
+
     def test_cuda_packed_expert_kernels(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")
@@ -120,7 +156,10 @@ class OptimizationTests(unittest.TestCase):
                 self.bias = None
                 q,p = AsymW4A8Int8Layout.quantize(
                     torch.randn(e*n,k,device="cuda",dtype=torch.bfloat16)*.03,
-                    group_size=16,convrot_groupsize=256,bits=bits)
+                    group_size=16,convrot_groupsize=256,bits=bits,
+                    scale_dtype=torch.float8_e4m3fn)
+                if p.scale.dtype != torch.float8_e4m3fn:
+                    raise AssertionError("Packed expert regression must exercise E4M3FN scales")
                 self.weight = SimpleNamespace(_qdata=q,_params=p)
             @contextmanager
             def _cast_bank(self,x):
