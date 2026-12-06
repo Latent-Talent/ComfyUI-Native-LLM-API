@@ -11,6 +11,7 @@ ordinary execution on the same input and, for recurrent layers, same state.
 """
 import inspect
 import logging
+import os
 import threading
 from collections import Counter
 from contextlib import contextmanager
@@ -106,12 +107,12 @@ def recurrent_groups(layers, limit):
     return groups
 
 
-def mixed_groups(layers, limit):
-    """Partition fixed-shape decoder units; at most one QSA per group.
+def mixed_groups(layers, limit, multi_qsa=False):
+    """Partition contiguous static-cache decoder units.
 
-    PLE is a hard boundary. The pinned upstream decoder passes the same
-    compression mask and rotary tensors to every layer, including recurrent
-    layers. All of those tensors become explicit graph inputs.
+    PLE remains a hard boundary. Larger spans can contain multiple indexed
+    layers only when requested; try_mixed verifies each one's static cache and
+    includes every state tensor in the existing capture/replay parity guard.
     """
     groups={}
     current=[]
@@ -128,7 +129,7 @@ def mixed_groups(layers, limit):
                 "linear_attention","indexed_attention"):
             flush()
             continue
-        if kind=="indexed_attention" and has_qsa:
+        if kind=="indexed_attention" and has_qsa and not multi_qsa:
             flush()
         current.append(i)
         has_qsa=has_qsa or kind=="indexed_attention"
@@ -136,6 +137,16 @@ def mixed_groups(layers, limit):
             flush()
     flush()
     return groups
+
+
+def decode_span(configured):
+    """Expand the maximum-span setting, not explicit small-group choices."""
+    if configured < 4:
+        return configured
+    try:
+        return max(configured,min(16,int(os.environ.get("QWEN4_DECODE_GRAPH_SPAN","8"))))
+    except ValueError:
+        return configured
 
 
 def admitted_group_size(requested, available_bytes):
@@ -177,7 +188,11 @@ class DecodeCompiler:
         self.runtime = runtime
         self.device = device
         self.mode = runtime.decode_engine
-        self.group_size = getattr(runtime,"decode_graph_group_size",1) if self.mode=="graph" else 1
+        configured = getattr(runtime,"decode_graph_group_size",1)
+        self.group_size = decode_span(configured) if self.mode=="graph" else 1
+        self.direct_calls = 0
+        self.direct_skipped = 0
+        self.direct_enabled = os.environ.get("QWEN4_DIRECT_DECODE","auto").lower() not in ("0","off","false")
         self.qsa_enabled = False
         self.attention_originals=[]
         self.attention_selector=None
@@ -317,7 +332,7 @@ class DecodeCompiler:
         self.groups=recurrent_groups(layers,limit)
         self.mixed={}
         if self.qsa_enabled:
-            plan=mixed_groups(layers,limit)
+            plan=mixed_groups(layers,limit,multi_qsa=limit>4)
             self.mixed={i:ids for i,ids in plan.items()
                         if any(layers[j].layer_type=="indexed_attention" for j in ids)}
             # Use the same partition for recurrent groups; never overlap a
@@ -325,6 +340,58 @@ class DecodeCompiler:
             self.groups={i:ids for i,ids in plan.items() if i not in self.mixed}
             LOG.info("Qwen4 compiler mixed groups: %s recurrent-only=%s",
                      list(self.mixed.values()),list(self.groups.values()))
+
+    def direct_forward(self, ids, positions, cache, embeddings=None):
+        """Single-token executor using native decoder units directly.
+
+        Return None only before any state mutation. Prefill, MTP, hooks,
+        unsupported model contracts and noncompiled execution stay on the
+        reference path. Once started, never retry a partially executed token.
+        """
+        model=self.runtime.transformer
+        cfg=model.config
+        if (not self.direct_enabled or not self.active or not self.qsa_enabled
+                or model.training or ids.shape!=(1,1) or positions.shape!=(3,1,1)
+                or cache is None or model._forward_hooks or model._forward_pre_hooks
+                or model._backward_hooks or any(getattr(cfg,k,False) for k in
+                    ("output_attentions","output_hidden_states","output_router_logits"))
+                or any(layer._forward_hooks or layer._forward_pre_hooks or layer._backward_hooks
+                       for layer in model.layers)):
+            return None
+        if (type(model).__name__!="Qwen4MoeTextModel"
+                or type(model).__module__!="transformers.models.qwen4_moe.modeling_qwen4_moe"):
+            return None
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+            create_compression_mask, create_recurrent_attention_mask)
+        x=model.embed_tokens(ids) if embeddings is None else embeddings
+        mask_args=dict(config=cfg,inputs_embeds=x,attention_mask=None,cache=cache)
+        counts=create_compression_mask(**mask_args)
+        conv=create_recurrent_attention_mask(**mask_args)
+        ple_ids=ids
+        if cfg.ple_layer_ids and conv is not None:
+            eos=cfg.eos_token_id[0] if isinstance(cfg.eos_token_id,list) else cfg.eos_token_id
+            ple_ids=torch.where(conv.bool(),ids,eos)
+        rope=model.rotary_emb(x,positions)
+        hidden=x.repeat(1,1,cfg.hc_count)
+        options=dict(position_embeddings=rope,attention_mask=counts,
+                     conv_mask=conv,cache=cache,ple_input_ids=ple_ids)
+        # Call the leader once. Its native graph already executed every root
+        # in the span; consume the completion markers without invoking the
+        # remaining Python wrappers. Fall back to ordinary layer calls when
+        # the compiler declines a span due to residency or dynamic state.
+        layers=model.layers
+        index=0
+        while index<cfg.num_hidden_layers:
+            hidden=layers[index](hidden,**options)
+            index+=1
+            while index in self.completed:
+                result,owner=self.completed.pop(index)
+                if hidden is not result or cache is not owner:
+                    raise RuntimeError("Qwen4 direct graph layer order changed")
+                self.direct_skipped+=1
+                index+=1
+        self.direct_calls+=1
+        return model.hyper_connection_mixer(hidden)
 
     def try_qsa(self,layer,index,x,kwargs,original):
         from .static_qsa import static_qsa_tensors
@@ -682,8 +749,8 @@ class DecodeCompiler:
                                   "replays":sum(s.replays for s in items),
                                   "disabled":sum(s.disabled for s in items),
                                   "layers":sum(len(s.roots) for s in items)}
-                LOG.info("Qwen4 compiler complete: mode=%s steps=%d %s skipped=%s",
-                         self.mode,self.steps,counts,dict(self.skips))
+                LOG.info("Qwen4 compiler complete: mode=%s steps=%d %s skipped=%s direct_tokens=%d bypassed_wrappers=%d",
+                         self.mode,self.steps,counts,dict(self.skips),self.direct_calls,self.direct_skipped)
         finally:
             if getattr(self,"attention_originals",None):
                 from .indexed_decode import restore_static_attention
