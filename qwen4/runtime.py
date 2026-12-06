@@ -665,6 +665,7 @@ class Qwen4TextEncoder(nn.Module):
         self.ple_batch_lookup = settings.get("ple_batch_lookup", True)
         self.profile_prefill = settings.get("profile_prefill", False)
         self.decode_engine = settings.get("decode_engine", "eager")
+        self.decode_graph_group_size = settings.get("decode_graph_group_size", 1)
         self.prefill_gemm = settings.get("prefill_gemm", "baseline")
         self.prefill_row_cache = settings.get("prefill_row_cache", "normal")
         self.prefill_pipeline = settings.get("prefill_pipeline", False)
