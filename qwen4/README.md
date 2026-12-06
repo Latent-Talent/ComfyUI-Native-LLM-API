@@ -763,3 +763,18 @@ The CUDA-only kernel parity/replay test can be run from the ComfyUI venv
 with `python -m unittest discover -s tests -p test_qwen4_indexed_decode.py -v`
 while in the extension directory. CPU CI does not validate CUDA execution
 or establish a throughput gain.
+
+
+### Fused DeltaNet decode
+
+The dedicated loader now defaults to `decode_deltanet=fla`. Single-token
+ordinary recurrence uses FLA's fused recurrent gated delta rule instead
+of the fragmented reference PyTorch recurrence. Projections, causal
+convolution, gates, cache updates and output normalization are unchanged.
+Each layer checks both output and FP32 recurrent-state parity independently
+from the prefill checks; failed or unavailable kernels retain the
+reference path. The first ordinary decode steps perform validation before
+native graph capture. Packed/masked inputs and MTP rollback remain on
+the reference implementation. Set `decode_deltanet=reference` for a
+controlled comparison. Look for `Qwen4 decode DeltaNet` in request
+completion; Python dispatch counters do not include graph replays.
