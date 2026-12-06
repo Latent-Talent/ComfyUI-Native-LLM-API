@@ -106,6 +106,16 @@ def recurrent_groups(layers, limit):
     return groups
 
 
+def admitted_group_size(requested, available_bytes):
+    """Conservative per-request headroom heuristic, not a VRAM guarantee.
+
+    Native VBAR still controls actual pinning/eviction. Do not reserve
+    or consume spare VRAM just to make the usage meter read higher.
+    """
+    extra_per_layer=512<<20
+    return max(1,min(requested,1+max(0,int(available_bytes))//extra_per_layer))
+
+
 class Segment:
     def __init__(self, layer, x, kind, tensors, roots=None):
         # The proxy owns only compiler metadata. Use the real decoder unit as
@@ -137,6 +147,8 @@ class DecodeCompiler:
         self.groups = {}
         self.completed = {}
         self.forward_methods = {}
+        self.module_walks = {}
+        self.admission_logged = False
         self.enabled = False
         self.active = False
         self.inside = False
@@ -281,7 +293,12 @@ class DecodeCompiler:
         for bank in (*routed.gate_up_proj.banks,*routed.down_proj.banks):
             if not getattr(bank,"_qwen4_grouped_checked",False):
                 return skip("expert_not_warmed")
-        mods = [m for m in layer.modules() if getattr(m,"_v",None) is not None]
+        # Model structure is fixed for this locked generation request;
+        # residency and patch guards are still checked on every invocation.
+        all_modules=self.module_walks.get(id(layer))
+        if all_modules is None:
+            all_modules=self.module_walks[id(layer)]=tuple(layer.modules())
+        mods = [m for m in all_modules if getattr(m,"_v",None) is not None]
         if not mods or len(mods)>64:
             return skip("vbar_module_count")
         # Patched/runtime-transformed weights, partial combined groups, or an
@@ -424,6 +441,19 @@ class DecodeCompiler:
         if not self.enabled or number<=2:
             yield
             return
+        if not self.admission_logged:
+            self.admission_logged=True
+            # Query once, outside capture, after prefill and ordinary warmup.
+            # Native free memory includes reclaimable allocator cache.
+            available=self.mm.get_free_memory(self.device)
+            raw_free,total=torch.cuda.mem_get_info(self.device)
+            limit=admitted_group_size(self.group_size,available)
+            if limit!=self.group_size:
+                self.groups=recurrent_groups(self.runtime.transformer.layers,limit)
+            LOG.info("Qwen4 compiler VRAM: total=%.2f GiB raw_free=%.2f GiB native_available=%.2f GiB torch_allocated=%.2f GiB torch_reserved=%.2f GiB group_limit=%d (requested=%d)",
+                     total/(1<<30),raw_free/(1<<30),available/(1<<30),
+                     torch.cuda.memory_allocated(self.device)/(1<<30),
+                     torch.cuda.memory_reserved(self.device)/(1<<30),limit,self.group_size)
         prior = self.get_allocation_context()
         # begin() may initialize a native recording; mark ownership first so
         # cleanup still runs if native initialization raises halfway through.
@@ -501,6 +531,7 @@ class DecodeCompiler:
             self.originals.clear()
             self.completed.clear()
             self.forward_methods.clear()
+            self.module_walks.clear()
             self.groups.clear()
             self.segments.clear()
             self._recorder=None
