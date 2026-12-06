@@ -665,6 +665,9 @@ class Qwen4TextEncoder(nn.Module):
         self.ple_batch_lookup = settings.get("ple_batch_lookup", True)
         self.profile_prefill = settings.get("profile_prefill", False)
         self.decode_engine = settings.get("decode_engine", "eager")
+        self.prefill_gemm = settings.get("prefill_gemm", "baseline")
+        self.prefill_row_cache = settings.get("prefill_row_cache", "normal")
+        self.prefill_pipeline = settings.get("prefill_pipeline", False)
         self.host_embedding_mode = settings.get("host_embedding_mode", "auto")
         if self.ple_batch_lookup:
             from .host_ple import HostPLE
@@ -736,12 +739,12 @@ class Qwen4TextEncoder(nn.Module):
             yield managed
 
     @contextmanager
-    def prepare_ple(self, ids, previous, cache, device):
+    def prepare_ple(self, ids, previous, cache, device, prepared=None):
         if self.host_ple is None:
             yield {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0,
-                   "requested": 0, "unique": 0, "cache_hits": 0, "backing_reads": 0, "io": {}}
+                   "requested": 0, "unique": 0, "cache_hits": 0, "backing_reads": 0, "io": {}, "host_wait_ms": 0.}
         else:
-            with self.host_ple.prepare(ids, previous, cache, device) as stats:
+            with self.host_ple.prepare(ids, previous, cache, device, prepared=prepared) as stats:
                 yield stats
 
     def encode_token_weights(self, tokens):
@@ -856,32 +859,52 @@ class Qwen4TextEncoder(nn.Module):
                 LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
             # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
             chunk_size = self.prefill_chunk_size
-            for start in range(0, len(history), chunk_size):
-                mm.throw_exception_if_processing_interrupted()
-                ids_chunk = history[start:start+chunk_size]
-                context_len = self.host_ple.context_len if self.host_ple is not None else 0
-                previous = history[max(0,start-context_len):start]
-                x = torch.tensor([ids_chunk], dtype=torch.long, device=device)
-                chunk_start = clock()
-                LOG.info("Qwen4 prefill chunk %d/%d: %d tokens; resident weights %.2f GiB",
-                         start // chunk_size + 1, math.ceil(len(history)/chunk_size),
-                         len(ids_chunk), patcher.loaded_size() / (1 << 30))
-                with self.prepare_ple(ids_chunk, previous, cache, device) as stats, ExitStack() as diagnostics:
-                    if self.profile_prefill and start == 0:
-                        diagnostics.enter_context(profile_decode_step(self, device, phase="prefill"))
-                    if embeds is None:
-                        out = self.transformer(input_ids=x, cache=cache, use_cache=True)
-                    else:
-                        out = self.transformer(inputs_embeds=embeds[:, start:start+chunk_size].to(device),
-                                               ple_input_ids=x, position_ids=pos[:, :, start:start+chunk_size],
-                                               cache=cache, use_cache=True)
-                    cache = out.cache
-                LOG.info("Qwen4 prefill chunk complete: %.3fs; PLE host %.1fms enqueue %.1fms selected %.2f MiB layers=%d; resident weights %.2f GiB",
-                         clock()-chunk_start, stats["host_ms"], stats["enqueue_ms"],
-                         stats["bytes"]/(1<<20), stats["layers_used"], patcher.loaded_size()/(1<<30))
-                LOG.info("Qwen4 PLE lookup: backing=%s requested=%d unique=%d cache_hits=%d backing_reads=%d process_io_delta=%s",
-                         self.host_embedding_mode, stats["requested"], stats["unique"],
-                         stats["cache_hits"], stats["backing_reads"], stats["io"])
+            from .memory import prefill_row_cache_mode
+            from .grouped_experts import prefill_gemm_mode
+            from .host_ple import PrefillPipeline
+            use_pipeline = (self.prefill_pipeline and self.host_embedding_mode=="ram"
+                            and device.type=="cuda" and not self.profile_prefill)
+            prefill_wait_ms=0.
+            prefill_reads=prefill_hits=0
+            LOG.info("Qwen4 prefill policy: gemm=%s row_cache=%s pipeline=%s",
+                     self.prefill_gemm,self.prefill_row_cache,use_pipeline)
+            with prefill_row_cache_mode(self.prefill_row_cache), prefill_gemm_mode(self.prefill_gemm), \
+                    PrefillPipeline(self.host_ple,history,chunk_size,use_pipeline) as pipeline:
+                for start in range(0, len(history), chunk_size):
+                    mm.throw_exception_if_processing_interrupted()
+                    ids_chunk = history[start:start+chunk_size]
+                    context_len = self.host_ple.context_len if self.host_ple is not None else 0
+                    previous = history[max(0,start-context_len):start]
+                    x = torch.tensor([ids_chunk], dtype=torch.long, device=device)
+                    chunk_start = clock()
+                    LOG.info("Qwen4 prefill chunk %d/%d: %d tokens; resident weights %.2f GiB",
+                             start // chunk_size + 1, math.ceil(len(history)/chunk_size),
+                             len(ids_chunk), patcher.loaded_size() / (1 << 30))
+                    prepared=pipeline.take(start)
+                    with self.prepare_ple(ids_chunk, previous, cache, device, prepared=prepared) as stats, ExitStack() as diagnostics:
+                        if self.profile_prefill and start == 0:
+                            diagnostics.enter_context(profile_decode_step(self, device, phase="prefill"))
+                        elif self.profile_prefill and start == chunk_size:
+                            from .decode_trace import trace_decode_step
+                            diagnostics.enter_context(trace_decode_step(device,phase="prefill"))
+                        if embeds is None:
+                            out = self.transformer(input_ids=x, cache=cache, use_cache=True)
+                        else:
+                            out = self.transformer(inputs_embeds=embeds[:, start:start+chunk_size].to(device),
+                                                   ple_input_ids=x, position_ids=pos[:, :, start:start+chunk_size],
+                                                   cache=cache, use_cache=True)
+                        cache = out.cache
+                    LOG.info("Qwen4 prefill chunk complete: %.3fs; PLE host %.1fms enqueue %.1fms selected %.2f MiB layers=%d; resident weights %.2f GiB",
+                             clock()-chunk_start, stats["host_ms"], stats["enqueue_ms"],
+                             stats["bytes"]/(1<<20), stats["layers_used"], patcher.loaded_size()/(1<<30))
+                    LOG.info("Qwen4 PLE lookup: backing=%s requested=%d unique=%d cache_hits=%d backing_reads=%d process_io_delta=%s host_wait=%.2fms",
+                             self.host_embedding_mode, stats["requested"], stats["unique"],
+                             stats["cache_hits"], stats["backing_reads"], stats["io"],stats["host_wait_ms"])
+                    prefill_wait_ms+=stats["host_wait_ms"]
+                    prefill_reads+=stats["backing_reads"]
+                    prefill_hits+=stats["cache_hits"]
+            LOG.info("Qwen4 prefill rows: hits=%d backing_reads=%d exposed_host_wait_ms=%.2f",
+                     prefill_hits,prefill_reads,prefill_wait_ms)
             del embeds, pos
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
