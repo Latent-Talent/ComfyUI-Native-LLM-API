@@ -31,7 +31,7 @@ class LoaderSettingsTests(unittest.TestCase):
             "decode_engine": "graph", "prefill_gemm": "tuned",
             "prefill_row_cache": "normal", "prefill_pipeline": True,
             "prefill_shared_quant": True, "prefill_deltanet": "fla",
-            "decode_graph_group_size": 4, "decode_qsa_graph": True,
+            "decode_graph_group_size": 4, "decode_qsa_graph": True, "decode_deltanet": "fla",
         }
         inputs = {**schema["required"], **schema["optional"]}
         self.assertEqual({k: inputs[k][1]["default"] for k in expected}, expected)
