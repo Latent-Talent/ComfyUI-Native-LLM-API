@@ -8,7 +8,7 @@ import logging
 import threading
 import weakref
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 
 LOG=logging.getLogger("native_llm_api.qwen4.host_memory")
 GIB=1<<30
@@ -55,6 +55,55 @@ def available_bytes():
     return available
 
 
+def request_native_host_ram(required, available, interrupt=lambda:None):
+    """Ask ComfyUI to meet an absolute available-RAM target.
+
+    Use native inactive-output eviction and pin eviction before copying
+    anonymous embeddings. Never count reported eviction bytes as available
+    RAM: references, cgroup limits and delayed decommit can prevent release.
+    Do not evict active node outputs or explicitly force active pins.
+    """
+    if available is None or available>=required:
+        return available
+    try:
+        import comfy.memory_management as memory
+        import comfy.model_management as mm
+    except ImportError:
+        return available
+    release=getattr(memory,"extra_ram_release",None)
+    free_pins=getattr(mm,"free_pins",None)
+    if not callable(release) and not callable(free_pins):
+        LOG.info("Qwen4 native RAM reclamation unavailable on installed ComfyUI")
+        return available
+    before=available
+    cached=0
+    pins=0
+    LOG.info("Qwen4 native RAM admission: target=%.2f GiB available=%.2f GiB shortfall=%.2f GiB",
+             required/GIB,before/GIB,(required-before)/GIB)
+    interrupt()
+    if callable(release):
+        # extra_ram_release expects absolute free bytes, not a shortfall.
+        cached=release(int(required),free_active=False) or 0
+        available=available_bytes()
+    interrupt()
+    if available is not None and available<required and callable(free_pins):
+        shortfall=int(required-available)
+        policy=getattr(mm,"should_free_pins_for_ram_pressure",None)
+        # Respect ComfyUI's high-RAM and platform pressure policy.
+        if not getattr(getattr(mm,"args",None),"high_ram",False) and (
+                not callable(policy) or policy(shortfall)):
+            pins=free_pins(shortfall,evict_active=False) or 0
+            available=available_bytes()
+            # Native execution also allows a brief decommit accounting delay.
+            if pins>(64<<20) and available is not None and available<required:
+                sleep(.05)
+                available=available_bytes()
+    LOG.info("Qwen4 native RAM admission result: cache_reported=%.2f GiB pins_reported=%.2f GiB available=%s target_met=%s",
+             cached/GIB,pins/GIB,"unknown" if available is None else "%.2f GiB"%(available/GIB),
+             available is not None and available>=required)
+    return available
+
+
 def embedding_tables(model):
     from .memory import CPUEmbeddingTable,ShardedCPUEmbedding
     seen=set()
@@ -79,13 +128,13 @@ def copy_to_ram(source,interrupt):
     return target
 
 
-def configure_host_embeddings(model,mode,reserve_bytes,interrupt=lambda:None,identity=None):
+def configure_host_embeddings(model,mode,reserve_bytes,interrupt=lambda:None,identity=None,reclaim=None):
     # Serialize copy/reuse so concurrent loaders cannot allocate duplicate RAM.
     with _RAM_LOCK:
-        return _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity)
+        return _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity,reclaim)
 
 
-def _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity):
+def _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity,reclaim):
     if mode not in ("auto","mapped","ram"):
         raise ValueError("Invalid host embedding backing mode")
     tables=list(embedding_tables(model))
@@ -103,6 +152,8 @@ def _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity):
         return "ram"
     available=available_bytes()
     required=total+max(0,int(reserve_bytes))
+    if available is not None and available<required and reclaim is not None:
+        available=reclaim(required,available,interrupt)
     if available is None or available<required:
         msg=("Qwen4 anonymous RAM backing requires %.2f GiB available (tables %.2f + "
              "reserved %.2f); available %s" %
