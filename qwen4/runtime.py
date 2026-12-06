@@ -957,13 +957,28 @@ class Qwen4TextEncoder(nn.Module):
             ple_decode_hits = ple_decode_reads = 0
             steady_started = None
             steady_tokens = 0
-            trace_token = min(64,max(1,max_length-1))
+            # Automatically obtain one actual GPU activity trace after graph
+            # warmup, once per runtime. The earlier phase intervals alone
+            # cannot distinguish idle gaps from expensive kernels.
+            auto_trace = (
+                device.type=="cuda" and max_length>=128 and not self.profile_decode
+                and not getattr(self,"_qwen4_auto_trace_done",False)
+                and os.environ.get("QWEN4_AUTO_DECODE_TRACE","auto").lower()
+                    not in ("0","off","false"))
+            trace_token = 80 if auto_trace else min(64,max(1,max_length-1))
+            # Exclude the trace and its synchronization from the steady-rate
+            # window. A later ordinary request uses the usual 16-token cutoff.
+            steady_cutoff = 96 if auto_trace else 16
             from .decode_timing import DecodeTiming
             timing = DecodeTiming(device,enabled=not self.profile_decode)
             for _ in range(max_length):
                 meter = timing.begin(len(generated)+1)
-                tracing = self.profile_decode and len(generated)+1==trace_token
+                tracing = (self.profile_decode or auto_trace) and len(generated)+1==trace_token
                 if tracing:
+                    if auto_trace:
+                        self._qwen4_auto_trace_done=True
+                        LOG.info("Qwen4 automatic steady CUDA trace: token=%d; steady throughput excludes first %d tokens",
+                                 trace_token,steady_cutoff)
                     from .decode_trace import trace_decode_step
                     trace = trace_decode_step(device,phase="steady_decode_full_token")
                     phase = torch.profiler.record_function
@@ -981,7 +996,7 @@ class Qwen4TextEncoder(nn.Module):
                     generated.append(nxt)
                     sampler.append(nxt)
                     report_generated_tokens(generated)
-                    if len(generated) == 16:
+                    if len(generated) == steady_cutoff:
                         steady_started = perf_counter()
                         steady_tokens = len(generated)
                     if len(generated) % 32 == 0:
