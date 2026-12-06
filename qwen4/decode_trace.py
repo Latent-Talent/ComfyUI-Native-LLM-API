@@ -41,6 +41,12 @@ def summarize(events, device_index):
         kind = getattr(event.device_type,"name",str(event.device_type)).upper()
         a,b = event.time_range.start,event.time_range.end
         us = max(0.,b-a)
+        # CUPTI projects record_function/NVTX ranges onto the GPU timeline.
+        # They are annotations, not device activities. Counting them inflates
+        # busy time and double-counts all kernels inside the range.
+        if kind.endswith("CUDA") and (name.startswith("qwen4.") or
+                getattr(event,"is_user_annotation",False)):
+            continue
         if kind.endswith("CUDA") and event.device_index == device_index:
             intervals.append((a,b))
             gpu[name][0] += 1
@@ -53,7 +59,7 @@ def summarize(events, device_index):
     busy,span,gaps = interval_summary(intervals)
     return {"gpu_events":sum(v[0] for v in gpu.values()),
             "gpu_busy_ms":busy/1000,"gpu_span_ms":span/1000,"gpu_gaps_ms":gaps/1000,
-            "gpu_top":sorted(gpu.items(),key=lambda p:-p[1][1])[:12],
+            "gpu_top":sorted(gpu.items(),key=lambda p:-p[1][1])[:30],
             "api_top":sorted(api.items(),key=lambda p:-p[1])[:12],
             "api_us":api_us,
             "host_phases_ms":{name:us/1000 for name,us in host_phases.items()}}
