@@ -734,7 +734,7 @@ class Qwen4TextEncoder(nn.Module):
     @contextmanager
     def prepare_ple(self, ids, previous, cache, device):
         if self.host_ple is None:
-            yield {"host_ms": 0., "enqueue_ms": 0., "bytes": 0}
+            yield {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0}
         else:
             with self.host_ple.prepare(ids, previous, cache, device) as stats:
                 yield stats
@@ -869,9 +869,9 @@ class Qwen4TextEncoder(nn.Module):
                                                ple_input_ids=x, position_ids=pos[:, :, start:start+chunk_size],
                                                cache=cache, use_cache=True)
                     cache = out.cache
-                LOG.info("Qwen4 prefill chunk complete: %.3fs; PLE host %.1fms enqueue %.1fms selected %.2f MiB; resident weights %.2f GiB",
+                LOG.info("Qwen4 prefill chunk complete: %.3fs; PLE host %.1fms enqueue %.1fms selected %.2f MiB layers=%d; resident weights %.2f GiB",
                          clock()-chunk_start, stats["host_ms"], stats["enqueue_ms"],
-                         stats["bytes"]/(1<<20), patcher.loaded_size()/(1<<30))
+                         stats["bytes"]/(1<<20), stats["layers_used"], patcher.loaded_size()/(1<<30))
             del embeds, pos
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
