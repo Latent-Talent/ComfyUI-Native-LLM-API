@@ -6,6 +6,7 @@ summing nested CPU operator durations or treating CUDA API time as GPU time.
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 import logging
+import os
 
 LOG = logging.getLogger("native_llm_api.qwen4.trace")
 
@@ -34,6 +35,7 @@ def summarize(events, device_index):
     gpu = defaultdict(lambda: [0,0.])
     api = Counter()
     api_us = Counter()
+    host_phases = Counter()
     for event in events:
         name = event.name
         kind = getattr(event.device_type,"name",str(event.device_type)).upper()
@@ -43,6 +45,8 @@ def summarize(events, device_index):
             intervals.append((a,b))
             gpu[name][0] += 1
             gpu[name][1] += us
+        elif name.startswith("qwen4."):
+            host_phases[name] += us
         elif name.startswith(("cuda","cuLaunch","cuMemcpy","cuMem","cuStream","cuCtx","cuEvent")):
             api[name] += 1
             api_us[name] += us
@@ -51,7 +55,8 @@ def summarize(events, device_index):
             "gpu_busy_ms":busy/1000,"gpu_span_ms":span/1000,"gpu_gaps_ms":gaps/1000,
             "gpu_top":sorted(gpu.items(),key=lambda p:-p[1][1])[:12],
             "api_top":sorted(api.items(),key=lambda p:-p[1])[:12],
-            "api_us":api_us}
+            "api_us":api_us,
+            "host_phases_ms":{name:us/1000 for name,us in host_phases.items()}}
 
 
 @contextmanager
@@ -95,6 +100,12 @@ def trace_decode_step(device,phase="decode"):
                          phase,data["gpu_events"],data["gpu_busy_ms"],data["gpu_span_ms"],data["gpu_gaps_ms"])
                 if not data["gpu_events"]:
                     LOG.warning("Qwen4 trace contains no device activities; do not infer GPU utilization")
+                for name,ms in data["host_phases_ms"].items():
+                    LOG.info("Qwen4 CUDA trace host phase: %.3fms %s (inclusive CPU wall)",ms,name)
+                target=os.environ.get("QWEN4_TRACE_FILE")
+                if target and phase=="steady_decode_full_token":
+                    p.export_chrome_trace(os.path.expanduser(target))
+                    LOG.info("Qwen4 CUDA trace exported: %s",target)
                 for name,(count,us) in data["gpu_top"]:
                     LOG.info("Qwen4 CUDA trace kernel: %.2fms calls=%d %s",us/1000,count,name)
                 for name,count in data["api_top"]:
