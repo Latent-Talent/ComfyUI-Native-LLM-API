@@ -52,6 +52,10 @@ class HostPLE:
     def __init__(self, model):
         from .memory import CPUEmbeddingTable, ShardedCPUEmbedding
         self.entries = []
+        # Two tiny, reusable single-token pinned buffers. CUDA events guard
+        # CPU writes against outstanding H2D transfers; never wait for a slot.
+        self._decode_slots = []
+        self._decode_slot_spec = None
         for layer in model.layers:
             ple = getattr(layer, "ple", None)
             if ple is None:
@@ -107,6 +111,42 @@ class HostPLE:
         timing["bytes"] = host.nbytes
         return host, [r.shape for r in rows], timing
 
+    def _decode_upload(self, host, device):
+        """Reuse pinned row staging without introducing a host synchronization."""
+        if getattr(self,"_pin_failed",False):
+            return None
+        device=torch.device(device)
+        spec=(str(device),tuple(host.shape),host.dtype)
+        from .kernel_errors import fatal_cuda_error
+        try:
+            if spec!=self._decode_slot_spec:
+                self._decode_slots=[]
+                self._decode_slot_spec=spec
+            for slot,event in self._decode_slots:
+                if event.query():
+                    slot.copy_(host)
+                    packed=slot.to(device=device,non_blocking=True)
+                    event.record(torch.cuda.current_stream(device))
+                    return packed
+            if len(self._decode_slots)<2:
+                slot=torch.empty(host.shape,dtype=host.dtype,device="cpu",pin_memory=True)
+                slot.copy_(host)
+                event=torch.cuda.Event()
+                packed=slot.to(device=device,non_blocking=True)
+                event.record(torch.cuda.current_stream(device))
+                self._decode_slots.append((slot,event))
+                return packed
+            # Both buffers are still in flight: the normal ephemeral pinned
+            # upload remains safe and avoids synchronizing or overwriting DMA.
+            return None
+        except RuntimeError as exc:
+            if fatal_cuda_error(exc):
+                raise
+            self._decode_slots=[]
+            self._pin_failed=True
+            LOG.warning("Qwen4 persistent selected-row staging unavailable: %s",exc)
+            return None
+
     @contextmanager
     def prepare(self, ids, previous, cache, device, prepared=None):
         if not self.entries or not ids or torch.device(device).type not in ("cpu", "cuda"):
@@ -118,9 +158,12 @@ class HostPLE:
         else:
             host, shapes, timing=prepared
         upload_started = perf_counter()
+        packed = None
         if torch.device(device).type == "cuda":
-            # pin_memory is bounded by this forward's selected rows, not table size.
-            if not getattr(self, "_pin_failed", False):
+            if len(ids)==1:
+                packed=self._decode_upload(host,device)
+            # Prefill and busy staging slots use the original bounded upload.
+            if packed is None and not getattr(self, "_pin_failed", False):
                 try:
                     host = host.pin_memory()
                 except RuntimeError as exc:
@@ -129,7 +172,8 @@ class HostPLE:
                         raise
                     self._pin_failed = True
                     LOG.warning("Qwen4 selected-row pinned host buffer unavailable; using ordinary upload: %s", exc)
-        packed = host.to(device=device, non_blocking=host.is_pinned())
+        if packed is None:
+            packed = host.to(device=device, non_blocking=host.is_pinned())
         timing["enqueue_ms"] = (perf_counter()-upload_started)*1000
         from math import prod
         parts = packed.split([prod(shape) for shape in shapes])
