@@ -8,6 +8,8 @@ inferred; MTP and other callers continue through the upstream forward.
 """
 import logging
 from contextlib import contextmanager
+from contextvars import copy_context
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 from types import MethodType
 import torch
@@ -65,13 +67,15 @@ class HostPLE:
             mod.forward = MethodType(_prepared_forward, mod)
         self.context_len = max((m.context_len for m, _, _ in self.entries), default=0)
 
-    @contextmanager
-    def prepare(self, ids, previous, cache, device):
-        timing = {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0,
-                  "requested": 0, "unique": 0, "cache_hits": 0, "backing_reads": 0, "io": {}}
-        if not self.entries or not ids or torch.device(device).type not in ("cpu", "cuda"):
-            yield timing
-            return
+    @staticmethod
+    def empty_timing():
+        return {"host_ms": 0., "enqueue_ms": 0., "bytes": 0, "layers_used": 0,
+                "requested": 0, "unique": 0, "cache_hits": 0, "backing_reads": 0, "io": {},
+                "host_wait_ms": 0.}
+
+    @torch.no_grad()
+    def prepare_host(self, ids, previous):
+        timing = self.empty_timing()
         # All inputs are unpadded and host-owned. Never read a GPU cache to
         # reconstruct history. Cache initialized state is checked at consumption.
         from .host_memory import io_snapshot, io_delta
@@ -89,14 +93,30 @@ class HostPLE:
                                       for shift in range(m.ngram_size)]
             indices = host_ngram_ids(shifted_cache[key], mult, sizes, offsets,
                                      m.heads_per_ngram, len(ids))
-            rows.append(table.lookup(indices, "cpu", m.ngram_embedding.dtype).flatten(-2))
-            for name,value in getattr(table,"last_lookup",{}).items():
+            if hasattr(table,"lookup_with_stats"):
+                selected, lookup_stats=table.lookup_with_stats(indices,"cpu",m.ngram_embedding.dtype)
+            else:
+                selected, lookup_stats=table.lookup(indices,"cpu",m.ngram_embedding.dtype),{}
+            rows.append(selected.flatten(-2))
+            for name,value in lookup_stats.items():
                 timing[name] += value
         # One contiguous H2D upload, no per-layer blocking index transfers.
         host = torch.cat([row.reshape(-1) for row in rows])
         timing["host_ms"] = (perf_counter()-started)*1000
         timing["io"] = io_delta(before_io,io_snapshot()) if before_io else {}
         timing["bytes"] = host.nbytes
+        return host, [r.shape for r in rows], timing
+
+    @contextmanager
+    def prepare(self, ids, previous, cache, device, prepared=None):
+        if not self.entries or not ids or torch.device(device).type not in ("cpu", "cuda"):
+            yield self.empty_timing()
+            return
+        if prepared is None:
+            host, shapes, timing=self.prepare_host(ids,previous)
+            timing["host_wait_ms"]=timing["host_ms"]
+        else:
+            host, shapes, timing=prepared
         upload_started = perf_counter()
         if torch.device(device).type == "cuda":
             # pin_memory is bounded by this forward's selected rows, not table size.
@@ -111,13 +131,63 @@ class HostPLE:
                     LOG.warning("Qwen4 selected-row pinned host buffer unavailable; using ordinary upload: %s", exc)
         packed = host.to(device=device, non_blocking=host.is_pinned())
         timing["enqueue_ms"] = (perf_counter()-upload_started)*1000
-        parts = packed.split([x.numel() for x in rows])
+        from math import prod
+        parts = packed.split([prod(shape) for shape in shapes])
         try:
-            for (m,_,_), part, original in zip(self.entries, parts, rows):
-                m._qwen4_prepared = (cache, (1,len(ids)), part.view(original.shape), not previous)
+            for (m,_,_), part, shape in zip(self.entries, parts, shapes):
+                m._qwen4_prepared = (cache, (1,len(ids)), part.view(shape), not previous)
             yield timing
         finally:
             timing["layers_used"] = sum(getattr(m, "_qwen4_prepared", None) is None
                                         for m,_,_ in self.entries)
             for m,_,_ in self.entries:
                 m._qwen4_prepared = None
+
+
+class PrefillPipeline:
+    """One CPU-only lookahead, bounded to one chunk; CUDA stays on caller.
+
+    Never overlap model/cache mutation. The worker only reads immutable host
+    tables and updates their lock-protected row cache. Join on exit.
+    """
+    def __init__(self, host, history, chunk_size, enabled):
+        self.host=host
+        self.history=history
+        self.chunk_size=chunk_size
+        self.enabled=bool(enabled and host is not None and host.entries)
+        self.pool=None
+        self.future=None
+        self.start=None
+
+    def __enter__(self):
+        if self.enabled:
+            self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="qwen4-ple")
+            self._submit(0)
+        return self
+
+    def _submit(self,start):
+        if start>=len(self.history):
+            self.future=None
+            return
+        ids=self.history[start:start+self.chunk_size]
+        previous=self.history[max(0,start-self.host.context_len):start]
+        self.start=start
+        # Propagate request-local row-cache benchmark policy into worker.
+        ctx=copy_context()
+        self.future=self.pool.submit(ctx.run,self.host.prepare_host,ids,previous)
+
+    def take(self,start):
+        if not self.enabled:
+            return None
+        if self.start!=start or self.future is None:
+            raise RuntimeError("Qwen4 prefill lookahead lost chunk ordering")
+        began=perf_counter()
+        result=self.future.result()
+        result[2]["host_wait_ms"]=(perf_counter()-began)*1000
+        self._submit(start+self.chunk_size)
+        return result
+
+    def __exit__(self,*args):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True,cancel_futures=True)
+        return False
