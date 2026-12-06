@@ -1,0 +1,346 @@
+"""Request-scoped native Comfy allocation/CUDA graph execution for Qwen4.
+
+Capture fixed-shape recurrent decoder layers and stateless MLP tails, not
+the growing QSA history or host embedding lookups. Native Comfy owns the
+allocation recorder, VBAR leases, signatures, capture stream and graph
+replay. The graph is never retained across requests or patcher changes.
+
+Only persistent caller-owned input/output buffers and initialized recurrent
+cache tensors cross graph boundaries. First capture is checked against
+ordinary execution on the same input and, for recurrent layers, same state.
+"""
+import logging
+import threading
+from contextlib import contextmanager
+from types import MethodType, SimpleNamespace
+import torch
+
+LOG = logging.getLogger("native_llm_api.qwen4.compiler")
+
+
+def recurrent_tensors(cache, index, device):
+    if cache is None or cache.is_recording_past(index):
+        return ()
+    layer = cache.layers[index]
+    tensors = (cache.get_conv_state(index, state_idx=0),
+               cache.get_recurrent_state(index, state_idx=0),
+               getattr(layer, "cumulative_length_linear", None))
+    if not all(torch.is_tensor(t) and t.device == device for t in tensors):
+        return ()
+    return tensors
+
+
+def tensor_identity(tensors):
+    return tuple((t.data_ptr(), tuple(t.shape), t.dtype, t.device) for t in tensors)
+
+
+def state_copies(tensors):
+    return tuple(t.clone() for t in tensors)
+
+
+def restore_state(tensors, values):
+    for t, v in zip(tensors, values):
+        t.copy_(v)
+
+
+def check_outputs(actual, expected, actual_states, expected_states):
+    torch.testing.assert_close(actual, expected, rtol=.025, atol=.025)
+    for a, b in zip(actual_states, expected_states):
+        if a.is_floating_point():
+            torch.testing.assert_close(a,b,rtol=.025,atol=.025)
+        else:
+            torch.testing.assert_close(a,b,rtol=0,atol=0)
+
+
+class Segment:
+    def __init__(self, layer, x, kind, tensors):
+        # The proxy owns only compiler metadata. Use the real decoder unit as
+        # the queue root; its _v_block describes all managed weight addresses.
+        self.proxy = torch.nn.Module()
+        self.proxy._v_block = layer._v_block
+        self.layer = layer
+        self.kind = kind
+        self.x = torch.empty_like(x)
+        self.y = torch.empty_like(x)
+        self.state_id = tensor_identity(tensors)
+        self.disabled = False
+        self.verified = False
+        self.calls = 0
+        self.replays = 0
+        self.captures = 0
+        self.queue = None
+
+
+class DecodeCompiler:
+    def __init__(self, runtime, device, dynamic):
+        self.runtime = runtime
+        self.device = device
+        self.mode = runtime.decode_engine
+        self.enabled = False
+        self.active = False
+        self.inside = False
+        self.segments = {}
+        self.originals = []
+        self.steps = 0
+        self.owned = False
+        self.native = None
+        self._recorder = None
+        if self.mode == "eager":
+            return
+        if not dynamic or device.type != "cuda":
+            LOG.info("Qwen4 compiler: native dynamic CUDA residency required; using eager")
+            return
+        if runtime.cache_mode != "preallocated" or not runtime.hyper_fusion or runtime.layer_prefetch:
+            LOG.info("Qwen4 compiler: requires preallocated cache, hyper_fusion=true, layer_prefetch=false; using eager")
+            return
+        if runtime.expert_execution != "auto" or runtime.expert_page_size != 256:
+            LOG.info("Qwen4 compiler: requires auto grouped experts and whole expert banks; using eager")
+            return
+        try:
+            import comfy.model_prefetch as native
+            import comfy.model_management as mm
+        except ImportError:
+            LOG.info("Qwen4 compiler: native model compiler unavailable; using eager")
+            return
+        required = ("malloc_graph_enabled","malloc_graph_begin","malloc_graph_end",
+                    "cleanup_malloc_graph","prefetch_queue_pop","cleanup_prefetched_modules",
+                    "MALLOC_GRAPHS","GRAPH_WARMED_MODULES")
+        if (not all(hasattr(native,name) for name in required)
+                or not native.malloc_graph_enabled(device)
+                or not getattr(mm,"NUM_STREAMS",0)
+                or not mm.device_supports_non_blocking(device)
+                or (self.mode == "graph" and getattr(mm.args,"disable_cuda_graphs",False))
+                or threading.get_ident() in native.MALLOC_GRAPHS):
+            LOG.info("Qwen4 compiler: native APIs disabled, busy or incompatible; using eager")
+            return
+        self.native = native
+        self.mm = mm
+        self.enabled = True
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+        for index, layer in enumerate(self.runtime.transformer.layers):
+            original = layer.forward
+            # Preserve instance-local hyper fusion and remove only our wrapper.
+            old = vars(layer).get("forward")
+            had = "forward" in vars(layer)
+            self.originals.append((layer,had,old))
+            layer._qwen4_decode_compiler = self
+            def wrapped(mod, hidden_states, *args, _original=original, _index=index, **kwargs):
+                if (self.active and not self.inside and mod.layer_type == "linear_attention"
+                        and getattr(mod,"ple",None) is None
+                        and kwargs.get("conv_mask") is None
+                        and not kwargs.get("output_attentions",False)):
+                    cache=kwargs.get("cache")
+                    states=recurrent_tensors(cache,_index,self.device)
+                    if states:
+                        return self.run(mod, hidden_states, "recurrent",
+                            lambda x:_original(x,*args,**kwargs), states)
+                return _original(hidden_states,*args,**kwargs)
+            layer.forward = MethodType(wrapped,layer)
+        LOG.info("Qwen4 compiler: %s, fixed recurrent layers and stateless MLP tails",self.mode)
+        return self
+
+    def _eligible(self, layer, x):
+        if not self.active or self.inside or not x.is_cuda or x.shape[:2] != (1,1):
+            return False
+        if getattr(layer,"_v_block",None) is None:
+            return False
+        # Never capture a routing path that might synchronize IDs to the CPU.
+        routed = getattr(getattr(layer,"mlp",None),"experts",None)
+        if (routed is None or "gemv" not in getattr(routed,"_grouped_reported",())
+                or "gemv" in getattr(routed,"_grouped_failed",())):
+            return False
+        for bank in (*routed.gate_up_proj.banks,*routed.down_proj.banks):
+            if not getattr(bank,"_qwen4_grouped_checked",False):
+                return False
+        mods = [m for m in layer.modules() if getattr(m,"_v",None) is not None]
+        if not mods or len(mods)>64:
+            return False
+        # Patched/runtime-transformed weights, partial combined groups, or an
+        # existing lease cannot be assumed capture-safe.
+        members=set(mods)
+        for m in mods:
+            if (hasattr(m,"_prefetch") or getattr(m,"weight_function",())
+                    or getattr(m,"bias_function",())
+                    or getattr(m,"weight_lowvram_function",None) is not None
+                    or getattr(m,"bias_lowvram_function",None) is not None):
+                return False
+            group=getattr(m,"_combined_linear",None)
+            if group is not None and not set(group.linears).issubset(members):
+                return False
+        return True
+
+    def _drain(self, seg):
+        # Native queue shape is [consumed, next, ...]. A failed native pin
+        # keeps the partially populated module list in its head.
+        queue=seg.queue
+        if queue is not None and queue:
+            head=queue[0]
+            if isinstance(head,tuple) and len(head)==2 and isinstance(head[1],tuple):
+                stream, (owner, mods)=head
+                if stream is not None:
+                    stream.wait_stream(self.mm.current_stream(self.device))
+                self.native.cleanup_prefetched_modules(owner,mods or [])
+            elif hasattr(seg.proxy,"_v_blocks_faulted"):
+                self.native.cleanup_prefetched_modules(seg.proxy,[])
+        seg.queue=None
+
+    def _discard(self, seg):
+        graph=getattr(seg.proxy,"_comfy_graph",None)
+        if graph is not None:
+            self.mm.synchronize()
+            # Match native destruction (some allocator versions warn on
+            # uncaptured frees; the native helper owns this cleanup).
+            drop=getattr(self.native,"_drop_graph",None)
+            if drop is not None:
+                drop(seg.proxy)
+            else:
+                graph["graph"].reset()
+                del seg.proxy._comfy_graph
+        self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
+        seg.disabled=True
+
+    def run(self, layer, x, kind, fn, states=()):
+        if not self._eligible(layer,x):
+            return fn(x)
+        key=(id(layer),kind)
+        seg=self.segments.get(key)
+        if seg is None:
+            # Recorder is paused between segments; these buffers must outlive
+            # every recorded allocation scope and every replay.
+            seg=self.segments[key]=Segment(layer,x,kind,states)
+        if (seg.disabled or seg.state_id!=tensor_identity(states)
+                or seg.x.shape!=x.shape or seg.x.dtype!=x.dtype
+                or seg.proxy._v_block!=layer._v_block):
+            return fn(x)
+        seg.x.copy_(x)
+        old_graph=getattr(seg.proxy,"_comfy_graph",None)
+        check = self.mode=="graph" and not seg.verified
+        before = state_copies(states) if check else ()
+        def core():
+            # No output or intermediate allocated inside the recorded scope
+            # escapes into the next segment.
+            self.inside=True
+            try:
+                seg.y.copy_(fn(seg.x))
+            finally:
+                self.inside=False
+        # Same native queue contract used by ComfyUI's llama encoder.
+        # Request-local queues are drained immediately, so a QSA or PLE
+        # forward never inherits a stale lease from the preceding segment.
+        seg.queue=[None,layer,None]
+        self._recorder.resume()
+        try:
+            self.native.prefetch_queue_pop(seg.queue,self.device,seg.proxy,
+                dtype=None,core=core,enable_graph=self.mode=="graph",malloc_scope="block")
+            self.native.prefetch_queue_pop(seg.queue,self.device,None,malloc_scope="block")
+            seg.queue=None
+        finally:
+            self._recorder.pause()
+        seg.calls+=1
+        new_graph=getattr(seg.proxy,"_comfy_graph",None)
+        if new_graph is not None and new_graph is old_graph:
+            seg.replays+=1
+        elif new_graph is not None:
+            seg.captures+=1
+        if check and new_graph is not None:
+            # First actual capture/replay: independently verify the output and
+            # recurrent state. Leave the eager result/state in place on either
+            # outcome, never advance the recurrent cache twice.
+            actual=seg.y.clone()
+            after=state_copies(states)
+            restore_state(states,before)
+            self.inside=True
+            try:
+                expected=fn(x)
+            finally:
+                self.inside=False
+            try:
+                check_outputs(actual,expected,after,states)
+                seg.verified=True
+            except AssertionError as exc:
+                self._discard(seg)
+                LOG.warning("Qwen4 compiler parity failed for %s; using eager: %s",kind,exc)
+            seg.y.copy_(expected)
+        return seg.y
+
+    def tail(self, layer, x, fn):
+        if self.inside or not self.active:
+            return fn(x)
+        return self.run(layer,x,"mlp_tail",fn)
+
+    @contextmanager
+    def step(self, number):
+        # First two ordinary decode steps warm optional kernels and their
+        # numerical guards. Prefill, sampling and CPU embedding work remain
+        # outside the compiled scopes.
+        if not self.enabled or number<=2:
+            yield
+            return
+        self.native.malloc_graph_begin(self.device)
+        self.owned=True
+        self._recorder=self.native.MALLOC_GRAPHS.get(threading.get_ident())
+        if self._recorder is None:
+            self.enabled=False
+            yield
+            return
+        self._recorder.pause()
+        self.active=True
+        try:
+            yield
+        except BaseException:
+            # Do not retry a partially executed token: recurrent caches may
+            # already have changed. __exit__ performs native abort/cleanup.
+            raise
+        else:
+            self._recorder.resume()
+            self.native.malloc_graph_end()
+            self.steps+=1
+        finally:
+            self.active=False
+
+    def __exit__(self, exc_type, exc, tb):
+        self.active=False
+        error=None
+        try:
+            if self.owned:
+                # Complete previously submitted work before unpinning or
+                # destroying graph-owned storage, including failure paths.
+                self.mm.synchronize()
+                for seg in self.segments.values():
+                    try:
+                        self._drain(seg)
+                    except Exception as e:
+                        error=error or e
+                try:
+                    self.native.cleanup_malloc_graph()
+                except Exception as e:
+                    error=error or e
+                finally:
+                    for seg in self.segments.values():
+                        self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
+                counts={}
+                for kind in ("recurrent","mlp_tail"):
+                    items=[s for s in self.segments.values() if s.kind==kind]
+                    counts[kind]={"segments":len(items),"verified":sum(s.verified for s in items),
+                                  "captures":sum(s.captures for s in items),
+                                  "replays":sum(s.replays for s in items),
+                                  "disabled":sum(s.disabled for s in items)}
+                LOG.info("Qwen4 compiler complete: mode=%s steps=%d %s",self.mode,self.steps,counts)
+        finally:
+            for layer,had,old in reversed(self.originals):
+                if had:
+                    layer.forward=old
+                else:
+                    del layer.forward
+                del layer._qwen4_decode_compiler
+            self.originals.clear()
+            self.segments.clear()
+            self._recorder=None
+        if error is not None and exc_type is None:
+            raise error
+        if exc_type is not None and self.owned:
+            LOG.warning("Qwen4 compiled decode aborted; use decode_engine=eager if compiler compatibility failed")
+        return False
