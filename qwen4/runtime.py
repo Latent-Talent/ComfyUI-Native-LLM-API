@@ -326,10 +326,12 @@ class RoutedExperts(nn.Module):
                     # Triton compilation/resource errors are not necessarily
                     # RuntimeError subclasses. Do not mask a poisoned CUDA context.
                     from .kernel_errors import fatal_cuda_error
-                    if fatal_cuda_error(exc):
+                    if fatal_cuda_error(exc) or torch.cuda.is_current_stream_capturing():
                         raise
                     self._grouped_failed.add(kind)
                     LOG.warning("Qwen4 grouped %s unavailable; using staged native experts: %s", kind, exc)
+        if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Grouped Qwen4 experts became ineligible during graph capture")
         if self.execution != "reference":
             self._staged_reported.add(kind)
             return self.staged(hidden_states, top_k_index, top_k_weights)
@@ -662,6 +664,7 @@ class Qwen4TextEncoder(nn.Module):
         self.hyper_fusion = settings.get("hyper_fusion", False)
         self.ple_batch_lookup = settings.get("ple_batch_lookup", True)
         self.profile_prefill = settings.get("profile_prefill", False)
+        self.decode_engine = settings.get("decode_engine", "eager")
         self.host_embedding_mode = settings.get("host_embedding_mode", "auto")
         if self.ple_batch_lookup:
             from .host_ple import HostPLE
@@ -844,8 +847,10 @@ class Qwen4TextEncoder(nn.Module):
                 self.transformer, all_ids, media, device, patcher, scratch)
             # Vision is now offloaded; restore the managed text weights before prefill.
             load_managed([patcher], scratch)
+        from .decode_compiler import DecodeCompiler
         with self.cache_context(self.config, len(history) + max_length, device,
-                                self.transformer.layers, cache=cache) as cache:
+                                self.transformer.layers, cache=cache) as cache, \
+                DecodeCompiler(self, device, dynamic) as compiler:
             prefill_started = clock()
             if media is not None:
                 LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
@@ -913,15 +918,16 @@ class Qwen4TextEncoder(nn.Module):
                 context_len = self.host_ple.context_len if self.host_ple is not None else 0
                 context = (history[-context_len:] + generated[-context_len-1:-1])[-context_len:] if context_len else []
                 with self.prepare_ple([nxt], context, cache, device) as stats, ExitStack() as diagnostics:
-                    if self.profile_decode and len(generated) == 8:
+                    if self.profile_decode and len(generated) == 8 and not compiler.enabled:
                         diagnostics.enter_context(profile_decode_step(self, device))
                     elif self.profile_decode and len(generated) == 12:
                         # Separate activity trace: no synchronous module hooks.
                         from .decode_trace import trace_decode_step
                         diagnostics.enter_context(trace_decode_step(device))
-                    out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
-                                           position_ids=decode_position, cache=cache, use_cache=True)
-                    cache = out.cache
+                    with compiler.step(len(generated)):
+                        out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
+                                               position_ids=decode_position, cache=cache, use_cache=True)
+                        cache = out.cache
                     logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
                 ple_decode_ms += stats["host_ms"]
                 ple_decode_steps += 1
