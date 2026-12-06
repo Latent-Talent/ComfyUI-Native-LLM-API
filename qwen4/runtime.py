@@ -850,8 +850,11 @@ class Qwen4TextEncoder(nn.Module):
             all_ids = torch.tensor([history], dtype=torch.long, device=device)
             embeds, pos, delta = self.vision_source.encode(
                 self.transformer, all_ids, media, device, patcher, scratch)
-            # Vision is now offloaded; restore the managed text weights before prefill.
-            load_managed([patcher], scratch)
+            # Dynamic vision was jointly admitted with the text patcher.
+            # Do not detach/restage the already managed model a second time.
+            # Full mode retains the sequential vision offload policy.
+            if not dynamic:
+                load_managed([patcher], scratch)
         from .decode_compiler import DecodeCompiler
         with self.cache_context(self.config, len(history) + max_length, device,
                                 self.transformer.layers, cache=cache) as cache, \
