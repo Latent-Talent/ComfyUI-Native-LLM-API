@@ -248,6 +248,35 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(int(ordinary.get_seq_length()),int(reserved.get_seq_length()))
             self.assertNotIn("update",vars(reserved.layers[1]))
 
+            # Host PLE preparation must match ordinary reference cache state
+            # across short initial chunks, EOS resets and multimodal-style
+            # inputs_embeds + original PLE token IDs.
+            from qwen4.host_ple import HostPLE
+            host = HostPLE(model)
+            ordinary = refs.cache(config=cfg)
+            prepared = refs.cache(config=cfg)
+            past = []
+            for tokens in ([3], [4,2,7,8], [9], [2], [10,11,12]):
+                ids = torch.tensor([tokens])
+                ra = dense(input_ids=ids,cache=ordinary,use_cache=True)
+                with host.prepare(tokens,past,prepared,torch.device("cpu")) as stats:
+                    self.assertGreater(stats["bytes"],0)
+                    rb = model(inputs_embeds=model.embed_tokens(ids),
+                               ple_input_ids=ids,cache=prepared,use_cache=True)
+                torch.testing.assert_close(ra.last_hidden_state,rb.last_hidden_state,
+                                           rtol=1e-4,atol=1e-5)
+                torch.testing.assert_close(ordinary.get_conv_state(1,state_idx=2),
+                                           prepared.get_conv_state(1,state_idx=2))
+                self.assertTrue(all(getattr(m,"_qwen4_prepared",None) is None
+                                    for m,_,_ in host.entries))
+                past.extend(tokens)
+            # Calls outside a prepared scope retain the original reference path.
+            ids = torch.tensor([[13,14]])
+            ra = dense(input_ids=ids,cache=ordinary,use_cache=True)
+            rb = model(input_ids=ids,cache=prepared,use_cache=True)
+            torch.testing.assert_close(ra.last_hidden_state,rb.last_hidden_state,
+                                       rtol=1e-4,atol=1e-5)
+
             # Adapt reference direct-access modules using a tiny mock of
             # Comfy's cast interface; resident CPU math must remain identical.
             import sys
