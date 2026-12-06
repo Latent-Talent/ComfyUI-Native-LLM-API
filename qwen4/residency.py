@@ -417,7 +417,9 @@ def adapt_text_direct_modules(model):
     class ManagedRMSNorm(Qwen4MoeTextRMSNorm, base):
         def forward(self, x):
             with weight_for(self, x) as w:
-                return (self._norm(x.float()) * (1.0 + w.float())).type_as(x)
+                from .decode_norm import managed_rms
+                return managed_rms(self,x,w,
+                    lambda:(self._norm(x.float()) * (1.0 + w.float())).type_as(x))
 
     class ManagedGatedRMSNorm(Qwen4MoeTextRMSNormGated, base):
         def forward(self, hidden_states, gate):
