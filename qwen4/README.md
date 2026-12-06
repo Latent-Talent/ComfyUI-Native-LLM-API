@@ -481,3 +481,53 @@ host embedding tensors by exact checkpoint identity, without creating another
 20 GiB RAM copy or holding them alive after all owners are gone. Explicit
 mapped backing bypasses RAM sharing. Memory viewers may report each model's
 logical table bytes even when the physical backing is shared.
+
+
+### Native graph-based decoding (experimental)
+
+The CUDA activity trace on the 4090 showed 5,587 GPU activities, about
+14 ms of GPU-active time over a 214 ms instrumented timeline, and 5,693
+cudaMallocAsync/cudaFreeAsync pairs per token. This motivated graph-based
+execution rather than another rewrite of the W3A8 dot products.
+
+The workflow-local `decode_engine` setting offers:
+
+- `eager` (default): ordinary reference-based execution with all existing
+  W3A8 kernels and the new persistent sampling/token buffers.
+- `allocations`: native allocation recording and reuse for fixed-shape
+  segments, without CUDA graph capture.
+- `graph`: native allocation recording plus CUDA graph capture/replay of
+  initialized recurrent layers without PLE and stateless MLP tails.
+  Native VBAR block signatures are checked before replay. The first
+  capture and first subsequent replay are compared to eager execution
+  (including the recurrent cache and exact token count). Failed parity
+  disables the segment. Capture errors abort the request rather than
+  re-executing a partly advanced cache.
+
+Requires native dynamic CUDA VRAM, preallocated cache, expert page size
+256, expert_execution=auto, hyper_fusion=true, layer_prefetch=false and
+compatible ComfyUI/AIMDO/Kitchen graph APIs. Unsupported configurations
+log the reason and use eager execution. MTP still uses its separate
+ordinary speculative path; set mtp_override=off for this benchmark.
+Prefill, growing QSA attention, CPU embeddings and sampling remain
+outside the captured scopes. Only request-owned buffers and fixed state
+addresses enter the capture. Graphs are destroyed before the request's
+cache is released, and are not reused across prompts.
+
+The first two tokens warm the optional kernels. Subsequent calls may
+compile graphs and run two parity checks. Test with 256 generated tokens,
+identical prompt/seed and profile_decode=false. Change only decode_engine
+between eager, allocations and graph: these settings reuse the loaded
+CLIP model. Compare `Qwen4 steady decode` (excludes first 16 tokens) and
+`Qwen4 decode complete` (all tokens); the latter includes compilation
+and validation, but graph teardown is additionally included in the
+outer ComfyUI prompt time. For graph mode, `Qwen4 compiler complete`
+reports captures, replays, verified segments and skip reasons. The
+synchronous module profiler is bypassed in compiled mode; the activity
+trace is still available as an opt-in diagnostic and may perturb timing.
+
+CPU regression tests cover recorder ownership/control flow, simulated
+capture/replay, parity failure rollback, and persistent seeded sampling.
+Actual AIMDO/CUDA graph capture, memory use, numerical parity and speed
+must be verified on a compatible GPU installation. No throughput target
+is guaranteed.
