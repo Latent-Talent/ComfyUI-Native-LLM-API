@@ -109,7 +109,16 @@ class NativeHostTests(unittest.TestCase):
         torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
         # Previously returned output is independent of the evicted buffer.
         torch.testing.assert_close(result,expected,rtol=0,atol=0)
-        with patch("qwen4.native_host.available_bytes",return_value=1024):
+        # Adaptive admission must not recopy blocks just evicted by another
+        # model. The missing rows remain bit-identical through mmap backing.
+        with patch.dict("os.environ",{"QWEN4_PLE_ADMISSION":"adaptive"}), \
+             patch("qwen4.native_host.available_bytes",return_value=1024):
+            self.assertEqual(store.prepare(100,lambda:None),"native_partial")
+        self.assertEqual(store.committed,64)
+        torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
+        # The explicit eager/strict path still supports full restoration.
+        with patch.dict("os.environ",{"QWEN4_PLE_ADMISSION":"eager"}), \
+             patch("qwen4.native_host.available_bytes",return_value=1024):
             self.assertEqual(store.prepare(100,lambda:None),"native")
         self.assertEqual(store.release(float("inf")),96)
         torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
