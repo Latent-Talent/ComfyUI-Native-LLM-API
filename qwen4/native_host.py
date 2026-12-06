@@ -150,11 +150,12 @@ class NativeEmbeddingStore:
 
     def prepare(self,reserve,interrupt,strict=False):
         # No lookup thread may start while admission populates blocks.
+        reserve_now=reserve if callable(reserve) else lambda:reserve
         with self.use(),self.lock:
             missing=self.capacity-self.committed
             if missing:
                 available=available_bytes()
-                required=missing+max(0,int(reserve))
+                required=missing+max(0,int(reserve_now()))
                 if available is not None and available<required:
                     request_native_host_ram(required,available,interrupt)
                 started=perf_counter()
@@ -164,7 +165,7 @@ class NativeEmbeddingStore:
                         continue
                     interrupt()
                     available=available_bytes()
-                    if available is None or available<block.size+reserve:
+                    if available is None or available<block.size+max(0,int(reserve_now())):
                         break
                     try:
                         block.populate()
@@ -174,7 +175,7 @@ class NativeEmbeddingStore:
                     self.committed+=block.size
                 LOG.info("Qwen4 native PLE admission: populated %.2f GiB in %.3fs; resident %.2f/%.2f GiB; reserve %.2f GiB",
                          (self.committed-before)/GIB,perf_counter()-started,
-                         self.committed/GIB,self.capacity/GIB,reserve/GIB)
+                         self.committed/GIB,self.capacity/GIB,reserve_now()/GIB)
             if self.committed==self.capacity:
                 return "native"
             if strict:
