@@ -16,11 +16,46 @@ try:
 except ImportError:
     triton = None
 
+def relative_scale_storage(scale):
+    """Expose E4M3FN scale bytes without copying or widening the bank."""
+    if scale.dtype == torch.float8_e4m3fn:
+        return scale.view(torch.uint8), True
+    if scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"Unsupported grouped relative scale dtype: {scale.dtype}")
+    return scale, False
+
+
 if triton is not None:
+    @triton.jit
+    def _decode_e4m3fn(raw):
+        # Avoid masked FP8 loads and target-specific FP8 casts. The sign,
+        # exponent (bias 7) and mantissa reconstruct exact FP32 values.
+        # E4M3FN uses exponent 15 for finite numbers except mantissa 7.
+        raw = raw.to(tl.uint32)
+        magnitude = raw & 127
+        normal = ((magnitude << 20) + (120 << 23)).to(tl.float32, bitcast=True)
+        subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
+        value = tl.where(magnitude < 8, subnormal, normal)
+        value = tl.where(magnitude == 127, float("nan"), value)
+        return tl.where((raw & 128) != 0, -value, value)
+
+    @triton.jit
+    def _load_relative_scale(ptr, mask, FP8: tl.constexpr):
+        if FP8:
+            return _decode_e4m3fn(tl.load(ptr, mask, other=0))
+        else:
+            return tl.load(ptr, mask, other=0.0).to(tl.float32)
+
+    @triton.jit
+    def _decode_e4m3fn_test_kernel(SRC, DST, N: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        value = _load_relative_scale(SRC + i, i < N, True)
+        tl.store(DST + i, value, i < N)
+
     @triton.jit
     def _grouped_gemv(X, XS, W, SR, SC, CB, ROUTE, IDS, OUT,
                       K: tl.constexpr, N: tl.constexpr, ROW_BYTES: tl.constexpr,
-                      GROUP_SIZE: tl.constexpr, BITS: tl.constexpr,
+                      GROUP_SIZE: tl.constexpr, BITS: tl.constexpr, REL_FP8: tl.constexpr,
                       GROUP: tl.constexpr, TOPK: tl.constexpr,
                       FIRST: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
         a = tl.program_id(0)
@@ -47,8 +82,9 @@ if triton is not None:
                     else:
                         byte = tl.load(W + base + c[None, :] // 2, mask, 0).to(tl.int32)
                         code = (byte >> (4 * (c[None, :] % 2))) & 15
-                    rel = tl.load(SR + r[:, None] * (K // GROUP_SIZE) + c[None, :] // GROUP_SIZE,
-                                  mask, 0).to(tl.float32)
+                    rel = _load_relative_scale(
+                        SR + r[:, None] * (K // GROUP_SIZE) + c[None, :] // GROUP_SIZE,
+                        mask, REL_FP8)
                     level = tl.load(CB + code).to(tl.float32)
                     qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int32)
                 qx = tl.load(X + src * K + c, c < K, 0).to(tl.int32)
@@ -64,7 +100,7 @@ if triton is not None:
     def _grouped_gemm(X, XS, W, SR, SC, CB, ROUTE, ORDER, OFFSETS,
                       TILE_OFFSETS, TILE_EXPERT, OUT,
                       K: tl.constexpr, N: tl.constexpr, ROW_BYTES: tl.constexpr,
-                      GROUP_SIZE: tl.constexpr, BITS: tl.constexpr,
+                      GROUP_SIZE: tl.constexpr, BITS: tl.constexpr, REL_FP8: tl.constexpr,
                       GROUP: tl.constexpr, TOPK: tl.constexpr, FIRST: tl.constexpr,
                       E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
         tile = tl.program_id(0)
@@ -100,8 +136,9 @@ if triton is not None:
                         else:
                             byte = tl.load(W + base + c[:, None] // 2, mask, 0).to(tl.int32)
                             code = (byte >> (4 * (c[:, None] % 2))) & 15
-                        rel = tl.load(SR + r[None, :] * (K // GROUP_SIZE) + c[:, None] // GROUP_SIZE,
-                                      mask, 0).to(tl.float32)
+                        rel = _load_relative_scale(
+                            SR + r[None, :] * (K // GROUP_SIZE) + c[:, None] // GROUP_SIZE,
+                            mask, REL_FP8)
                         level = tl.load(CB + code).to(tl.float32)
                         qw = tl.clamp(libdevice.rint(level * rel), -127., 127.).to(tl.int8)
                     acc = tl.dot(x, qw, acc)
@@ -161,6 +198,7 @@ def _geometry(weight, bank):
             or getattr(p, "group_size", None) != 16
             or cb is None or cb.numel() != 2 ** bits or channel is None or rel is None
             or rel.shape != (q.shape[0], k // 16)
+            or rel.dtype not in (torch.float8_e4m3fn, torch.float32, torch.float16, torch.bfloat16)
             or channel.numel() != q.shape[0]
             or any(not t.is_contiguous() for t in (cb, rel, channel))):
         return None
@@ -180,19 +218,23 @@ def eligible(packed, x):
 
 def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=None):
     k, n, bits, group_size, rel, channel, cb = _geometry(weight, bank)
+    if bits != 8:
+        rel, rel_fp8 = relative_scale_storage(rel)
+    else:
+        rel_fp8 = False
     if plan is not None:
         order, offsets, starts, tile_expert = plan
         _grouped_gemm[(tile_expert.numel(), triton.cdiv(n, 32))](
             xq, xs, weight._qdata, rel, channel, cb,
             route, order, offsets, starts, tile_expert, output,
             K=k, N=n, ROW_BYTES=k * bits // 8, GROUP_SIZE=group_size,
-            BITS=bits, GROUP=group, TOPK=topk, FIRST=first, E=route.shape[0],
+            BITS=bits, REL_FP8=rel_fp8, GROUP=group, TOPK=topk, FIRST=first, E=route.shape[0],
             BM=16, BN=32, BK=64, num_warps=4)
         return
     _grouped_gemv[(ids.numel(), triton.cdiv(n, 4))](
         xq, xs, weight._qdata, rel, channel, cb,
         route, ids, output, K=k, N=n, ROW_BYTES=k * bits // 8,
-        GROUP_SIZE=group_size, BITS=bits, GROUP=group, TOPK=topk,
+        GROUP_SIZE=group_size, BITS=bits, REL_FP8=rel_fp8, GROUP=group, TOPK=topk,
         FIRST=first, BLOCK_N=4, BLOCK_K=256, num_warps=4)
 
 
