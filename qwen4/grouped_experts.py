@@ -84,6 +84,44 @@ def _tune_gemm(launch, output, key):
     return best
 
 
+def _graph_kernel_ms(fn, device, repeats=16):
+    """Measure stateless GPU work without repeated Python dispatch gaps.
+
+    The caller owns a live native bank lease throughout this function. Never
+    capture casts, native paging, a model forward, or recurrent cache writes.
+    These are warm-cache microbenchmarks, not end-to-end throughput claims.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Cannot benchmark inside another CUDA graph")
+    try:
+        import comfy.model_prefetch as native
+        if getattr(native,"malloc_graph_recording",lambda:False)():
+            raise RuntimeError("Cannot benchmark inside native allocation recording")
+    except ImportError:
+        pass
+    with torch.cuda.device(device):
+        current=torch.cuda.current_stream(device)
+        stream=torch.cuda.Stream(device=device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            fn()  # compile and warm on the actual capture stream
+        current.wait_stream(stream)
+        graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph,stream=stream,capture_error_mode="thread_local"):
+            for _ in range(repeats):
+                fn()
+        graph.replay()
+        start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+        start.record(current)
+        for _ in range(3):
+            graph.replay()
+        end.record(current)
+        end.synchronize()
+        ms=start.elapsed_time(end)/(3*repeats)
+        del graph  # graph must not outlive the native bank lease
+        return ms
+
+
 def _tune_decode(launch, output, key):
     """Tune only a complete resident bank, outside CUDA graph capture.
 
@@ -100,14 +138,7 @@ def _tune_decode(launch, output, key):
         try:
             launch(tile)
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            for _ in range(8):
-                launch(tile)
-            end.record()
-            end.synchronize()
-            times[tile] = start.elapsed_time(end) / 8
+            times[tile] = _graph_kernel_ms(lambda: launch(tile),output.device)
         except Exception as exc:
             if fatal_cuda_error(exc) or tile == _DECODE_BASE_TILE:
                 raise
@@ -117,7 +148,7 @@ def _tune_decode(launch, output, key):
     if len(_DECODE_TILES) >= 128:
         _DECODE_TILES.clear()
     _DECODE_TILES[key] = best
-    LOG.info("Qwen4 decode DP4A tuning: geometry=%s timings_ms=%s selected=%s",
+    LOG.info("Qwen4 decode DP4A graph tuning: geometry=%s warm_kernel_ms=%s selected=%s",
              key, {str(k): round(v, 4) for k,v in times.items()}, best)
     return best
 
@@ -768,17 +799,82 @@ def _down_reduce_launch(down, middle, ids, scores, tile):
     return out
 
 
-def _down_reduce_timed(fn, repeats=8):
-    # Compilation and allocator warmup are deliberately excluded.
-    fn()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(repeats):
-        fn()
-    end.record()
-    end.synchronize()
-    return start.elapsed_time(end) / repeats
+def _fused_stage_graph_tuning(packed,x,ids,*,scores=None,activation=None):
+    """Compare raw fused vs separate GPU stages under one native cast lease.
+
+    Both alternatives consume identical prequantized activations and route
+    indices. Common casts, ConvRot, and (for down) sorting are outside timing.
+    No graph or derived weight survives lease release. Candidates are checked
+    against the baseline before timing and independently on actual banks later.
+    """
+    from .kernel_errors import fatal_cuda_error
+    bank=packed.banks[0]
+    x=x.contiguous()
+    ids=ids.contiguous()
+    first=scores is None
+    q,xs=quantize_decode_activation(x)
+    route=packed._qwen4_gpu_routes[str(x.device)]
+    topk=ids.shape[-1]
+    if not first:
+        scores=scores.contiguous()
+        order=ids.argsort(dim=-1,stable=True).contiguous()
+    with bank._cast_bank(x) as (weight,bias):
+        geo=_geometry(weight,bank)
+        if geo is None or bias is not None:
+            raise RuntimeError("Incompatible native bank for graph tuning")
+        k,n,bits,_,rel,channel,cb=geo
+        rel,fp8=relative_scale_storage(rel)
+        if bits!=3 or not fp8:
+            raise RuntimeError("Graph tuning requires W3A8 FP8 scales")
+        lut=decode_lut(bank,cb,x.device)
+        values=torch.empty((ids.numel(),n),device=x.device,dtype=x.dtype)
+        if first:
+            h=n//2
+            out=torch.empty((ids.numel(),h),device=x.device,dtype=x.dtype)
+            options=_FUSED_GATE_CANDIDATES
+        else:
+            out=torch.empty((1,n),device=x.device,dtype=x.dtype)
+            options=_FUSED_DOWN_CANDIDATES
+
+        def separate():
+            _launch(q,xs,weight,bank,route,ids,values,0,first,topk,tune=True)
+            if first:
+                g,u=values.chunk(2,dim=-1)
+                return activation(g)*u
+            if getattr(packed,"_qwen4_reduce_failed",False):
+                return reduce_experts(values,ids,scores,x.dtype,fused=False)
+            _reduce_experts[(1,triton.cdiv(n,256))](
+                values,scores,order,out,n,topk,256,num_warps=4,enable_fp_fusion=False)
+            return out
+
+        def fused(tile):
+            bn,bk4,warps=tile
+            if first:
+                _w3a8_gate_swiglu[(ids.numel(),triton.cdiv(h,bn))](
+                    q.view(torch.int32),xs,weight._qdata,rel,channel,lut,
+                    route,ids,out,K=k,H=h,BN=bn,BK4=bk4,num_warps=warps,
+                    enable_fp_fusion=False)
+            else:
+                _w3a8_down_reduce[(triton.cdiv(n,bn),)](
+                    q.view(torch.int32),xs,weight._qdata,rel,channel,lut,
+                    route,ids,scores,order,out,K=k,N=n,TOPK=topk,
+                    E=triton.next_power_of_2(topk),BN=bn,BK4=bk4,
+                    num_warps=warps,enable_fp_fusion=False)
+            return out
+
+        expected=separate().clone()
+        baseline=_graph_kernel_ms(separate,x.device)
+        candidates={}
+        for tile in options:
+            try:
+                torch.testing.assert_close(fused(tile),expected,rtol=0,atol=0)
+                candidates[tile]=_graph_kernel_ms(lambda:fused(tile),x.device)
+            except Exception as exc:
+                if fatal_cuda_error(exc):
+                    raise
+                LOG.info("Qwen4 fused graph tile %s rejected: %s",
+                         tile,str(exc).splitlines()[0])
+        return baseline,candidates
 
 
 def _try_fused_down(down, middle, ids, scores, dtype):
@@ -824,20 +920,8 @@ def _try_fused_down(down, middle, ids, scores, dtype):
         return reference
     try:
         if tile is None:
-            baseline_ms = _down_reduce_timed(
-                lambda: _project_reduce(down, middle, ids, scores, dtype, None))
-            candidates = {}
-            for candidate in _FUSED_DOWN_CANDIDATES:
-                try:
-                    fn = lambda: _down_reduce_launch(down, middle, ids, scores, candidate)
-                    actual = fn()
-                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-                    candidates[candidate] = _down_reduce_timed(fn)
-                except Exception as exc:
-                    if fatal_cuda_error(exc):
-                        raise
-                    LOG.info("Qwen4 fused down tile %s rejected: %s", candidate,
-                             str(exc).splitlines()[0])
+            baseline_ms,candidates = _fused_stage_graph_tuning(
+                down,middle,ids,scores=scores)
             if candidates:
                 best = min(candidates, key=candidates.get)
                 if candidates[best] < baseline_ms * .95:
@@ -845,7 +929,7 @@ def _try_fused_down(down, middle, ids, scores, dtype):
             if len(_FUSED_DOWN_TILES) >= 128:
                 _FUSED_DOWN_TILES.clear()
             _FUSED_DOWN_TILES[key] = tile
-            LOG.info("Qwen4 fused down tuning: geometry=%s separate_ms=%.4f fused_ms=%s selected=%s",
+            LOG.info("Qwen4 fused down graph tuning: geometry=%s separate_kernel_ms=%.4f fused_kernel_ms=%s selected=%s",
                      key, baseline_ms, {str(t): round(v, 4) for t,v in candidates.items()}, tile)
         if tile is not None:
             # Every individual bank must independently pass exact parity.
@@ -958,19 +1042,8 @@ def _try_fused_gate(gate, x, ids, activation):
     tile = _FUSED_GATE_TILES.get(key)
     try:
         if tile is None:
-            baseline_ms = _down_reduce_timed(
-                lambda: _gate_swiglu_reference(gate,x,ids,activation))
-            candidates = {}
-            for candidate in _FUSED_GATE_CANDIDATES:
-                try:
-                    fn = lambda: _gate_swiglu_launch(gate,x,ids,candidate)
-                    torch.testing.assert_close(fn(),reference,rtol=0,atol=0)
-                    candidates[candidate] = _down_reduce_timed(fn)
-                except Exception as exc:
-                    if fatal_cuda_error(exc):
-                        raise
-                    LOG.info("Qwen4 fused gate tile %s rejected: %s",candidate,
-                             str(exc).splitlines()[0])
+            baseline_ms,candidates = _fused_stage_graph_tuning(
+                gate,x,ids,activation=activation)
             if candidates:
                 best = min(candidates,key=candidates.get)
                 if candidates[best] < baseline_ms*.95:
@@ -978,7 +1051,7 @@ def _try_fused_gate(gate, x, ids, activation):
             if len(_FUSED_GATE_TILES)>=128:
                 _FUSED_GATE_TILES.clear()
             _FUSED_GATE_TILES[key]=tile
-            LOG.info("Qwen4 fused gate tuning: geometry=%s separate_ms=%.4f fused_ms=%s selected=%s",
+            LOG.info("Qwen4 fused gate graph tuning: geometry=%s separate_kernel_ms=%.4f fused_kernel_ms=%s selected=%s",
                      key,baseline_ms,{str(t):round(v,4) for t,v in candidates.items()},tile)
         if tile is not None:
             torch.testing.assert_close(_gate_swiglu_launch(gate,x,ids,tile),
