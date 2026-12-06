@@ -12,7 +12,7 @@ ordinary execution on the same input and, for recurrent layers, same state.
 import logging
 import threading
 from contextlib import contextmanager
-from types import MethodType, SimpleNamespace
+from types import MethodType
 import torch
 
 LOG = logging.getLogger("native_llm_api.qwen4.compiler")
@@ -52,6 +52,35 @@ def check_outputs(actual, expected, actual_states, expected_states):
             torch.testing.assert_close(a,b,rtol=0,atol=0)
 
 
+class _AllocationContext:
+    """Kitchen's native pause is not nesting-aware. Keep it paused outside
+    our recorded segments, including during eager parity checks and QSA."""
+    def __init__(self, compiler, prior):
+        self.compiler=compiler
+        self.prior=prior
+        self.thread=threading.get_ident()
+        self.depth=0
+
+    def __enter__(self):
+        if threading.get_ident()!=self.thread:
+            return self.prior.__enter__()
+        self.depth+=1
+        if self.depth==1:
+            self.compiler._recorder.pause()
+        return self
+
+    def __exit__(self,*args):
+        if threading.get_ident()!=self.thread:
+            return self.prior.__exit__(*args)
+        self.depth-=1
+        if self.depth==0 and args[0] is None:
+            if self.compiler.recording_segment:
+                self.compiler._recorder.resume()
+            else:
+                self.compiler._recorder.pause()
+        return False
+
+
 class Segment:
     def __init__(self, layer, x, kind, tensors):
         # The proxy owns only compiler metadata. Use the real decoder unit as
@@ -79,6 +108,7 @@ class DecodeCompiler:
         self.enabled = False
         self.active = False
         self.inside = False
+        self.recording_segment = False
         self.segments = {}
         self.originals = []
         self.steps = 0
@@ -113,6 +143,13 @@ class DecodeCompiler:
                 or threading.get_ident() in native.MALLOC_GRAPHS):
             LOG.info("Qwen4 compiler: native APIs disabled, busy or incompatible; using eager")
             return
+        try:
+            from comfy_kitchen.allocation import allocation_context, set_allocation_context
+        except ImportError:
+            LOG.info("Qwen4 compiler: native Kitchen allocation context unavailable; using eager")
+            return
+        self.get_allocation_context=allocation_context
+        self.set_allocation_context=set_allocation_context
         self.native = native
         self.mm = mm
         self.enabled = True
@@ -232,6 +269,7 @@ class DecodeCompiler:
         # Request-local queues are drained immediately, so a QSA or PLE
         # forward never inherits a stale lease from the preceding segment.
         seg.queue=[None,layer,None]
+        self.recording_segment=True
         self._recorder.resume()
         try:
             self.native.prefetch_queue_pop(seg.queue,self.device,seg.proxy,
@@ -244,6 +282,8 @@ class DecodeCompiler:
             raise
         else:
             self._recorder.pause()
+        finally:
+            self.recording_segment=False
         seg.calls+=1
         new_graph=getattr(seg.proxy,"_comfy_graph",None)
         if new_graph is not None and new_graph is old_graph:
@@ -284,14 +324,20 @@ class DecodeCompiler:
         if not self.enabled or number<=2:
             yield
             return
-        self.native.malloc_graph_begin(self.device)
+        prior = self.get_allocation_context()
+        # begin() may initialize a native recording; mark ownership first so
+        # cleanup still runs if native initialization raises halfway through.
         self.owned=True
+        self.native.malloc_graph_begin(self.device)
         self._recorder=self.native.MALLOC_GRAPHS.get(threading.get_ident())
         if self._recorder is None:
             self.enabled=False
+            self.set_allocation_context(prior)
             yield
             return
         self._recorder.pause()
+        guard=_AllocationContext(self,self.get_allocation_context())
+        self.set_allocation_context(guard)
         self.active=True
         try:
             yield
@@ -305,6 +351,8 @@ class DecodeCompiler:
             self.steps+=1
         finally:
             self.active=False
+            if self.get_allocation_context() is guard:
+                self.set_allocation_context(prior)
 
     def __exit__(self, exc_type, exc, tb):
         self.active=False
@@ -313,7 +361,10 @@ class DecodeCompiler:
             if self.owned:
                 # Complete previously submitted work before unpinning or
                 # destroying graph-owned storage, including failure paths.
-                self.mm.synchronize()
+                try:
+                    self.mm.synchronize()
+                except Exception as e:
+                    error=error or e
                 for seg in self.segments.values():
                     try:
                         self._drain(seg)
