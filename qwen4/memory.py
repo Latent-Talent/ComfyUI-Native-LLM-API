@@ -150,6 +150,12 @@ class CPUEmbeddingTable:
         return table
 
     def gather_sorted(self, indices, dtype):
+        entry=getattr(self,"_native_host_entry",None)
+        if entry is not None:
+            return entry.gather(indices,dtype,self._gather_sorted_from)
+        return self._gather_sorted_from(indices,dtype,self.weight,self.scale)
+
+    def _gather_sorted_from(self, indices, dtype, weight, scale):
         """Gather only requested rows. NumPy avoids PyTorch's CPU thread pool
         for these small, random, memory-bound operations. BF16 source data is
         read as raw uint16, not converted or expanded in its entirety.
@@ -162,26 +168,26 @@ class CPUEmbeddingTable:
         pieces = []
         for start in range(0, len(indices), self.chunk_rows):
             local = indices[start:start+self.chunk_rows]
-            if self.weight.dtype == torch.int8 and self.scale.dtype in (
+            if weight.dtype == torch.int8 and scale.dtype in (
                     torch.float16, torch.bfloat16, torch.float32, torch.float64):
-                rows = self.weight.numpy()[local].astype(np.float32)
-                if self.scale.dtype == torch.bfloat16:
-                    raw = self.scale.view(torch.uint16).numpy()[local]
+                rows = weight.numpy()[local].astype(np.float32)
+                if scale.dtype == torch.bfloat16:
+                    raw = scale.view(torch.uint16).numpy()[local]
                     scales = (raw.astype(np.uint32) << np.uint32(16)).view(np.float32)
                 else:
-                    scales = self.scale.numpy()[local].astype(np.float32, copy=False)
+                    scales = scale.numpy()[local].astype(np.float32, copy=False)
                 values = rows * scales
                 out = (_float32_to_bfloat16(values) if dtype == torch.bfloat16
                        else torch.from_numpy(values))
-            elif self.scale is None and self.weight.dtype == torch.bfloat16:
-                out = torch.from_numpy(self.weight.view(torch.uint16).numpy()[local]).view(torch.bfloat16)
-            elif self.scale is None and self.weight.dtype in (torch.float16,torch.float32,torch.float64):
-                out = torch.from_numpy(self.weight.numpy()[local])
+            elif scale is None and weight.dtype == torch.bfloat16:
+                out = torch.from_numpy(weight.view(torch.uint16).numpy()[local]).view(torch.bfloat16)
+            elif scale is None and weight.dtype in (torch.float16,torch.float32,torch.float64):
+                out = torch.from_numpy(weight.numpy()[local])
             else:
                 ix = torch.from_numpy(local)
-                out = self.weight.index_select(0, ix)
-                if self.scale is not None:
-                    out = out.float() * self.scale.index_select(0, ix).float()
+                out = weight.index_select(0, ix)
+                if scale is not None:
+                    out = out.float() * scale.index_select(0, ix).float()
             pieces.append(out.to(dtype=dtype))
         return pieces[0] if len(pieces)==1 else torch.cat(pieces,dim=0)
 
