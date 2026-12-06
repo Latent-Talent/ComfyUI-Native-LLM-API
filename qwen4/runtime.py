@@ -171,6 +171,9 @@ def report_experts(model):
             decision = getattr(module, "_qwen4_fused_down_decision", None)
             if decision is not None and decision[1] is not None:
                 banks["fused_w3a8_down"] += 1
+            gate = getattr(module, "_qwen4_fused_gate_decision", None)
+            if gate is not None and gate[1] is not None and gate[2]>=2:
+                banks["fused_w3a8_gate"] += 1
             if getattr(module, "_qwen4_reduce_failed", False):
                 banks["reduce_fallback"] += 1
     LOG.info("Qwen4 optimized expert dispatch (layer counts): %s", dict(counts))
@@ -875,8 +878,10 @@ class Qwen4TextEncoder(nn.Module):
             from .host_ple import PrefillPipeline
             from .prefill_quant import shared_quant_context
             from .prefill_delta import prefill_delta_context
-            use_pipeline = (self.prefill_pipeline and self.host_embedding_mode in ("ram","native")
-                            and device.type=="cuda" and not self.profile_prefill)
+            # Demand-driven mapped rows use the same locked, CPU-only
+            # lookahead. Overlap their reads with the preceding GPU chunk.
+            use_pipeline = (self.prefill_pipeline and device.type=="cuda"
+                            and not self.profile_prefill)
             prefill_wait_ms=0.
             prefill_reads=prefill_hits=0
             LOG.info("Qwen4 prefill policy: gemm=%s row_cache=%s pipeline=%s",
@@ -952,63 +957,71 @@ class Qwen4TextEncoder(nn.Module):
             ple_decode_hits = ple_decode_reads = 0
             steady_started = None
             steady_tokens = 0
+            trace_token = min(64,max(1,max_length-1))
             for _ in range(max_length):
-                mm.throw_exception_if_processing_interrupted()
-                nxt = sampler.sample(logits)
-                if nxt in self.stop_ids:
-                    break
-                generated.append(nxt)
-                sampler.append(nxt)
-                report_generated_tokens(generated)
-                if len(generated) == 16:
-                    steady_started = perf_counter()
-                    steady_tokens = len(generated)
-                if len(generated) % 32 == 0:
-                    elapsed = perf_counter() - decode_started
-                    LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s; PLE host %.2fms/forward hits=%d backing_reads=%d",
-                             len(generated), len(generated) / max(elapsed, 1e-9),
-                             ple_decode_ms/max(1,ple_decode_steps), ple_decode_hits, ple_decode_reads)
-                if len(generated) >= max_length:
-                    break
-                decode_ids.fill_(nxt)
-                decode_positions.fill_(len(history) + len(generated) - 1)
-                if decode_delta is not None:
-                    decode_positions.add_(decode_delta)
-                decode_position = decode_positions
-                # One diagnostic token only, outside the regular steady-state
-                # path. Never synchronize per layer unless explicitly requested.
-                context_len = self.host_ple.context_len if self.host_ple is not None else 0
-                context = (history[-context_len:] + generated[-context_len-1:-1])[-context_len:] if context_len else []
-                with self.prepare_ple([nxt], context, cache, device) as stats, ExitStack() as diagnostics:
-                    if self.profile_decode and len(generated) == 8 and not compiler.enabled:
-                        diagnostics.enter_context(profile_decode_step(self, device))
-                    elif self.profile_decode and len(generated) == 12:
-                        # Separate activity trace: no synchronous module hooks.
-                        from .decode_trace import trace_decode_step
-                        diagnostics.enter_context(trace_decode_step(device))
-                    # Token is already known on CPU; do not synchronize a
-                    # GPU index back to the host for the CPU-resident table.
-                    embedding = self.transformer.embed_tokens
-                    input_embeds = (embedding.table.lookup(
-                        torch.tensor([[nxt]],dtype=torch.long,device="cpu"),device,embedding.dtype)
-                        if isinstance(embedding,CPUEmbedding) else None)
-                    with compiler.step(len(generated)):
-                        hidden = compiler.direct_forward(decode_ids, decode_position, cache, input_embeds)
-                        if hidden is None:
-                            with compiler.probe_direct(decode_ids, decode_position, cache, input_embeds):
-                                if input_embeds is None:
-                                    out = self.transformer(input_ids=decode_ids,
-                                                           position_ids=decode_position, cache=cache, use_cache=True)
-                                else:
-                                    out = self.transformer(inputs_embeds=input_embeds,ple_input_ids=decode_ids,
-                                                           position_ids=decode_position,cache=cache,use_cache=True)
-                            cache = out.cache
-                            hidden = out.last_hidden_state
-                    logits = self.lm_head(hidden[:, -1, :])[0]
-                ple_decode_ms += stats["host_ms"]
-                ple_decode_steps += 1
-                ple_decode_hits += stats["cache_hits"]
-                ple_decode_reads += stats["backing_reads"]
+                tracing = self.profile_decode and len(generated)+1==trace_token
+                if tracing:
+                    from .decode_trace import trace_decode_step
+                    trace = trace_decode_step(device,phase="steady_decode_full_token")
+                    phase = torch.profiler.record_function
+                else:
+                    trace = nullcontext()
+                    phase = lambda _name: nullcontext()
+                with trace:
+                    mm.throw_exception_if_processing_interrupted()
+                    with phase("qwen4.sample"):
+                        nxt = sampler.sample(logits)
+                    if nxt in self.stop_ids:
+                        break
+                    generated.append(nxt)
+                    sampler.append(nxt)
+                    report_generated_tokens(generated)
+                    if len(generated) == 16:
+                        steady_started = perf_counter()
+                        steady_tokens = len(generated)
+                    if len(generated) % 32 == 0:
+                        elapsed = perf_counter() - decode_started
+                        LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s; PLE host %.2fms/forward hits=%d backing_reads=%d",
+                                 len(generated), len(generated) / max(elapsed, 1e-9),
+                                 ple_decode_ms/max(1,ple_decode_steps), ple_decode_hits, ple_decode_reads)
+                    if len(generated) >= max_length:
+                        break
+                    decode_ids.fill_(nxt)
+                    decode_positions.fill_(len(history) + len(generated) - 1)
+                    if decode_delta is not None:
+                        decode_positions.add_(decode_delta)
+                    decode_position = decode_positions
+                    # One diagnostic token only, outside the regular steady-state
+                    # path. Never synchronize per layer unless explicitly requested.
+                    context_len = self.host_ple.context_len if self.host_ple is not None else 0
+                    context = (history[-context_len:] + generated[-context_len-1:-1])[-context_len:] if context_len else []
+                    with phase("qwen4.forward_including_ple"), self.prepare_ple([nxt], context, cache, device) as stats, ExitStack() as diagnostics:
+                        if self.profile_decode and len(generated) == 8 and not compiler.enabled and trace_token!=8:
+                            diagnostics.enter_context(profile_decode_step(self, device))
+                        # Token is already known on CPU; do not synchronize a
+                        # GPU index back to the host for the CPU-resident table.
+                        embedding = self.transformer.embed_tokens
+                        input_embeds = (embedding.table.lookup(
+                            torch.tensor([[nxt]],dtype=torch.long,device="cpu"),device,embedding.dtype)
+                            if isinstance(embedding,CPUEmbedding) else None)
+                        with phase("qwen4.decoder"), compiler.step(len(generated)):
+                            hidden = compiler.direct_forward(decode_ids, decode_position, cache, input_embeds)
+                            if hidden is None:
+                                with compiler.probe_direct(decode_ids, decode_position, cache, input_embeds):
+                                    if input_embeds is None:
+                                        out = self.transformer(input_ids=decode_ids,
+                                                               position_ids=decode_position, cache=cache, use_cache=True)
+                                    else:
+                                        out = self.transformer(inputs_embeds=input_embeds,ple_input_ids=decode_ids,
+                                                               position_ids=decode_position,cache=cache,use_cache=True)
+                                cache = out.cache
+                                hidden = out.last_hidden_state
+                        with phase("qwen4.lm_head"):
+                            logits = self.lm_head(hidden[:, -1, :])[0]
+                    ple_decode_ms += stats["host_ms"]
+                    ple_decode_steps += 1
+                    ple_decode_hits += stats["cache_hits"]
+                    ple_decode_reads += stats["backing_reads"]
             finished = clock()
             report_experts(self)
             log_cache_storage("final", cache)
