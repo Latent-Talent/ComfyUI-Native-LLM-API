@@ -55,9 +55,9 @@ class Qwen4CLIPLoader:
             "prefill_row_cache": (["normal","bypass"], {"default":"normal","tooltip":"Bypass the decoded PLE row cache during prefill only to measure fresh-row lookup. All transformer layers still execute, even in normal mode."}),
             "prefill_pipeline": ("BOOLEAN", {"default":True,"tooltip":"Experimental one-chunk CPU PLE lookahead for RAM-backed tables; overlaps host preparation with GPU prefill. Disabled while profiling."}),
             "decode_engine": (["eager", "allocations", "graph"], {"default": "graph", "tooltip": "Experimental: allocations uses native AIMDO allocation recording for fixed decode segments; graph additionally captures and replays recurrent blocks and stateless MLP tails. Requires dynamic VRAM, preallocated cache, whole expert banks, hyper fusion and auto experts. No reload when changed."}),
-            "decode_graph_group_size": ("INT", {"default":3,"min":1,"max":4,"step":1,"tooltip":"Maximum consecutive non-PLE recurrent layers in one native CUDA graph. 1 retains per-layer graphs; larger groups reduce dispatch but pin more weights per segment. QSA and PLE remain boundaries. Graph mode only."}),
-            "decode_qsa_graph": ("BOOLEAN", {"default":False,"tooltip":"Experimental: capture complete indexed-attention layers using a fixed-capacity compressed QSA cache. Requires graph mode, preallocated cache and SDPA. Enable for benchmarking; dynamic reference path remains the default."}),
-            "host_embedding_mode": (["auto", "mapped", "ram"], {"default": "auto", "tooltip": "Auto copies immutable CPU embeddings into anonymous RAM only if host memory can also accommodate model weights and safety reserve. Mapped uses checkpoint-backed pages and a bounded hot-row cache. RAM requires sufficient available host memory; it is not GPU or pinned storage."}),
+            "decode_graph_group_size": ("INT", {"default":4,"min":1,"max":4,"step":1,"tooltip":"Maximum consecutive non-PLE layers in a native CUDA graph. With QSA graphs enabled, groups can include one indexed-attention layer. Native memory headroom may reduce the group size."}),
+            "decode_qsa_graph": ("BOOLEAN", {"default":True,"tooltip":"Capture indexed-attention layers using fixed-capacity QSA storage and mixed-layer graphs. Direct indexed attention is selected only after parity and speed checks. Requires graph mode, preallocated cache and SDPA."}),
+            "host_embedding_mode": (["auto", "mapped", "ram"], {"default": "auto", "tooltip": "Auto uses reclaimable native AIMDO host blocks when supported, with mapped fallback for uncommitted blocks. Mapped retains checkpoint-backed storage. RAM requires full host residency; embedding storage is not CUDA-pinned."}),
         }}
 
     RETURN_TYPES = ("CLIP",)
@@ -78,7 +78,7 @@ class Qwen4CLIPLoader:
                   ple_convolution="auto", qsa_attention="sdpa", layer_prefetch=False, hyper_fusion=True,
                   ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="graph",
                   prefill_gemm="tuned", prefill_row_cache="normal", prefill_pipeline=True,
-                  prefill_shared_quant=True, prefill_deltanet="fla", decode_graph_group_size=3, decode_qsa_graph=False):
+                  prefill_shared_quant=True, prefill_deltanet="fla", decode_graph_group_size=4, decode_qsa_graph=True):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
