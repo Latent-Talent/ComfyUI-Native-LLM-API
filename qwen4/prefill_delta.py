@@ -77,10 +77,19 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
     # ordinary (non-recording) cache, no packed/variable-length inputs.
     b,t,_=hidden_states.shape
     recurrent=cache.get_recurrent_state(module.layer_idx,state_idx=0)
-    mixed=module.in_proj_qkv(hidden_states).transpose(1,2)
-    z=module.in_proj_z(hidden_states).reshape(b,t,-1,module.head_v_dim)
-    beta=module.in_proj_b(hidden_states).sigmoid()
-    a=module.in_proj_a(hidden_states)
+    if recurrent_step:
+        from .decode_quant import shared_decode_projections
+        mixed,z,beta,a=shared_decode_projections(
+            module,"deltanet",hidden_states,
+            (module.in_proj_qkv,module.in_proj_z,module.in_proj_b,module.in_proj_a))
+        mixed=mixed.transpose(1,2)
+        z=z.reshape(b,t,-1,module.head_v_dim)
+        beta=beta.sigmoid()
+    else:
+        mixed=module.in_proj_qkv(hidden_states).transpose(1,2)
+        z=module.in_proj_z(hidden_states).reshape(b,t,-1,module.head_v_dim)
+        beta=module.in_proj_b(hidden_states).sigmoid()
+        a=module.in_proj_a(hidden_states)
     mixed=ref.causal_conv1d_forward(module.conv1d,mixed,cache,module.layer_idx,
                                     activation=module.activation,**kwargs).transpose(1,2)
     q,k,v=mixed.split((module.key_dim,module.key_dim,module.value_dim),dim=-1)
