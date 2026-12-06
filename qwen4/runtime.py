@@ -1171,8 +1171,9 @@ def build_clip(path, arguments, force_full=False):
                     # Existing native text pins already consume part of the
                     # future-weight reserve; do not reserve their bytes twice.
                     native_ram=getattr(type(self.patcher),"loaded_ram_size",None)
-                    already=int(native_ram(self.patcher)) if callable(native_ram) else 0
-                    reserve=max(6<<30,runtime.host_embedding_reserve-max(0,already))
+                    def reserve():
+                        already=int(native_ram(self.patcher)) if callable(native_ram) else 0
+                        return max(6<<30,runtime.host_embedding_reserve-max(0,already))
                     runtime.host_embedding_mode=store.prepare(
                         reserve,mm.throw_exception_if_processing_interrupted,
                         strict=runtime.host_embedding_requested=="ram")
