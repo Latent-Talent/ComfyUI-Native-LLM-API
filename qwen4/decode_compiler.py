@@ -83,13 +83,38 @@ class _AllocationContext:
         return False
 
 
+def recurrent_groups(layers, limit):
+    """Partition only contiguous recurrent, non-PLE layers.
+
+    Attention and PLE are hard boundaries. Never pad a group with a layer
+    whose forward reads dynamic token positions or host-prepared rows.
+    """
+    groups={}
+    current=[]
+    def flush():
+        if len(current)>1:
+            groups[current[0]]=tuple(current)
+        current.clear()
+    for i,layer in enumerate(layers):
+        if layer.layer_type!="linear_attention" or getattr(layer,"ple",None) is not None:
+            flush()
+            continue
+        current.append(i)
+        if len(current)>=limit:
+            flush()
+    flush()
+    return groups
+
+
 class Segment:
-    def __init__(self, layer, x, kind, tensors):
+    def __init__(self, layer, x, kind, tensors, roots=None):
         # The proxy owns only compiler metadata. Use the real decoder unit as
         # the queue root; its _v_block describes all managed weight addresses.
         self.proxy = torch.nn.Module()
         self.proxy._v_block = layer._v_block
         self.layer = layer
+        self.roots = tuple(roots) if roots is not None else (layer,)
+        self.block_ids = tuple(root._v_block for root in self.roots)
         self.kind = kind
         self.x = torch.empty_like(x)
         self.y = torch.empty_like(x)
@@ -108,6 +133,10 @@ class DecodeCompiler:
         self.runtime = runtime
         self.device = device
         self.mode = runtime.decode_engine
+        self.group_size = getattr(runtime,"decode_graph_group_size",1) if self.mode=="graph" else 1
+        self.groups = {}
+        self.completed = {}
+        self.forward_methods = {}
         self.enabled = False
         self.active = False
         self.inside = False
@@ -165,27 +194,76 @@ class DecodeCompiler:
     def __enter__(self):
         if not self.enabled:
             return self
-        for index, layer in enumerate(self.runtime.transformer.layers):
-            original = layer.forward
+        layers=self.runtime.transformer.layers
+        self.groups=recurrent_groups(layers,self.group_size)
+        self.forward_methods={i:layer.forward for i,layer in enumerate(layers)}
+        for index, layer in enumerate(layers):
+            original = self.forward_methods[index]
             # Preserve instance-local hyper fusion and remove only our wrapper.
             old = vars(layer).get("forward")
             had = "forward" in vars(layer)
             self.originals.append((layer,had,old))
             layer._qwen4_decode_compiler = self
             def wrapped(mod, hidden_states, *args, _original=original, _index=index, **kwargs):
+                if self.active and not self.inside and _index in self.completed:
+                    # The leader already ran this layer with the same input
+                    # chain/cache. Never silently skip an unexpected call.
+                    result,cache=self.completed.pop(_index)
+                    if hidden_states is not result or kwargs.get("cache") is not cache:
+                        raise RuntimeError("Qwen4 grouped decode layer order changed")
+                    return hidden_states
                 if (self.active and not self.inside and mod.layer_type == "linear_attention"
                         and getattr(mod,"ple",None) is None
                         and kwargs.get("conv_mask") is None
                         and not kwargs.get("output_attentions",False)):
                     cache=kwargs.get("cache")
+                    group=self.groups.get(_index)
+                    if group is not None and not args:
+                        result=self.try_group(group,hidden_states,kwargs)
+                        if result is not None:
+                            return result
                     states=recurrent_tensors(cache,_index,self.device)
                     if states:
                         return self.run(mod, hidden_states, "recurrent",
                             lambda x:_original(x,*args,**kwargs), states)
                 return _original(hidden_states,*args,**kwargs)
             layer.forward = MethodType(wrapped,layer)
-        LOG.info("Qwen4 compiler: %s, fixed recurrent layers and stateless MLP tails",self.mode)
+        LOG.info("Qwen4 compiler: %s, recurrent group limit=%d groups=%s",
+                 self.mode,self.group_size,list(self.groups.values()))
         return self
+
+    def try_group(self, indices, x, kwargs):
+        # Output-recording hooks require every individual layer result.
+        # Only ordinary inference with no such observers can be grouped.
+        cfg=self.runtime.transformer.config
+        for key in ("output_attentions","output_hidden_states","output_router_logits"):
+            if kwargs.get(key,False) or getattr(cfg,key,False):
+                return None
+        layers=tuple(self.runtime.transformer.layers[i] for i in indices)
+        if any(layer.training or layer._forward_hooks or layer._forward_pre_hooks
+               or layer._backward_hooks for layer in layers):
+            return None
+        if not all(self._eligible(layer,x) for layer in layers):
+            return None
+        states=[]
+        cache=kwargs.get("cache")
+        for index in indices:
+            tensors=recurrent_tensors(cache,index,self.device)
+            if not tensors:
+                return None
+            states.extend(tensors)
+        seg=self.segments.get((id(layers[0]),"recurrent_group"))
+        if seg is not None and seg.disabled:
+            return None
+        def core(value):
+            for index in indices:
+                value=self.forward_methods[index](value,**kwargs)
+            return value
+        result=self.run(layers[0],x,"recurrent_group",core,tuple(states),roots=layers,
+                        already_eligible=True)
+        for index in indices[1:]:
+            self.completed[index]=(result,cache)
+        return result
 
     def _eligible(self, layer, x):
         if not self.active or self.inside or not x.is_cuda or x.shape[:2] != (1,1):
@@ -251,18 +329,20 @@ class DecodeCompiler:
         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
         seg.disabled=True
 
-    def run(self, layer, x, kind, fn, states=()):
-        if not self._eligible(layer,x):
+    def run(self, layer, x, kind, fn, states=(), roots=None, already_eligible=False):
+        if not already_eligible and not self._eligible(layer,x):
             return fn(x)
         key=(id(layer),kind)
         seg=self.segments.get(key)
         if seg is None:
             # Recorder is paused between segments; these buffers must outlive
             # every recorded allocation scope and every replay.
-            seg=self.segments[key]=Segment(layer,x,kind,states)
+            seg=self.segments[key]=Segment(layer,x,kind,states,roots)
+        roots=tuple(roots) if roots is not None else (layer,)
         if (seg.disabled or seg.state_id!=tensor_identity(states)
                 or seg.x.shape!=x.shape or seg.x.dtype!=x.dtype
-                or seg.proxy._v_block!=layer._v_block):
+                or seg.roots!=roots
+                or seg.block_ids!=tuple(root._v_block for root in roots)):
             return fn(x)
         seg.x.copy_(x)
         old_graph=getattr(seg.proxy,"_comfy_graph",None)
@@ -281,7 +361,10 @@ class DecodeCompiler:
         # Same native queue contract used by ComfyUI's llama encoder.
         # Request-local queues are drained immediately, so a QSA or PLE
         # forward never inherits a stale lease from the preceding segment.
-        seg.queue=[None,layer,None]
+        # Native prefetch accepts a list of roots and validates every VBAR
+        # block signature before replay. Use the exact same ordered roots
+        # for the lifetime of the segment.
+        seg.queue=[None,list(roots) if len(roots)>1 else layer,None]
         self.recording_segment=True
         self._recorder.resume()
         try:
@@ -356,8 +439,11 @@ class DecodeCompiler:
         guard=_AllocationContext(self,self.get_allocation_context())
         self.set_allocation_context(guard)
         self.active=True
+        self.completed.clear()
         try:
             yield
+            if self.completed:
+                raise RuntimeError("Qwen4 grouped decode did not consume all layer outputs")
         except BaseException:
             # Do not retry a partially executed token: recurrent caches may
             # already have changed. __exit__ performs native abort/cleanup.
@@ -396,12 +482,13 @@ class DecodeCompiler:
                     finally:
                         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
                 counts={}
-                for kind in ("recurrent","mlp_tail"):
+                for kind in ("recurrent","recurrent_group","mlp_tail"):
                     items=[s for s in self.segments.values() if s.kind==kind]
                     counts[kind]={"segments":len(items),"verified":sum(s.verified for s in items),
                                   "captures":sum(s.captures for s in items),
                                   "replays":sum(s.replays for s in items),
-                                  "disabled":sum(s.disabled for s in items)}
+                                  "disabled":sum(s.disabled for s in items),
+                                  "layers":sum(len(s.roots) for s in items)}
                 LOG.info("Qwen4 compiler complete: mode=%s steps=%d %s skipped=%s",
                          self.mode,self.steps,counts,dict(self.skips))
         finally:
@@ -412,6 +499,9 @@ class DecodeCompiler:
                     del layer.forward
                 del layer._qwen4_decode_compiler
             self.originals.clear()
+            self.completed.clear()
+            self.forward_methods.clear()
+            self.groups.clear()
             self.segments.clear()
             self._recorder=None
         if error is not None and exc_type is None:
