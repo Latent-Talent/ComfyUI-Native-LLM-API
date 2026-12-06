@@ -109,15 +109,20 @@ class _Table:
                 block=self.blocks[0]
                 w,s=block.views if block.views is not None else block.sources
                 return read(indices,dtype,w,s)
+            if not len(indices):
+                return read(indices,dtype,*self.blocks[0].sources)
+            # Decode usually requests only one or two rows from each shard.
+            # Walk only the blocks containing selected IDs, not every block
+            # in the 20 GiB backing store. Indices are sorted by the caller.
+            block_ids=np.searchsorted(self.ends,indices,side="right")
+            cuts=np.flatnonzero(block_ids[1:]!=block_ids[:-1])+1
             pieces=[]
             first=0
-            for block,end in zip(self.blocks,np.searchsorted(indices,self.ends)):
-                if end>first:
-                    w,s=block.views if block.views is not None else block.sources
-                    pieces.append(read(indices[first:end]-block.first,dtype,w,s))
+            for end in (*cuts,len(indices)):
+                block=self.blocks[int(block_ids[first])]
+                w,s=block.views if block.views is not None else block.sources
+                pieces.append(read(indices[first:end]-block.first,dtype,w,s))
                 first=end
-            if not pieces:
-                return read(indices,dtype,*self.blocks[0].sources)
             return pieces[0] if len(pieces)==1 else torch.cat(pieces,dim=0)
 
 
