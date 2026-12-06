@@ -92,7 +92,7 @@ def checked(module,name,fast,reference,args):
         return result
     except Exception as exc:
         from .kernel_errors import fatal_cuda_error
-        if fatal_cuda_error(exc):
+        if fatal_cuda_error(exc) or (args[0].is_cuda and torch.cuda.is_current_stream_capturing()):
             raise
         setattr(module,failed,True)
         LOG.warning("Qwen4 fused %s unavailable: %s",name,exc)
@@ -124,6 +124,13 @@ def _decoder_forward(self,hidden_states,position_embeddings,attention_mask=None,
         hidden_states,_=self.self_attn(hidden_states,position_embeddings,
                                      attention_mask=attention_mask,cache=cache,**kwargs)
     hidden_states=checked(self,"hyper_inject_attn",inject,reference_inject,(hyper_input,hidden_states,weights))
+    compiler=getattr(self,"_qwen4_decode_compiler",None)
+    if compiler is not None:
+        return compiler.tail(self,hidden_states,lambda x:_mlp_tail(self,x))
+    return _mlp_tail(self,hidden_states)
+
+
+def _mlp_tail(self,hidden_states):
     hidden_states,hyper_input,weights=self.mlp_hyper_connection(hidden_states)
     hidden_states=self.mlp(hidden_states)
     return checked(self,"hyper_inject_mlp",inject,reference_inject,(hyper_input,hidden_states,weights))
