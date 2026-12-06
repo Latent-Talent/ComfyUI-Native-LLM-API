@@ -243,6 +243,67 @@ def assert_execution_ready(model, device, dynamic):
                            + ", ".join(bad[:8]) + "; use QWEN4_VRAM_MODE=full or update ComfyUI")
 
 
+def request_native_vram(patchers, scratch, mm):
+    """Bounded eager reclamation of other inactive dynamic model residency.
+
+    Native all-dynamic loading intentionally defers VBAR eviction. Qwen4
+    benefits from admitting its complete working set when it fits, because
+    repeated weight faults interrupt autoregressive decoding. Keep requested
+    models, their dependencies, and current-prompt models protected. Do not
+    force full load, clear all models, or bypass native model management.
+    """
+    if getattr(mm,"DISABLE_SMART_MEMORY",False):
+        return
+    if not all(callable(getattr(mm,n,None)) for n in
+               ("get_free_memory","get_total_memory","free_memory")):
+        return
+    requested=list(patchers)
+    for p in patchers:
+        dependencies=getattr(p,"model_patches_models",None)
+        if callable(dependencies):
+            requested.extend(dependencies())
+    requested=list({id(p.model):p for p in requested}.values())
+    devices={p.load_device for p in requested}
+    for device in devices:
+        if torch.device(device).type!="cuda":
+            continue
+        group=[p for p in requested if p.load_device==device]
+        if not all(p.is_dynamic() for p in group):
+            continue
+        reserved=getattr(mm,"extra_reserved_memory",lambda:0)()
+        headroom=max(0,int(scratch))+max(0,int(reserved))
+        # Do not chase impossible full residency on smaller devices.
+        size=sum(int(p.model_size()) for p in group)
+        remaining=sum(max(0,int(p.model_size())-int(p.loaded_size())) for p in group)
+        total=int(mm.get_total_memory(device))
+        target=min(total,headroom+remaining if size+headroom<=total else headroom)
+        before=int(mm.get_free_memory(device))
+        if before>=target:
+            continue
+        keep=[]
+        eligible=0
+        for entry in list(getattr(mm,"current_loaded_models",())):
+            p=entry.model
+            # Keep unknown/incompatible models, and let the ordinary native
+            # loader handle non-dynamic memory policy as it did before.
+            if p is None or p.load_device!=device or not p.is_dynamic() or any(
+                    p.model is want.model or p.is_clone(want) for want in group):
+                keep.append(entry)
+                continue
+            state=getattr(p.model,"dynamic_pins",{}).get(p.load_device)
+            if not isinstance(state,dict) or state.get("current_prompt",True):
+                keep.append(entry)
+                continue
+            eligible+=1
+        if eligible:
+            # Unlike all-dynamic admission, this bounded native call allows
+            # inactive VBARs to actually give up memory. No raw pointer edits.
+            mm.free_memory(target,device,keep_loaded=keep,for_dynamic=False)
+        after=int(mm.get_free_memory(device))
+        LOG.info("Qwen4 native VRAM admission: target=%.2f GiB available %.2f -> %.2f GiB inactive_candidates=%d target_met=%s",
+                 target/GIB,before/GIB,after/GIB,eligible,after>=target)
+
+
 def load_managed(patchers, scratch):
     import comfy.model_management as mm
     patchers = list(patchers)
@@ -252,6 +313,8 @@ def load_managed(patchers, scratch):
     if len(modes) != 1:
         raise RuntimeError("Qwen4 joint load requires consistent patcher residency modes")
     dynamic = modes.pop()
+    if dynamic:
+        request_native_vram(patchers,scratch,mm)
     mm.load_models_gpu(patchers, memory_required=int(scratch), force_full_load=not dynamic)
     for p in patchers:
         if dynamic and hasattr(p, "set_in_use_by_current_prompt"):
