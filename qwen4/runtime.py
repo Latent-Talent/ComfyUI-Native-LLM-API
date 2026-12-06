@@ -958,7 +958,10 @@ class Qwen4TextEncoder(nn.Module):
             steady_started = None
             steady_tokens = 0
             trace_token = min(64,max(1,max_length-1))
+            from .decode_timing import DecodeTiming
+            timing = DecodeTiming(device,enabled=not self.profile_decode)
             for _ in range(max_length):
+                meter = timing.begin(len(generated)+1)
                 tracing = self.profile_decode and len(generated)+1==trace_token
                 if tracing:
                     from .decode_trace import trace_decode_step
@@ -971,6 +974,8 @@ class Qwen4TextEncoder(nn.Module):
                     mm.throw_exception_if_processing_interrupted()
                     with phase("qwen4.sample"):
                         nxt = sampler.sample(logits)
+                    if meter is not None:
+                        meter.mark()
                     if nxt in self.stop_ids:
                         break
                     generated.append(nxt)
@@ -1004,6 +1009,8 @@ class Qwen4TextEncoder(nn.Module):
                         input_embeds = (embedding.table.lookup(
                             torch.tensor([[nxt]],dtype=torch.long,device="cpu"),device,embedding.dtype)
                             if isinstance(embedding,CPUEmbedding) else None)
+                        if meter is not None:
+                            meter.mark()
                         with phase("qwen4.decoder"), compiler.step(len(generated)):
                             hidden = compiler.direct_forward(decode_ids, decode_position, cache, input_embeds)
                             if hidden is None:
@@ -1016,13 +1023,23 @@ class Qwen4TextEncoder(nn.Module):
                                                                position_ids=decode_position,cache=cache,use_cache=True)
                                 cache = out.cache
                                 hidden = out.last_hidden_state
+                        if meter is not None:
+                            meter.mark()
                         with phase("qwen4.lm_head"):
                             logits = self.lm_head(hidden[:, -1, :])[0]
+                        if meter is not None:
+                            meter.mark()
+                            timing.finish(meter)
                     ple_decode_ms += stats["host_ms"]
                     ple_decode_steps += 1
                     ple_decode_hits += stats["cache_hits"]
                     ple_decode_reads += stats["backing_reads"]
             finished = clock()
+            timing.report()
+            shared_groups = sum(
+                sum(v is True for v in getattr(mod,"_qwen4_shared_decode_checks",{}).values())
+                for mod in self.transformer.modules())
+            LOG.info("Qwen4 shared decode INT8: verified_groups=%d",shared_groups)
             report_experts(self)
             log_cache_storage("final", cache)
             elapsed = finished - decode_started
