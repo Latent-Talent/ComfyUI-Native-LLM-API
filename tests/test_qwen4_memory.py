@@ -131,6 +131,28 @@ class LookupTests(unittest.TestCase):
         self.assertIs(ta.scale,tb.scale)
         self.assertIsNot(ta.weight,tc.weight)
 
+    def test_bfloat16_gather_matches_reference_and_bypass_is_local(self):
+        from qwen4.memory import prefill_row_cache_mode, _float32_to_bfloat16
+        gen=torch.Generator().manual_seed(52)
+        w=torch.randint(-127,128,(257,128),dtype=torch.int8,generator=gen)
+        ids=torch.tensor([[17,9,256,17,0,2]])
+        for scale_dtype in (torch.float16,torch.bfloat16,torch.float32):
+            s=(torch.rand(257,1,generator=gen)*0.03).to(scale_dtype)
+            t=ShardedCPUEmbedding([CPUEmbeddingTable(w,s,chunk_rows=3)])
+            expected=(w.float()*s.float()).bfloat16()[ids]
+            torch.testing.assert_close(t.lookup(ids,"cpu"),expected,rtol=0,atol=0)
+            with prefill_row_cache_mode("bypass"):
+                torch.testing.assert_close(t.lookup(ids,"cpu"),expected,rtol=0,atol=0)
+                self.assertEqual(t.last_lookup["cache_hits"],0)
+                self.assertEqual(t.last_lookup["backing_reads"],5)
+            torch.testing.assert_close(t.lookup(ids,"cpu"),expected,rtol=0,atol=0)
+            self.assertEqual(t.last_lookup["cache_hits"],5)
+        x=torch.tensor([-float("inf"),-0.,0.,float("inf"),1.00390625,
+                        1.01171875,1.e-39,-1.e-39,float("nan")],dtype=torch.float32)
+        actual=_float32_to_bfloat16(x.numpy())
+        torch.testing.assert_close(actual,x.bfloat16(),rtol=0,atol=0,equal_nan=True)
+        self.assertTrue(torch.signbit(actual[1]))
+
     def test_gpu_selected_rows_only(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA unavailable")
