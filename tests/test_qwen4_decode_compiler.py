@@ -99,6 +99,72 @@ class CompilerTests(unittest.TestCase):
         self.assertTrue(seg.disabled)
         self.assertFalse(hasattr(seg.proxy,"_comfy_graph"))
 
+    def test_recurrent_group_boundaries(self):
+        from qwen4.decode_compiler import recurrent_groups
+        layers=[SimpleNamespace(layer_type=k,ple=p) for k,p in (
+            ("linear_attention",None),("linear_attention",None),("linear_attention",None),
+            ("indexed_attention",None),("linear_attention",None),("linear_attention",object()),
+            ("linear_attention",None),("linear_attention",None),("linear_attention",None),
+            ("linear_attention",None))]
+        self.assertEqual(recurrent_groups(layers,3),{0:(0,1,2),6:(6,7,8)})
+        self.assertEqual(recurrent_groups(layers,2),{0:(0,1),6:(6,7),8:(8,9)})
+        self.assertEqual(recurrent_groups(layers,1),{})
+
+    def test_grouped_forward_replays_all_layers_once_and_respects_boundaries(self):
+        from unittest.mock import patch
+        from torch import nn
+        class Layer(nn.Module):
+            def __init__(self,index,kind):
+                super().__init__()
+                self.index=index
+                self.layer_type=kind
+                self.ple=None
+                self._v_block=(index,0,1)
+            def forward(self,x,cache=None,**kw):
+                cache[self.index].add_(1)
+                return x*2+cache[self.index]
+        layers=nn.ModuleList([Layer(i,kind).eval() for i,kind in enumerate(
+            ("linear_attention","linear_attention","linear_attention","indexed_attention","linear_attention"))])
+        cache=[torch.zeros(1,dtype=torch.int64) for _ in layers]
+        c=self._compiler()
+        c.enabled=True
+        c.owned=False
+        c.group_size=3
+        c.originals=[]
+        c.completed={}
+        c.runtime=SimpleNamespace(transformer=SimpleNamespace(layers=layers,config=SimpleNamespace()))
+        native_pop=c.native.prefetch_queue_pop
+        roots=[]
+        def record_pop(queue,*args,**kwargs):
+            if isinstance(queue[1],list):
+                roots.append(tuple(queue[1]))
+            return native_pop(queue,*args,**kwargs)
+        c.native.prefetch_queue_pop=record_pop
+        with patch("qwen4.decode_compiler.recurrent_tensors",
+                   side_effect=lambda cache,index,device:(cache[index],)):
+            with c:
+                for i in range(1,6):
+                    x=torch.full((1,1,4),float(i))
+                    for layer in layers:
+                        x=layer(x,cache=cache)
+                    self.assertFalse(c.completed)
+                    expected=torch.full_like(x,float(i))
+                    for _ in layers:
+                        expected=expected*2+i
+                    torch.testing.assert_close(x,expected,rtol=0,atol=0)
+                    self.assertEqual([int(t.item()) for t in cache],[i]*5)
+                seg=c.segments[(id(layers[0]),"recurrent_group")]
+                self.assertEqual(seg.roots,tuple(layers[:3]))
+                self.assertEqual(seg.captures,1)
+                self.assertEqual(seg.replays,3)
+                self.assertTrue(seg.verified)
+                self.assertEqual(roots,[tuple(layers[:3])]*5)
+                # Output recording cannot silently bypass intermediate layers.
+                x=torch.ones((1,1,4))
+                self.assertIsNone(c.try_group((0,1,2),x,{"cache":cache,"output_hidden_states":True}))
+                self.assertFalse(c.completed)
+        self.assertFalse(any(hasattr(layer,"_qwen4_decode_compiler") for layer in layers))
+
     def test_sampling_matches_reference_for_same_seed(self):
         from qwen4.runtime import sample_token
         from qwen4.decode_sampling import DecodeSampler
