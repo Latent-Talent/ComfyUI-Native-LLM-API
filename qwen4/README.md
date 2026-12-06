@@ -531,3 +531,46 @@ capture/replay, parity failure rollback, and persistent seeded sampling.
 Actual AIMDO/CUDA graph capture, memory use, numerical parity and speed
 must be verified on a compatible GPU installation. No throughput target
 is guaranteed.
+
+
+### Fresh-prompt prefill performance
+
+All ordinary requests start with a fresh model cache. Repeated prompts can
+still be faster because the decoded PLE row cache, weights and kernel code
+are warm. Do not compare cold checkpoint load or vision encoding against
+llama-bench prompt processing.
+
+Request-local controls (no weight reload):
+- `prefill_gemm=baseline`: existing grouped packed GEMM tile (16,32,64).
+- `prefill_gemm=tuned`: test several output/K tile sizes using CUDA events
+  on actual whole-bank routed activations, after compilation warmup. Require
+  exact output parity against the baseline and a measured improvement of
+  at least 5% before retaining a candidate. Selection is cached by device,
+  projection geometry, quantization layout and batch-length bucket.
+  First tuning runs include extra compilation/validation time; use subsequent
+  runs to compare throughput. Multi-page banks keep the baseline.
+- `prefill_row_cache=bypass`: read unique requested PLE rows from the backing
+  for each prefill chunk, without consulting or populating the decoded-row
+  cache. Deduplication inside a chunk still applies. The ordinary decode row
+  cache is unaffected. This is not disk-cache eviction or a claim that a
+  repeated prompt is fresh at the operating-system level.
+- `prefill_pipeline=true`: one CPU-only chunk of PLE lookahead while the GPU
+  processes the current chunk. Only enabled with RAM backing and CUDA,
+  disabled when profiling. The worker is joined before leaving prefill.
+  Compare exposed host wait rather than adding overlapped CPU work to GPU time.
+
+The CPU embedding path now gathers BF16 scales as raw uint16 and converts
+finite FP32 selected-row products to BF16 with round-to-nearest-even,
+without launching PyTorch CPU conversion threads for each shard. Text
+prefill also avoids transferring token IDs back from GPU for host embeddings.
+
+Benchmark text-only prompts, approximately 1,500-2,000 tokens, identical
+context and seed, MTP off, 1 generated token, no profiling. Keep model
+weights and host tables resident. Compare baseline vs tuned at chunk size
+512 and 1024, then pipeline on/off. Use cache bypass for controlled A/B and
+several different real prompts to confirm generalization. Logs show actual
+row hits/backing reads, exposed host wait, and selected GEMM tile timings.
+With `profile_prefill=true`, the second chunk gets a CPU/CUDA timeline trace
+without per-module synchronization. Profiling and tile tuning runs are not
+throughput measurements. Actual GPU performance, numerical parity of new
+tile variants, and peak scratch VRAM require validation on the target GPU.
