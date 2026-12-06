@@ -1,0 +1,138 @@
+"""Optional FLA prefill for ordinary unpadded Qwen4 DeltaNet.
+
+Only the chunk recurrence is replaced; native projections, convolution,
+gating, cache update, and output projection preserve the pinned reference
+model's sequence. No global Transformers or ComfyUI monkey patches.
+"""
+from contextlib import contextmanager
+from types import MethodType
+from collections import Counter
+import logging
+import torch
+import torch.nn.functional as F
+
+LOG=logging.getLogger("native_llm_api.qwen4.prefill_delta")
+
+
+def check_chunk_parity(actual, expected):
+    out,state=actual
+    ref_out,ref_state=expected
+    if out.dtype!=ref_out.dtype or state is None or ref_state is None or state.dtype!=ref_state.dtype:
+        raise AssertionError("FLA output/state dtype or presence mismatch")
+    # BF16 attention output, FP32 recurrent state. Use both per-element and
+    # relative RMS bounds to catch changed state layout and widespread drift.
+    for a,b in ((out,ref_out),(state,ref_state)):
+        torch.testing.assert_close(a,b,rtol=.025,atol=.003)
+        err=(a.float()-b.float()).square().mean().sqrt()
+        scale=b.float().square().mean().sqrt().clamp_min(1e-6)
+        if (err/scale).item()>.012:
+            raise AssertionError("FLA relative RMS error exceeds 1.2%")
+
+
+def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats):
+    # Validate independently on initial and continued chunks for each layer.
+    key=(q.dtype,q.device,q.shape[2:],v.shape[2:],state is None)
+    checked=getattr(module,"_qwen4_fla_checked",set())
+    failed=getattr(module,"_qwen4_fla_failed",set())
+    kw=dict(g=g,beta=beta,initial_state=state,output_final_state=True,
+            use_qk_l2norm_in_kernel=True)
+    if key in failed:
+        stats["reference"]+=1
+        return reference(q,k,v,**kw)
+    expected=None
+    try:
+        # The reference does not mutate the initial state. FLA's public
+        # contract also returns a new state rather than updating h0.
+        actual=fast(q.contiguous(),k.contiguous(),v.contiguous(),**kw)
+        if key not in checked:
+            expected=reference(q,k,v,**kw)
+            check_chunk_parity(actual,expected)
+            checked.add(key)
+            module._qwen4_fla_checked=checked
+            stats["verified"]+=1
+        stats["fla"]+=1
+        return actual
+    except Exception as exc:
+        from .kernel_errors import fatal_cuda_error
+        if fatal_cuda_error(exc):
+            raise
+        failed.add(key)
+        module._qwen4_fla_failed=failed
+        stats["fallback"]+=1
+        LOG.warning("Qwen4 FLA prefill rejected at layer %s: %s",module.layer_idx,
+                    str(exc).splitlines()[0])
+        return expected if expected is not None else reference(q,k,v,**kw)
+
+
+def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats):
+    # Mirrors pinned Qwen4MoeTextGatedDeltaNet.forward for seq_len>1,
+    # ordinary (non-recording) cache, no packed/variable-length inputs.
+    b,t,_=hidden_states.shape
+    recurrent=cache.get_recurrent_state(module.layer_idx,state_idx=0)
+    mixed=module.in_proj_qkv(hidden_states).transpose(1,2)
+    z=module.in_proj_z(hidden_states).reshape(b,t,-1,module.head_v_dim)
+    beta=module.in_proj_b(hidden_states).sigmoid()
+    a=module.in_proj_a(hidden_states)
+    mixed=ref.causal_conv1d_forward(module.conv1d,mixed,cache,module.layer_idx,
+                                    activation=module.activation,**kwargs).transpose(1,2)
+    q,k,v=mixed.split((module.key_dim,module.key_dim,module.value_dim),dim=-1)
+    q=q.reshape(b,t,-1,module.head_k_dim)
+    k=k.reshape(b,t,-1,module.head_k_dim)
+    v=v.reshape(b,t,-1,module.head_v_dim)
+    g=-module.A_log.float().exp()*F.softplus(a.float()+module.dt_bias)
+    y,state=chunk_with_validation(module,fast,ref.torch_chunk_gated_delta_rule,
+                                    q,k,v,g,beta,recurrent,stats)
+    cache.update_recurrent_state(state,module.layer_idx)
+    y=module.norm(y.reshape(-1,module.head_v_dim),z.reshape(-1,module.head_v_dim))
+    return module.out_proj(y.reshape(b,t,-1))
+
+
+@contextmanager
+def prefill_delta_context(model,mode,device):
+    stats=Counter()
+    if mode!="fla" or device.type!="cuda":
+        yield stats
+        return
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fast
+        from transformers.models.qwen4_moe import modeling_qwen4_moe as ref
+        cls=ref.Qwen4MoeTextGatedDeltaNet
+    except (ImportError,AttributeError,RuntimeError) as exc:
+        LOG.info("Qwen4 FLA unavailable; using reference DeltaNet: %s",exc)
+        yield stats
+        return
+    originals=[]
+    try:
+        for mod in model.modules():
+            if type(mod) is not cls:
+                continue
+            original=mod.forward
+            originals.append((mod,"forward" in vars(mod),vars(mod).get("forward")))
+            def wrapped(self,hidden_states,cache=None,attention_mask=None,_original=original,**kwargs):
+                # Skip masked/packed input, MTP rollback, short sequences and
+                # nonstandard kwargs. Cache mutation only occurs in the known
+                # ordinary branch; kernel fallback never repeats convolution.
+                if (self.training or not hidden_states.is_cuda or hidden_states.ndim!=3
+                        or hidden_states.shape[1]<2 or cache is None or attention_mask is not None
+                        or cache.is_recording_past(self.layer_idx)
+                        or cache.get_recurrent_states_to_keep(self.layer_idx)
+                        or any(kwargs.get(k) is not None for k in
+                               ("cu_seq_lens_q","cu_seq_lens_k","seq_idx","cache_params"))
+                        or any(k not in ("output_attentions","output_hidden_states","use_cache",
+                                         "cu_seq_lens_q","cu_seq_lens_k","seq_idx","cache_params")
+                               for k in kwargs)
+                        or self.conv1d.weight.device!=hidden_states.device
+                        or self.A_log.device!=hidden_states.device
+                        or self.dt_bias.device!=hidden_states.device):
+                    stats["reference"]+=1
+                    return _original(hidden_states,cache=cache,attention_mask=attention_mask,**kwargs)
+                return _ordinary_prefill(self,hidden_states,cache,attention_mask,kwargs,fast,ref,stats)
+            mod.forward=MethodType(wrapped,mod)
+        yield stats
+    finally:
+        for mod,had,old in reversed(originals):
+            if had:
+                mod.forward=old
+            else:
+                del mod.forward
+        LOG.info("Qwen4 prefill DeltaNet: %s",dict(stats))
