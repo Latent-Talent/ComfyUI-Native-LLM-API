@@ -168,6 +168,9 @@ def report_experts(model):
                     banks["scale_lut"] += 1
             if getattr(module, "_qwen4_reduce_checked", False):
                 banks["fused_reduce"] += 1
+            decision = getattr(module, "_qwen4_fused_down_decision", None)
+            if decision is not None and decision[1] is not None:
+                banks["fused_w3a8_down"] += 1
             if getattr(module, "_qwen4_reduce_failed", False):
                 banks["reduce_fallback"] += 1
     LOG.info("Qwen4 optimized expert dispatch (layer counts): %s", dict(counts))
@@ -992,12 +995,13 @@ class Qwen4TextEncoder(nn.Module):
                     with compiler.step(len(generated)):
                         hidden = compiler.direct_forward(decode_ids, decode_position, cache, input_embeds)
                         if hidden is None:
-                            if input_embeds is None:
-                                out = self.transformer(input_ids=decode_ids,
-                                                       position_ids=decode_position, cache=cache, use_cache=True)
-                            else:
-                                out = self.transformer(inputs_embeds=input_embeds,ple_input_ids=decode_ids,
-                                                       position_ids=decode_position,cache=cache,use_cache=True)
+                            with compiler.probe_direct(decode_ids, decode_position, cache, input_embeds):
+                                if input_embeds is None:
+                                    out = self.transformer(input_ids=decode_ids,
+                                                           position_ids=decode_position, cache=cache, use_cache=True)
+                                else:
+                                    out = self.transformer(inputs_embeds=input_embeds,ple_input_ids=decode_ids,
+                                                           position_ids=decode_position,cache=cache,use_cache=True)
                             cache = out.cache
                             hidden = out.last_hidden_state
                     logits = self.lm_head(hidden[:, -1, :])[0]
