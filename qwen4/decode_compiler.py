@@ -417,5 +417,9 @@ class DecodeCompiler:
         if error is not None and exc_type is None:
             raise error
         if exc_type is not None and self.owned:
-            LOG.warning("Qwen4 compiled decode aborted; use decode_engine=eager if compiler compatibility failed")
+            interrupted=getattr(self.mm,"InterruptProcessingException",None)
+            if isinstance(interrupted,type) and issubclass(exc_type,interrupted):
+                LOG.info("Qwen4 compiled decode interrupted; native cleanup complete")
+            else:
+                LOG.warning("Qwen4 compiled decode aborted; use decode_engine=eager if compiler compatibility failed")
         return False
