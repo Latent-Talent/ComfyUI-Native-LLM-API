@@ -147,6 +147,38 @@ class SharedClipCache:
             return None
         return (file_ids, embeddings, clip_type, device_key, disable_dynamic)
 
+    def load_configured_qwen4(self, checkpoint, embeddings, structural, factory):
+        """One retained, unpatched CLIP wrapper per last-used configuration.
+
+        Runtime-only options belong to the returned clone, never this base.
+        Use the existing unload hook and retain at most one hot wrapper.
+        """
+        identity = self._file_identity(checkpoint)
+        directory = self._embedding_identity(embeddings)
+        if identity is None or directory is None:
+            return factory()
+        key = ((identity,), directory, "__qwen4_configured__", tuple(sorted(structural.items())), False)
+        with self._lock:
+            cached = self._hot_clip if self._hot_key == key else self._clips.get(key)
+            if cached is not None:
+                clone = cached.clone()
+                self._clips[key] = clone
+                if self._hot_key != key:
+                    self._hot_clip, self._hot_key = clone.clone(), key
+                self._reused += 1
+                LOG.info("Qwen4 reusing CLIP weights; execution options are workflow-local")
+                return clone
+            # Release only our previous strong cache reference before loading
+            # a different structure. ComfyUI still owns any live old models.
+            self._hot_clip = self._hot_key = None
+            base = factory()
+            if base is None:
+                return None
+            self._clips[key] = base
+            self._hot_clip, self._hot_key = base.clone(), key
+            self._loaded += 1
+            return base
+
     def find_live_type_for(self, checkpoint, embedding_directory):
         """Find a stock CLIPLoader type already cached for this exact file."""
         checkpoint_id = self._file_identity(checkpoint)
