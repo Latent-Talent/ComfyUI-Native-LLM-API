@@ -448,17 +448,20 @@ The cache is per sharded table, bounded by 32 MiB and 32768 rows; it does not
 change the checkpoint's precision.
 
 `host_embedding_mode` controls the backing:
-- `auto`: copy tables sequentially into anonymous host RAM only if the
-  available-memory check covers the table bytes, model weight backing,
-  largest auxiliary model, and a 6 GiB safety margin; otherwise stay mapped.
-- `mapped`: retain safetensors-backed storage and the hot-row cache.
-- `ram`: require enough available RAM for the sequential copy. It is neither
-  pinned memory nor a guarantee against OS swapping. Insufficient budget
-  produces an explicit error instead of deliberately overcommitting RAM.
+- `auto`: dynamic AIMDO models use native, unregistered HostBuffer blocks
+  (up to approximately 256 MiB each). Native model admission precedes
+  population. The loader requests host memory, commits only blocks that
+  fit the current budget and retains any partial residency. Released
+  blocks are restored on later generation requests.
+- `mapped`: retain original file-backed storage and the hot-row cache.
+- `ram`: require all host embedding blocks to be admitted. It is neither
+  CUDA-pinned memory nor a guarantee against OS swapping. Insufficient
+  budget raises an explicit error rather than overcommitting RAM.
 
-A RAM copy increases initial load time and can use significant host memory;
-benchmark cold load separately from warm prefill. For the 20 GiB embedding
-checkpoint, avoid keeping multiple loaders with anonymous copies active.
+If the installed ComfyUI/AIMDO lacks native file-slice or unregistered
+HostBuffer support, the previous anonymous-RAM admission path remains
+available. A native block fill increases cold-load time; benchmark that
+separately from warm prefill. No checkpoint reconversion is required.
 
 Prefill logs include requested and unique rows, cache hits, actual backing
 reads, process major/minor page faults, storage read bytes, and swap changes
@@ -476,11 +479,11 @@ settings. Changing profile_decode, profile_prefill, cache_mode,
 prefill_chunk_size, or mtp_override reuses the clean cached CLIP and applies
 those options only inside the generation lock. Changing model construction
 options (including expert paging, device residency and installed optimization
-hooks) may still rebuild the encoder. Live models retain immutable anonymous
-host embedding tensors by exact checkpoint identity, without creating another
-20 GiB RAM copy or holding them alive after all owners are gone. Explicit
-mapped backing bypasses RAM sharing. Memory viewers may report each model's
-logical table bytes even when the physical backing is shared.
+hooks) may still rebuild the encoder. Native PLE blocks belong to the
+shared runtime, so ordinary CLIP clones do not duplicate them. Independently
+rebuilt runtimes have independent native storage. The legacy anonymous
+fallback still shares immutable copies by exact checkpoint identity.
+Explicit mapped backing does not create resident blocks.
 
 
 ### Native graph-based decoding (experimental)
@@ -667,13 +670,14 @@ requests and MTP are not enabled by this change.
 
 ### Native memory admission
 
-Before allocating anonymous CPU embedding tables, the loader asks ComfyUI
+Before allocating CPU embedding tables, the loader asks ComfyUI
 to release inactive workflow outputs to the required available-RAM target,
 then requests native pin reclamation for any remaining shortfall. It
 rechecks measured available memory (including the cgroup limit) before
 copying; reported reclaimed bytes do not establish actual availability.
-Explicit mapped mode and reuse of existing identical RAM tables do not
-trigger reclamation. The high-RAM setting and native pin pressure policy
+A 512 MiB reclaim margin and bounded retries handle delayed decommit.
+Explicit mapped mode and already fully resident tables do not trigger
+host admission reclamation. The high-RAM setting and native pin pressure policy
 are respected, and active output eviction is not requested.
 
 Before native dynamic GPU admission, Qwen4 requests bounded reclamation
@@ -686,6 +690,43 @@ operation. Other processes, current-prompt allocations, and non-reclaimable
 memory can prevent the target from being reached.
 
 Look for `Qwen4 native RAM admission`, `Qwen4 native RAM admission result`,
-and `Qwen4 native VRAM admission` when there is a shortfall. Existing mapped
-instances are not automatically converted to anonymous RAM on reuse; this
-admission is part of constructing a new checkpoint instance.
+and `Qwen4 native VRAM admission` when there is a shortfall.
+
+### Native AIMDO checkpoint and reclaimable PLE storage
+
+The dynamic text, vision and MTP weight readers now call native
+`comfy.utils.load_torch_file` with metadata, retaining file-slice backing
+where tensors are not converted or transformed by the native weight loader.
+Ordinary CPU/full-mode loading retains the safetensors reader.
+
+The native embedding store owns unregistered HostBuffer blocks and uses
+direct native file-slice reads for their original weights and scales.
+Selected-row lookup retains the existing numerical behavior, decoded-row
+cache and CPU dequantization. Uncommitted blocks use original mapped
+rows, so partial admission does not invalidate the model. The active
+generation and row gather locks prevent release while a read is in flight.
+
+Per-instance ModelPatcher RAM accounting reports committed native block
+bytes; native `partially_unload_ram` frees blocks when the regular
+weights tier is eligible and native pins have not met the request.
+Full native unpatch releases those blocks, whereas clone detachment
+preserves the shared runtime. No core ComfyUI classes or global pin
+stacks are modified. Reclamation is block-granular, with reverse
+population order, not an adaptive hot-block cache.
+
+Look for:
+- `Qwen4 checkpoint reader: native ComfyUI AIMDO mmap`
+- `Qwen4 native PLE storage`: block count and capacity.
+- `Qwen4 native PLE admission`: bytes populated and committed.
+- `Qwen4 native PLE eviction`: bytes released under native memory pressure.
+
+Prefill lookahead is enabled for fully resident native storage, just as
+for anonymous RAM. If native PLE is partially resident, the loader logs
+`native_partial`; if no blocks fit it logs `native_mapped`. Legacy
+mapped auto-mode instances are retried after native GPU admission.
+
+Validate with a warm Qwen4 request, then a Krea2 workflow under host RAM
+pressure, then Qwen4 again without restarting. Check resident block
+accounting, row parity, system available RAM, swap and throughput. Native
+file transfer and decommit behavior must be verified on the installed
+AIMDO version; CPU mock tests cannot establish hardware performance.
