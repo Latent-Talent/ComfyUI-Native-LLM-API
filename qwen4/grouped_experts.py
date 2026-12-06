@@ -41,11 +41,20 @@ def decode_lut(bank, codebook, device):
     cache = getattr(bank, "_qwen4_decode_tables", None)
     if cache is None:
         cache = bank._qwen4_decode_tables = {}
-    if key not in cache:
-        original = getattr(getattr(getattr(bank, "weight", None), "_params", None), "codebook", None)
-        source = original if original is not None and original.device.type == "cpu" else codebook
-        cache[key] = _host_decode_lut(tuple(source.detach().float().cpu().tolist())).to(device)
-    return cache[key]
+    original = getattr(getattr(getattr(bank, "weight", None), "_params", None), "codebook", None)
+    source = original if original is not None and original.device.type != "meta" else codebook
+    # A model/parameter replacement or in-place update invalidates this tiny
+    # derived table. Do not hold the source tensor or a VBAR pointer alive.
+    try:
+        version = source._version
+    except RuntimeError:  # inference tensors do not have version counters
+        version = None
+    fingerprint = (id(source), source.data_ptr(), version)
+    saved = cache.get(key)
+    if saved is None or saved[0] != fingerprint:
+        table = _host_decode_lut(tuple(source.detach().float().cpu().tolist())).to(device)
+        cache[key] = (fingerprint, table)
+    return cache[key][1]
 
 
 if triton is not None:
