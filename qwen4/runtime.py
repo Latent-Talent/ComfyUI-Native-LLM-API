@@ -1030,7 +1030,7 @@ def build_clip(path, arguments, force_full=False):
     import comfy.sd
     import comfy.ops
     import comfy.model_management as mm
-    from safetensors import safe_open
+    from .checkpoint_reader import checkpoint_reader
     refs = reference_classes()
     options = dict(arguments.get("model_options") or {})
     load_device = torch.device(options.get("load_device", mm.text_encoder_device()))
@@ -1048,7 +1048,7 @@ def build_clip(path, arguments, force_full=False):
     mode = select_mode(load_device, ops, "full" if forced else requested)
     settings = resolve_settings(explicit, mode, forced=forced)
     page_size = expert_chunk_size(mode, settings.get("expert_page_size"))
-    with safe_open(str(path), framework="pt", device="cpu") as reader:
+    with checkpoint_reader(path,dynamic=mode=="dynamic") as reader:
         manifest = read_manifest(reader)
         if manifest["format"] != "qwen4-comfy-w3a8-v2":
             raise ValueError("Qwen4 native loading requires the v2 converted expert-bank layout")
