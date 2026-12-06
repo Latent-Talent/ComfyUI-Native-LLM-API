@@ -34,3 +34,40 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(collect_media({"image": None, "videos": []}), ([], []))
         with self.assertRaises(ValueError):
             collect_media({"images": [torch.zeros(3, 4, 5, 2)]})
+
+
+    def test_thinking_modes_for_text_and_media(self):
+        from unittest.mock import Mock
+        from qwen4.runtime import Qwen4Tokenizer
+        from qwen4.media import prepare_media
+
+        def render(messages, **kwargs):
+            # Qwen4's official compatibility template requires 'off',
+            # not the API-level alias 'none', when thinking is disabled.
+            enabled = kwargs["enable_thinking"]
+            self.assertEqual(kwargs["reasoning_effort"],
+                             "high" if enabled else "off")
+            return "rendered"
+
+        tokenizer = Qwen4Tokenizer.__new__(Qwen4Tokenizer)
+        tokenizer.backend = Mock()
+        tokenizer.backend.apply_chat_template.side_effect = render
+        tokenizer.backend.encode.return_value = [1, 2]
+        processor = Mock()
+        processor.image_token_id = 9
+        processor.video_token_id = 10
+        processor.apply_chat_template.side_effect = render
+        processor.return_value = {
+            "input_ids": torch.tensor([[1, 9, 2]]),
+            "mm_token_type_ids": torch.tensor([[0, 1, 0]])}
+        config = {"image_token_id": 9, "video_token_id": 10}
+
+        for thinking in (False, True):
+            with self.subTest(thinking=thinking):
+                tokens = tokenizer.tokenize_with_weights("hello", thinking=thinking)
+                self.assertEqual(tokens["qwen4"], [[(1, 1.0), (2, 1.0)]])
+                tokens = prepare_media(processor, config, "describe",
+                    {"image": torch.ones(1, 4, 5, 3), "thinking": thinking})
+                self.assertEqual(tokens["qwen4"], [[(1, 1.0), (9, 1.0), (2, 1.0)]])
+        self.assertEqual(tokenizer.backend.apply_chat_template.call_count, 2)
+        self.assertEqual(processor.apply_chat_template.call_count, 2)
