@@ -86,6 +86,50 @@ class ResidencyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             assert_execution_ready(model, torch.device("cuda:0"), True)
 
+    def test_native_vram_admission_protects_current_prompt_and_requested_models(self):
+        from unittest.mock import Mock
+        from qwen4.residency import request_native_vram,GIB
+        gpu=torch.device("cuda:0")
+        class Patcher:
+            def __init__(self,size,loaded,current=False,dynamic=True,model=None):
+                self.load_device=gpu
+                self.size,self.loaded=size*GIB,loaded*GIB
+                self.dynamic=dynamic
+                self.model=model if model is not None else types.SimpleNamespace(
+                    dynamic_pins={gpu:{"current_prompt":current}})
+            def model_size(self): return self.size
+            def loaded_size(self): return self.loaded
+            def is_dynamic(self): return self.dynamic
+            def is_clone(self,other): return self.model is other.model
+            def model_patches_models(self): return []
+        text=Patcher(16,0)
+        vision=Patcher(1,1)
+        clone=Patcher(16,0,model=text.model)
+        other=Patcher(10,8)
+        active=Patcher(2,2,current=True)
+        standard=Patcher(1,1,dynamic=False)
+        entries=[types.SimpleNamespace(model=p) for p in (clone,vision,other,active,standard)]
+        mm=types.SimpleNamespace(current_loaded_models=entries,
+            get_free_memory=Mock(side_effect=[4*GIB,12*GIB]),
+            get_total_memory=Mock(return_value=24*GIB),
+            extra_reserved_memory=lambda:0,free_memory=Mock())
+        request_native_vram([text,vision],4*GIB,mm)
+        mm.free_memory.assert_called_once_with(20*GIB,gpu,
+            keep_loaded=[entries[i] for i in (0,1,3,4)],for_dynamic=False)
+
+        # Oversized model: request scratch only, not impossible residency.
+        text.size=32*GIB
+        mm.get_free_memory=Mock(side_effect=[GIB,4*GIB])
+        mm.free_memory.reset_mock()
+        request_native_vram([text],4*GIB,mm)
+        self.assertEqual(mm.free_memory.call_args.args[0],4*GIB)
+
+        # Enough space: no eviction.
+        mm.get_free_memory=Mock(return_value=5*GIB)
+        mm.free_memory.reset_mock()
+        request_native_vram([text],4*GIB,mm)
+        mm.free_memory.assert_not_called()
+
     def test_managed_load_and_auxiliary_release(self):
         from qwen4.residency import load_managed, release_auxiliary
         from torch import nn
