@@ -900,6 +900,8 @@ class Qwen4TextEncoder(nn.Module):
             ple_decode_ms = 0.
             ple_decode_steps = 0
             ple_decode_hits = ple_decode_reads = 0
+            steady_started = None
+            steady_tokens = 0
             for _ in range(max_length):
                 mm.throw_exception_if_processing_interrupted()
                 nxt = sampler.sample(logits)
@@ -908,6 +910,9 @@ class Qwen4TextEncoder(nn.Module):
                 generated.append(nxt)
                 sampler.append(nxt)
                 report_generated_tokens(generated)
+                if len(generated) == 16:
+                    steady_started = perf_counter()
+                    steady_tokens = len(generated)
                 if len(generated) % 32 == 0:
                     elapsed = perf_counter() - decode_started
                     LOG.info("Qwen4 decode: %d tokens, %.2f tokens/s; PLE host %.2fms/forward hits=%d backing_reads=%d",
@@ -935,7 +940,7 @@ class Qwen4TextEncoder(nn.Module):
                     # GPU index back to the host for the CPU-resident table.
                     embedding = self.transformer.embed_tokens
                     input_embeds = (embedding.table.lookup(
-                        torch.tensor([[nxt]],dtype=torch.long),device,embedding.dtype)
+                        torch.tensor([[nxt]],dtype=torch.long,device="cpu"),device,embedding.dtype)
                         if isinstance(embedding,CPUEmbedding) else None)
                     with compiler.step(len(generated)):
                         if input_embeds is None:
@@ -954,6 +959,11 @@ class Qwen4TextEncoder(nn.Module):
             report_experts(self)
             log_cache_storage("final", cache)
             elapsed = finished - decode_started
+            if steady_started is not None and len(generated)>steady_tokens:
+                LOG.info("Qwen4 steady decode: %d tokens in %.3fs (%.2f tokens/s; excludes first %d tokens)",
+                         len(generated)-steady_tokens,finished-steady_started,
+                         (len(generated)-steady_tokens)/max(finished-steady_started,1e-9),
+                         steady_tokens)
             LOG.info("Qwen4 decode complete: %d tokens in %.3fs (%.2f tokens/s); inference total %.3fs",
                      len(generated), elapsed, len(generated) / max(elapsed, 1e-9), finished - started)
             if state is not None:
