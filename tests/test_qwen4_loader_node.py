@@ -12,6 +12,33 @@ from qwen4.loader_node import Qwen4CLIPLoader, model_names, checkpoint_path
 
 
 class LoaderSettingsTests(unittest.TestCase):
+    def test_default_loader_performance_profile(self):
+        import inspect
+        fp = types.ModuleType("folder_paths")
+        with tempfile.TemporaryDirectory() as tmp:
+            fp.models_dir = tmp
+            fp.get_filename_list = lambda category: []
+            with patch.dict(sys.modules, {"folder_paths": fp}):
+                schema = Qwen4CLIPLoader.INPUT_TYPES()
+        expected = {
+            "vram_mode": "auto", "cache_mode": "preallocated",
+            "expert_page_size": 256, "mtp_override": "off",
+            "prefill_chunk_size": 1024, "profile_decode": False,
+            "expert_execution": "auto", "ple_convolution": "auto",
+            "qsa_attention": "sdpa", "layer_prefetch": False,
+            "hyper_fusion": True, "ple_batch_lookup": True,
+            "profile_prefill": False, "host_embedding_mode": "auto",
+            "decode_engine": "graph", "prefill_gemm": "tuned",
+            "prefill_row_cache": "normal", "prefill_pipeline": True,
+            "prefill_shared_quant": True, "prefill_deltanet": "fla",
+        }
+        inputs = {**schema["required"], **schema["optional"]}
+        self.assertEqual({k: inputs[k][1]["default"] for k in expected}, expected)
+        params = inspect.signature(Qwen4CLIPLoader.load_clip).parameters
+        for k in schema["optional"]:
+            self.assertEqual(params[k].default, expected[k])
+        self.assertEqual(validate_settings(**expected), expected)
+
     def test_explicit_settings_override_launch_environment(self):
         wanted = validate_settings("dynamic", "resident", 64, "off", 512, False)
         with patch.dict(os.environ, {"QWEN4_CACHE_MODE": "paged",
