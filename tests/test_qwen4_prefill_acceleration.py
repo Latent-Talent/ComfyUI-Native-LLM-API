@@ -133,17 +133,43 @@ class PrefillAccelerationTests(unittest.TestCase):
         try:
             import comfy.ops as ops
             import comfy_kitchen.backends.cuda as backend
-            from comfy_kitchen.tensor.int8 import TensorCoreINT8Layout
+            from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout
         except ImportError:
             self.skipTest("Native ComfyUI/Kitchen INT8 required")
-        # Real native checkpoint compatibility is additionally checked by
-        # runtime exact parity before enabling each sibling projection.
-        from qwen4.prefill_quant import SharedActivation
-        cache=SharedActivation()
+        from qwen4.prefill_quant import NativeSharedGemm
+        from torch import nn
+        class Linear(nn.Module):
+            quant_format="int8_tensorwise"
+            _full_precision_mm=False
+            bias=None
+            in_features=256
+            out_features=256
+            weight_function=[]
+            bias_function=[]
+            def __init__(self):
+                super().__init__()
+                w=torch.randn(256,256,device="cuda",dtype=torch.bfloat16)*.03
+                q,p=TensorWiseINT8Layout.quantize(w,convrot=True,per_channel=True)
+                self.weight=SimpleNamespace(_qdata=q,_params=p,dtype=w.dtype)
+            def forward(self,x):
+                return backend.int8_linear(x,self.weight._qdata,self.weight._params.scale,
+                                            convrot=True,convrot_groupsize=256,out_dtype=x.dtype)
+        if not hasattr(backend,"_C") or not hasattr(backend._C,"cutlass_int8_dequant"):
+            self.skipTest("Native CUTLASS required")
         x=torch.randn(128,256,device="cuda",dtype=torch.bfloat16)
-        (a,s),hit=cache.get(x,backend.quantize_int8_rowwise_convrot64)
-        self.assertFalse(hit)
-        (b,t),hit=cache.get(x,backend.quantize_int8_rowwise_convrot64)
-        self.assertTrue(hit)
-        self.assertIs(a,b)
-        self.assertIs(s,t)
+        if not backend._convrot_fused_shared_memory_fits(x,256,256):
+            self.skipTest("Native fused quantizer unsupported")
+        from contextlib import contextmanager
+        @contextmanager
+        def lease(mod,**kwargs):
+            yield mod.weight,None
+        mock_ops=SimpleNamespace(run_every_op=lambda:None,CastBiasWeightContext=lease)
+        engine=NativeSharedGemm(backend,mock_ops)
+        with torch.no_grad():
+            for mod in (Linear().eval(),Linear().eval()):
+                actual=engine.run(mod,x,mod.forward)
+                torch.testing.assert_close(actual,mod(x),rtol=0,atol=0)
+        self.assertEqual(engine.stats["quantized"],1)
+        self.assertEqual(engine.stats["quant_reused"],1)
+        self.assertEqual(engine.stats["verified"],2)
+        self.assertEqual(engine.stats["fallback"],0)
