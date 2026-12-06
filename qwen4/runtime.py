@@ -8,7 +8,7 @@ import logging
 import os
 from collections import Counter, defaultdict
 import math
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from time import perf_counter
 import re
 import threading
@@ -871,7 +871,7 @@ class Qwen4TextEncoder(nn.Module):
             from .host_ple import PrefillPipeline
             from .prefill_quant import shared_quant_context
             from .prefill_delta import prefill_delta_context
-            use_pipeline = (self.prefill_pipeline and self.host_embedding_mode=="ram"
+            use_pipeline = (self.prefill_pipeline and self.host_embedding_mode in ("ram","native")
                             and device.type=="cuda" and not self.profile_prefill)
             prefill_wait_ms=0.
             prefill_reads=prefill_hits=0
@@ -1095,10 +1095,22 @@ def build_clip(path, arguments, force_full=False):
         reserve = (int(plan.get("text_weights_bytes", 16 << 30))
                    + max(int(plan.get("mtp_bytes", 0)), int(plan.get("vision_bytes", 0)))
                    + (6 << 30))
-        host_mode = configure_host_embeddings(
-            model, settings.get("host_embedding_mode", "auto"), reserve,
-            interrupt=mm.throw_exception_if_processing_interrupted, identity=identity,
-            reclaim=request_native_host_ram)
+        host_requested=settings.get("host_embedding_mode","auto")
+        native_store=None
+        if mode=="dynamic" and host_requested!="mapped":
+            from .native_host import create_native_store
+            native_store=create_native_store(model)
+        if native_store is not None:
+            # Defer admission until the actual native patcher has reclaimed
+            # GPU/host capacity. No all-or-nothing copy at checkpoint load.
+            host_mode="native_mapped"
+        else:
+            if mode=="dynamic" and host_requested!="mapped":
+                LOG.info("Qwen4 native PLE storage unavailable; using compatible legacy backing")
+            host_mode = configure_host_embeddings(
+                model, host_requested, reserve,
+                interrupt=mm.throw_exception_if_processing_interrupted, identity=identity,
+                reclaim=request_native_host_ram)
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
                                    mode=mode, settings=settings).eval()
         runtime.host_embedding_mode = host_mode
@@ -1127,7 +1139,8 @@ def build_clip(path, arguments, force_full=False):
             runtime = self.cond_stage_model
             # CLIP clones may share the same runtime/options; serialize generation.
             from .loader_settings import override_mtp, scoped_execution_options
-            with runtime.generation_lock, scoped_execution_options(
+            store=getattr(runtime.transformer,"_qwen4_native_store",None)
+            with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
                     runtime, getattr(self, "_qwen4_execution_options", {}),
                     dynamic=self.patcher.is_dynamic()):
                 args, kwargs = override_mtp(args, kwargs, runtime.mtp_override)
@@ -1153,7 +1166,17 @@ def build_clip(path, arguments, force_full=False):
             # construction. Retry auto-mode mapped tables here, including
             # reused CLIP instances, under the same generation lock.
             with runtime.generation_lock:
-                if (runtime.host_embedding_mode == "mapped"
+                store=getattr(runtime.transformer,"_qwen4_native_store",None)
+                if store is not None:
+                    # Existing native text pins already consume part of the
+                    # future-weight reserve; do not reserve their bytes twice.
+                    native_ram=getattr(type(self.patcher),"loaded_ram_size",None)
+                    already=int(native_ram(self.patcher)) if callable(native_ram) else 0
+                    reserve=max(6<<30,runtime.host_embedding_reserve-max(0,already))
+                    runtime.host_embedding_mode=store.prepare(
+                        reserve,mm.throw_exception_if_processing_interrupted,
+                        strict=runtime.host_embedding_requested=="ram")
+                elif (runtime.host_embedding_mode == "mapped"
                         and runtime.host_embedding_requested == "auto"):
                     runtime.host_embedding_mode = configure_host_embeddings(
                         runtime.transformer, "auto", runtime.host_embedding_reserve,
