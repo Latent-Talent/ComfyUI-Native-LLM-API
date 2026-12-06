@@ -33,6 +33,7 @@ class CompilerTests(unittest.TestCase):
         from types import SimpleNamespace
         c=DecodeCompiler.__new__(DecodeCompiler)
         c.mode="graph"
+        c.qsa_enabled=False
         c.device=torch.device("cpu")
         c.segments={}
         c.module_walks={}
@@ -82,6 +83,26 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(seg.replays,3)
         self.assertFalse(seg.disabled)
         self.assertIsNone(seg.queue)
+
+    def test_replay_uses_changing_auxiliary_inputs(self):
+        c=self._compiler()
+        layer=SimpleNamespace(_v_block=(1,2,3))
+        state=torch.zeros(1,dtype=torch.int64)
+        def forward(x,position,mask):
+            state.add_(position)
+            return x+state+mask
+        total=0
+        for i in range(1,6):
+            x=torch.ones(1,1,4)
+            pos=torch.tensor([i])
+            mask=torch.tensor([2*i])
+            total+=i
+            y=c.run(layer,x,"qsa",forward,(state,),inputs=(pos,mask))
+            torch.testing.assert_close(y,x+total+2*i)
+            self.assertEqual(state.item(),total)
+        seg=c.segments[(id(layer),"qsa")]
+        self.assertTrue(seg.verified)
+        self.assertEqual(seg.replays,3)
 
     def test_failed_capture_parity_preserves_eager_state_and_disables(self):
         c=self._compiler(bad_capture=True)
