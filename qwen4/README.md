@@ -636,3 +636,30 @@ images still execute the vision tower. The vision residency log reports
 text/vision loaded bytes before and after admission, so actual retention
 can be verified. The extra vision weights remain subject to normal native
 memory management. GPU retention and throughput require runtime validation.
+
+
+### Multi-layer decode CUDA graphs
+
+The dedicated Qwen4 loader defaults to `decode_graph_group_size=3`.
+Use 1 for the previous per-layer execution or 2–4 to test larger
+consecutive recurrent segments. Groups never cross indexed attention
+or PLE layers. Native Comfy checks every VBAR block signature before
+replaying a multi-layer graph. Initial capture and first replay are
+compared to ordinary execution, including all recurrent states.
+Output recording and layer hooks disable grouping. The group size
+is reduced at admission if native available memory is below a
+conservative 512 MiB per additional layer heuristic. This does not
+reserve VRAM or guarantee memory availability throughout capture.
+
+`Qwen4 compiler VRAM` reports physical CUDA free/total, PyTorch
+allocated/reserved, native available memory and selected group limit.
+AIMDO storage is not necessarily represented in PyTorch's allocated
+counter. `Qwen4 compiler complete` reports grouped segment counts,
+covered layers, validated captures and replays.
+
+Compare group sizes 1 and 3 with the same resident model, prompt,
+seed, maximum length and profiling disabled. Use steady decode
+(excludes the first 16 tokens) and report compiler diagnostics.
+Set profile_decode=true only for a separate CUDA trace if needed.
+QSA itself is still outside graph capture; persistent graphs across
+requests and MTP are not enabled by this change.
