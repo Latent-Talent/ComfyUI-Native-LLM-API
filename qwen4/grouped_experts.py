@@ -6,6 +6,7 @@ CUDA banks are eligible; reference native expert_linear remains
 the fallback. A per-bank numerical check is performed before first use.
 """
 import logging
+import os
 from functools import lru_cache
 from contextvars import ContextVar
 from contextlib import contextmanager
@@ -24,6 +25,8 @@ _GEMM_TILES = {}
 _BASE_TILE = (32,64)
 _TILE_CANDIDATES = ((32,64),(64,64),(64,128),(128,64),(32,128))
 _DECODE_TILES = {}
+_FUSED_DOWN_TILES = {}
+_FUSED_DOWN_CANDIDATES = ((4, 32, 4), (4, 64, 4), (8, 32, 4))
 # (output rows per CTA, packed groups of four inputs per CTA, warps).
 # Preserve the existing verified launch as baseline.
 _DECODE_BASE_TILE = (8,64,4)
@@ -246,6 +249,65 @@ if triton is not None:
             channel = tl.load(SC + r, rows < N, 0.0).to(tl.float32)
             scale_x = tl.load(XS + src).to(tl.float32)
             tl.store(OUT + a * N + rows, total * scale_x * channel, rows < N)
+
+    @triton.jit
+    def _w3a8_down_reduce(X4, XS, W, SR, SC, LUT, ROUTE, IDS, SCORES,
+                          ORDER, OUT, K: tl.constexpr, N: tl.constexpr,
+                          TOPK: tl.constexpr, E: tl.constexpr,
+                          BN: tl.constexpr, BK4: tl.constexpr):
+        # A CTA owns output channels for one token, not an individual expert.
+        # Parallelize the routed experts inside the CTA, then reduce in the
+        # reference's stable ascending-expert order. No global expert-output
+        # tensor or second reduction launch is needed.
+        ei = tl.arange(0, E)
+        rows = tl.program_id(0) * BN + tl.arange(0, BN)
+        slot = tl.load(ORDER + ei, ei < TOPK, other=0).to(tl.int32)
+        expert = tl.load(IDS + slot, ei < TOPK, other=0).to(tl.int32)
+        local = tl.load(ROUTE + 2 * expert + 1, ei < TOPK, other=0).to(tl.int32)
+        r = local[:, None] * N + rows[None, :]
+        kr = tl.arange(0, BK4)
+        acc = tl.full((E, BN, BK4), 0, tl.int32)
+        for step in range(tl.cdiv(K // 4, BK4)):
+            c = step * BK4 + kr
+            mask = ((ei[:, None, None] < TOPK)
+                    & (rows[None, :, None] < N)
+                    & (c[None, None, :] < K // 4))
+            base = r[:, :, None] * (K * 3 // 8)
+            lo = tl.load(W + base + c[None, None, :], mask, 0).to(tl.int32)
+            hi = tl.load(W + base + K // 4 + c[None, None, :] // 2,
+                         mask, 0).to(tl.int32)
+            hi = (hi >> ((c[None, None, :] % 2) * 4)) & 15
+            c0 = (lo & 3) | ((hi & 1) << 2)
+            c1 = ((lo >> 2) & 3) | ((hi & 2) << 1)
+            c2 = ((lo >> 4) & 3) | (hi & 4)
+            c3 = ((lo >> 6) & 3) | ((hi & 8) >> 1)
+            scale = tl.load(SR + r[:, :, None] * (K // 16)
+                            + c[None, None, :] // 4, mask, 0).to(tl.int32) * 8
+            w0 = tl.load(LUT + scale + c0, mask, 0).to(tl.int32) & 255
+            w1 = tl.load(LUT + scale + c1, mask, 0).to(tl.int32) & 255
+            w2 = tl.load(LUT + scale + c2, mask, 0).to(tl.int32) & 255
+            w3 = tl.load(LUT + scale + c3, mask, 0).to(tl.int32) & 255
+            wp = w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
+            xp = tl.load(X4 + slot[:, None] * (K // 4) + c[None, :],
+                         (ei[:, None] < TOPK) & (c[None, :] < K // 4), 0)
+            acc = tl.inline_asm_elementwise(
+                "dp4a.s32.s32 $0, $1, $2, $3;",
+                constraints="=r,r,r,r", args=[wp, xp[:, None, :], acc],
+                dtype=tl.int32, is_pure=True, pack=1)
+        total = tl.sum(acc, 2).to(tl.float32)
+        channel = tl.load(SC + r,
+                          (ei[:, None] < TOPK) & (rows[None, :] < N), 0.).to(tl.float32)
+        scale_x = tl.load(XS + slot, ei < TOPK, 0.).to(tl.float32)
+        # Preserve the materialized projection's BF16/FP16 rounding, followed
+        # by the reference weighted-contribution and accumulation rounding.
+        projected = (total * scale_x[:, None] * channel).to(OUT.dtype.element_ty).to(tl.float32)
+        score = tl.load(SCORES + slot, ei < TOPK, 0.).to(tl.float32)
+        weighted = (projected * score[:, None]).to(OUT.dtype.element_ty).to(tl.float32)
+        result = tl.full((BN,), 0., tl.float32)
+        for j in tl.static_range(TOPK):
+            value = tl.sum(tl.where(ei[:, None] == j, weighted, 0.), 0)
+            result = (result + value).to(OUT.dtype.element_ty).to(tl.float32)
+        tl.store(OUT + rows, result, rows < N)
 
     @triton.jit
     def _grouped_gemv(X, XS, W, SR, SC, CB, ROUTE, IDS, OUT,
@@ -556,18 +618,14 @@ def reduce_experts(values, ids, scores, dtype, fused=True):
     return out
 
 
-def grouped_decode(gate, down, x, ids, scores, activation):
-    # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
-    plan = make_plan(ids, len(gate.route)) if x.shape[0] > 8 else None
-    gate_up = projection(gate, x, ids, True, plan)
-    g, u = gate_up.chunk(2, dim=-1)
-    values = projection(down, activation(g) * u, ids, False, plan)
+def _project_reduce(down, middle, ids, scores, dtype, plan):
+    values = projection(down, middle, ids, False, plan)
     # Match ascending expert accumulation (BF16 contribution rounding).
     fused = not getattr(down, "_qwen4_reduce_failed", False)
     try:
-        out = reduce_experts(values, ids, scores, x.dtype, fused=fused)
+        out = reduce_experts(values, ids, scores, dtype, fused=fused)
         if fused and not getattr(down, "_qwen4_reduce_checked", False):
-            expected = reduce_experts(values, ids, scores, x.dtype, fused=False)
+            expected = reduce_experts(values, ids, scores, dtype, fused=False)
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
             down._qwen4_reduce_checked = True
         return out
@@ -577,4 +635,140 @@ def grouped_decode(gate, down, x, ids, scores, activation):
             raise
         down._qwen4_reduce_failed = True
         LOG.warning("Qwen4 fused expert reduction unavailable; using native reduction: %s", exc)
-        return reduce_experts(values, ids, scores, x.dtype, fused=False)
+        return reduce_experts(values, ids, scores, dtype, fused=False)
+
+
+def _down_reduce_launch(down, middle, ids, scores, tile):
+    """Single-token, whole-bank W3A8 path. All pointers remain under lease."""
+    from comfy_kitchen.backends.cuda import quantize_int8_convrot_staged
+    bank = down.banks[0]
+    middle = middle.contiguous()
+    ids = ids.contiguous()
+    scores = scores.contiguous()
+    order = ids.argsort(dim=-1, stable=True).contiguous()
+    xq, xs = quantize_int8_convrot_staged(middle, 256)
+    routes = down._qwen4_gpu_routes
+    route = routes[str(middle.device)]
+    bn, bk4, warps = tile
+    with bank._cast_bank(middle) as (weight, bias):
+        geo = _geometry(weight, bank)
+        if geo is None or bias is not None:
+            raise RuntimeError("Fused W3A8 down bank is no longer compatible")
+        k, n, bits, _, rel, channel, cb = geo
+        rel, fp8 = relative_scale_storage(rel)
+        if bits != 3 or not fp8:
+            raise RuntimeError("Fused down requires packed W3A8 with FP8 relative scales")
+        lut = decode_lut(bank, cb, middle.device)
+        out = torch.empty((1, n), device=middle.device, dtype=middle.dtype)
+        _w3a8_down_reduce[(triton.cdiv(n, bn),)](
+            xq.view(torch.int32), xs, weight._qdata, rel, channel, lut,
+            route, ids, scores, order, out, K=k, N=n, TOPK=ids.shape[-1],
+            E=triton.next_power_of_2(ids.shape[-1]), BN=bn, BK4=bk4,
+            num_warps=warps, enable_fp_fusion=False)
+    return out
+
+
+def _down_reduce_timed(fn, repeats=8):
+    # Compilation and allocator warmup are deliberately excluded.
+    fn()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(repeats):
+        fn()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) / repeats
+
+
+def _try_fused_down(down, middle, ids, scores, dtype):
+    """Opt in only after exact parity and a measured end-to-end stage win."""
+    if (os.environ.get("QWEN4_FUSED_DOWN", "auto").lower() in ("0", "off", "false")
+            or triton is None or not middle.is_cuda or len(down.banks) != 1
+            or ids.ndim != 2 or ids.shape[0] != 1
+            or not 1 <= ids.shape[-1] <= 16 or middle.shape[0] != ids.numel()
+            or middle.dtype != dtype or dtype not in (torch.bfloat16, torch.float16)
+            or scores.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
+        return None
+    bank = down.banks[0]
+    geometry = _geometry(getattr(bank, "weight", None), bank)
+    if (geometry is None or geometry[2] != 3
+            or geometry[4].dtype != torch.float8_e4m3fn
+            or bank.num_experts != len(down.route)):
+        return None
+    k, n = geometry[:2]
+    key = (str(middle.device), k, n, ids.shape[-1], str(dtype),
+           str(scores.dtype), str(geometry[5].dtype), bank.num_experts)
+    decision = getattr(down, "_qwen4_fused_down_decision", None)
+    capture = torch.cuda.is_current_stream_capturing()
+    from .kernel_errors import fatal_cuda_error
+    if decision is not None and decision[0] == key:
+        if decision[1] is None:
+            return None
+        try:
+            return _down_reduce_launch(down, middle, ids, scores, decision[1])
+        except Exception as exc:
+            if fatal_cuda_error(exc) or capture:
+                raise
+            down._qwen4_fused_down_decision = (key, None)
+            LOG.warning("Qwen4 fused down unavailable; using separate projection/reduction: %s", exc)
+            return None
+    if capture:
+        # Capture only paths that have been verified during ordinary decode.
+        return None
+    # Baseline initializes and checks the native grouped bank, routes and LUT.
+    reference = _project_reduce(down, middle, ids, scores, dtype, None)
+    tile = _FUSED_DOWN_TILES.get(key)
+    if key in _FUSED_DOWN_TILES and tile is None:
+        down._qwen4_fused_down_decision = (key, None)
+        return reference
+    try:
+        if tile is None:
+            baseline_ms = _down_reduce_timed(
+                lambda: _project_reduce(down, middle, ids, scores, dtype, None))
+            candidates = {}
+            for candidate in _FUSED_DOWN_CANDIDATES:
+                try:
+                    fn = lambda: _down_reduce_launch(down, middle, ids, scores, candidate)
+                    actual = fn()
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    candidates[candidate] = _down_reduce_timed(fn)
+                except Exception as exc:
+                    if fatal_cuda_error(exc):
+                        raise
+                    LOG.info("Qwen4 fused down tile %s rejected: %s", candidate,
+                             str(exc).splitlines()[0])
+            if candidates:
+                best = min(candidates, key=candidates.get)
+                if candidates[best] < baseline_ms * .95:
+                    tile = best
+            if len(_FUSED_DOWN_TILES) >= 128:
+                _FUSED_DOWN_TILES.clear()
+            _FUSED_DOWN_TILES[key] = tile
+            LOG.info("Qwen4 fused down tuning: geometry=%s separate_ms=%.4f fused_ms=%s selected=%s",
+                     key, baseline_ms, {str(t): round(v, 4) for t,v in candidates.items()}, tile)
+        if tile is not None:
+            # Every individual bank must independently pass exact parity.
+            actual = _down_reduce_launch(down, middle, ids, scores, tile)
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        down._qwen4_fused_down_decision = (key, tile)
+        return reference
+    except Exception as exc:
+        if fatal_cuda_error(exc):
+            raise
+        down._qwen4_fused_down_decision = (key, None)
+        LOG.warning("Qwen4 fused down validation failed; retaining baseline: %s", exc)
+        return reference
+
+
+def grouped_decode(gate, down, x, ids, scores, activation):
+    # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
+    plan = make_plan(ids, len(gate.route)) if x.shape[0] > 8 else None
+    gate_up = projection(gate, x, ids, True, plan)
+    g, u = gate_up.chunk(2, dim=-1)
+    middle = activation(g) * u
+    if x.shape[0] == 1:
+        fused = _try_fused_down(down, middle, ids, scores, x.dtype)
+        if fused is not None:
+            return fused
+    return _project_reduce(down, middle, ids, scores, x.dtype, plan)
