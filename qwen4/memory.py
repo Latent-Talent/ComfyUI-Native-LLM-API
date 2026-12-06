@@ -5,8 +5,39 @@ not nn.Modules/Parameters: generic model .to(cuda) must not relocate them.
 The native runtime will supply the Qwen4-specific n-gram IDs.
 """
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 import re
+
+_ROW_CACHE_BYPASS = ContextVar("qwen4_row_cache_bypass", default=False)
+
+
+@contextmanager
+def prefill_row_cache_mode(mode):
+    token = _ROW_CACHE_BYPASS.set(mode == "bypass")
+    try:
+        yield
+    finally:
+        _ROW_CACHE_BYPASS.reset(token)
+
+
+def _float32_to_bfloat16(array):
+    """Vectorized IEEE round-to-nearest-even on already gathered rows.
+
+    Avoid CPU torch conversion's thread-pool launch for each small shard.
+    Finite values, signed zero, subnormals and infinities match torch.
+    Canonicalize NaNs, which are not expected in valid model weights.
+    """
+    import numpy as np
+    import torch
+    bits = array.view(np.uint32)
+    rounded = ((bits + np.uint32(0x7fff) +
+                ((bits >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+    nan = ((bits & np.uint32(0x7fffffff)) > np.uint32(0x7f800000))
+    rounded[nan] = np.uint16(0xffff)
+    return torch.from_numpy(rounded).view(torch.bfloat16)
+
 
 GIB = 1 << 30
 LANGUAGE = r"(?:model\.language_model|language_model)"
@@ -131,10 +162,16 @@ class CPUEmbeddingTable:
         for start in range(0, len(indices), self.chunk_rows):
             local = indices[start:start+self.chunk_rows]
             if self.weight.dtype == torch.int8 and self.scale.dtype in (
-                    torch.float16, torch.float32, torch.float64):
+                    torch.float16, torch.bfloat16, torch.float32, torch.float64):
                 rows = self.weight.numpy()[local].astype(np.float32)
-                scales = self.scale.numpy()[local].astype(np.float32, copy=False)
-                out = torch.from_numpy(rows * scales)
+                if self.scale.dtype == torch.bfloat16:
+                    raw = self.scale.view(torch.uint16).numpy()[local]
+                    scales = (raw.astype(np.uint32) << np.uint32(16)).view(np.float32)
+                else:
+                    scales = self.scale.numpy()[local].astype(np.float32, copy=False)
+                values = rows * scales
+                out = (_float32_to_bfloat16(values) if dtype == torch.bfloat16
+                       else torch.from_numpy(values))
             elif self.scale is None and self.weight.dtype == torch.bfloat16:
                 out = torch.from_numpy(self.weight.view(torch.uint16).numpy()[local]).view(torch.bfloat16)
             elif self.scale is None and self.weight.dtype in (torch.float16,torch.float32,torch.float64):
@@ -268,7 +305,7 @@ class ShardedCPUEmbedding:
         target,dtype,flat=_lookup_args(ids,device,dtype or torch.bfloat16,self.ends[-1])
         unique,inverse=np.unique(flat,return_inverse=True)
         with torch.no_grad():
-            cacheable=(self.cache_rows>0 and len(unique)>0 and
+            cacheable=(not _ROW_CACHE_BYPASS.get() and self.cache_rows>0 and len(unique)>0 and
                        dtype in (torch.float16,torch.bfloat16,torch.float32,torch.float64))
             if cacheable:
                 if self._cache is None or self._cache.data.dtype!=dtype:
