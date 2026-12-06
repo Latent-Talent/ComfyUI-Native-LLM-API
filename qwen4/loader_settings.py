@@ -3,7 +3,7 @@
 
 def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, prefill_chunk_size, profile_decode,
                       expert_execution="auto", ple_convolution="auto", qsa_attention="eager", layer_prefetch=False, hyper_fusion=False,
-                      ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto"):
+                      ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="eager"):
     if vram_mode not in ("auto", "dynamic", "full"):
         raise ValueError("Invalid Qwen4 VRAM mode")
     if cache_mode not in ("resident", "preallocated", "paged"):
@@ -30,13 +30,15 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("PLE batch lookup and prefill profiling must be boolean")
     if host_embedding_mode not in ("auto", "mapped", "ram"):
         raise ValueError("Invalid host embedding backing mode")
+    if decode_engine not in ("eager", "allocations", "graph"):
+        raise ValueError("Invalid Qwen4 decode engine")
     return dict(vram_mode=vram_mode, cache_mode=cache_mode, expert_page_size=expert_page_size,
                 mtp_override=mtp_override, prefill_chunk_size=prefill_chunk_size,
                 profile_decode=profile_decode, expert_execution=expert_execution,
                 ple_convolution=ple_convolution, qsa_attention=qsa_attention,
                 layer_prefetch=layer_prefetch, hyper_fusion=hyper_fusion,
                 ple_batch_lookup=ple_batch_lookup, profile_prefill=profile_prefill,
-                host_embedding_mode=host_embedding_mode)
+                host_embedding_mode=host_embedding_mode, decode_engine=decode_engine)
 
 
 def resolve_settings(explicit, mode, forced=False):
@@ -68,7 +70,7 @@ def override_mtp(args, kwargs, mode):
 # construction. Structural flags remain part of the loader identity.
 _EXECUTION_DEFAULTS = dict(cache_mode="resident", mtp_override="node",
                            prefill_chunk_size=256, profile_decode=False,
-                           profile_prefill=False)
+                           profile_prefill=False, decode_engine="eager")
 
 
 def split_execution_settings(settings):
