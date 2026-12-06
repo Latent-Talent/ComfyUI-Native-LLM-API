@@ -163,6 +163,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     """
     from comfy.ops import use_quantized_matmul
     from .residency import log_cache_storage
+    from .runtime import CPUEmbedding
+    from .prefill_delta import prefill_delta_context
+    from .prefill_quant import shared_quant_context
     capacity = len(history) + max_length
     with runtime.cache_context(runtime.config, capacity, device, runtime.transformer.layers) as cache, \
          runtime.cache_context(draft.config, capacity, device, draft.layers) as draft_cache:
@@ -177,34 +180,55 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             return perf_counter()
         def ids(values):
             return torch.tensor([values], dtype=torch.long, device=device)
+        # The target prefix includes only rows that actually advanced its
+        # cache. Verification temporarily appends the proposal; rejection
+        # removes exactly that token after DynamicCache.crop(-1).
+        target_prefix = []
+        def embeddings(values):
+            embedding=model.embed_tokens
+            if isinstance(embedding,CPUEmbedding):
+                return embedding.table.lookup(
+                    torch.tensor([values],dtype=torch.long,device="cpu"),device,embedding.dtype)
+            return embedding(ids(values))
         def target(values):
-            nonlocal cache
-            out = model(input_ids=ids(values), cache=cache, use_cache=True)
-            cache = out.cache
+            token_ids=ids(values)
+            context_len=runtime.host_ple.context_len if runtime.host_ple is not None else 0
+            previous=target_prefix[-context_len:] if context_len else []
+            with runtime.prepare_ple(values,previous,cache,device):
+                if isinstance(model.embed_tokens,CPUEmbedding):
+                    out=model(inputs_embeds=embeddings(values),ple_input_ids=token_ids,
+                              cache=cache,use_cache=True)
+                else:
+                    out=model(input_ids=token_ids,cache=cache,use_cache=True)
+            if out.cache is not cache:
+                raise RuntimeError("Qwen4 MTP requires in-place target cache updates")
+            target_prefix.extend(values)
             return out
-        def advance(wide, tokens, readout=False):
-            return draft(wide, model.embed_tokens(tokens), draft_cache, readout=readout)
+        def advance(wide, values, readout=False):
+            return draft(wide, embeddings(values), draft_cache, readout=readout)
 
         started = clock()
         target_prefill = draft_prefill = 0.0
         with use_quantized_matmul(draft, device), capture_wide(model) as captured:
             last = None
             chunk_size = runtime.prefill_chunk_size
-            for start in range(0, len(history), chunk_size):
-                interrupt()
-                chunk = history[start:start+chunk_size]
-                t0 = clock()
-                out = target(chunk)
-                t1 = clock()
-                target_prefill += t1 - t0
-                wide = captured[0]
-                if last is None:
-                    if len(chunk) > 1:
-                        advance(wide[:, :-1], ids(chunk[1:]))
-                else:
-                    advance(torch.cat((last, wide[:, :-1]), dim=1), ids(chunk))
-                last = wide[:, -1:].clone()
-                draft_prefill += clock() - t1
+            with prefill_delta_context(model,runtime.prefill_deltanet,device), \
+                    shared_quant_context(model,runtime.prefill_shared_quant,device):
+                for start in range(0, len(history), chunk_size):
+                    interrupt()
+                    chunk = history[start:start+chunk_size]
+                    t0 = clock()
+                    out = target(chunk)
+                    t1 = clock()
+                    target_prefill += t1 - t0
+                    wide = captured[0]
+                    if last is None:
+                        if len(chunk) > 1:
+                            advance(wide[:, :-1], chunk[1:])
+                    else:
+                        advance(torch.cat((last, wide[:, :-1]), dim=1), chunk)
+                    last = wide[:, -1:].clone()
+                    draft_prefill += clock() - t1
             logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
             log_cache_storage("MTP target prefill", cache)
@@ -224,75 +248,81 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             spec_tokens = 0
             spec_accepted = 0
             disabled = False
-            while len(generated) < max_length:
-                interrupt()
-                if pending in runtime.stop_ids:
-                    break
-                generated.append(pending)
-                report(generated)
-                if len(generated) >= max_length:
-                    break
-                if disabled or (tune and len(generated) <= 8):
-                    t0 = clock() if not disabled else None
-                    out = target([pending])
-                    logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
-                    next_token = sample(logits, history + generated)
-                    if not disabled:
-                        elapsed = clock() - t0
-                        if len(generated) > 2:
-                            baseline_seconds += elapsed
-                            baseline_tokens += 1
-                        advance(last, ids([pending]))
-                        last = captured[0][:,-1:].clone()
-                        if len(generated) == 8:
-                            LOG.info("Qwen4 MTP auto target baseline: %.2f tokens/s",
-                                     baseline_tokens / max(baseline_seconds, 1e-9))
-                    elif len(generated) % 32 == 0:
-                        LOG.info("Qwen4 MTP auto ordinary decode: %d tokens, %.2f tokens/s",
-                                 len(generated), len(generated) / max(perf_counter()-decode_started,1e-9))
-                    pending = next_token
-                    continue
-                draft_hidden = advance(last, ids([pending]), readout=True)
-                proposal = int(runtime.lm_head(draft_hidden[:, -1, :])[0].argmax().item())
-                actual, accepted, out = verify_pair(
-                    cache, target, pending, proposal,
-                    lambda result, i: sample(runtime.lm_head(result.last_hidden_state[:, i, :])[0],
-                                             history + generated))
-                proposed_count += 1
-                wide = captured[0]
-                if accepted:
-                    accepted_count += 1
-                    if actual in runtime.stop_ids:
+            # FLA's own guards decline rollback-recording pair forwards.
+            # Non-speculative warmup/fallback retains the optimized recurrent path.
+            with prefill_delta_context(model,runtime.decode_deltanet,device,recurrent_step=True):
+                while len(generated) < max_length:
+                    interrupt()
+                    if pending in runtime.stop_ids:
                         break
-                    generated.append(actual)
+                    generated.append(pending)
                     report(generated)
                     if len(generated) >= max_length:
                         break
-                    advance(wide[:, :1], ids([actual]))
-                    last = wide[:, 1:2].clone()
-                    pending = sample(runtime.lm_head(out.last_hidden_state[:, 1, :])[0],
-                                     history + generated)
-                else:
-                    last = wide[:, :1].clone()
-                    pending = actual
-                if tune and proposed_count == 4:
-                    # Exclude initial GEMV compilation and per-bank checks.
-                    spec_started = clock()
-                    spec_tokens = len(generated)
-                    spec_accepted = accepted_count
-                elif tune and proposed_count == 20 and spec_started is not None:
-                    elapsed = clock()-spec_started
-                    emitted = len(generated)-spec_tokens
-                    disabled = should_disable_mtp(baseline_seconds, baseline_tokens, elapsed,
-                                                  emitted, accepted_count-spec_accepted,16)
-                    LOG.info("Qwen4 MTP auto: measured speculative %.2f vs ordinary %.2f tokens/s; %s",
-                             emitted/max(elapsed,1e-9), baseline_tokens/max(baseline_seconds,1e-9),
-                             "switching to ordinary decode" if disabled else "retaining MTP")
-                if proposed_count % 16 == 0:
-                    LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
-                             len(generated), accepted_count, proposed_count,
-                             100 * accepted_count / proposed_count,
-                             len(generated) / max(perf_counter() - decode_started, 1e-9))
+                    if disabled or (tune and len(generated) <= 8):
+                        t0 = clock() if not disabled else None
+                        out = target([pending])
+                        logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
+                        next_token = sample(logits, history + generated)
+                        if not disabled:
+                            elapsed = clock() - t0
+                            if len(generated) > 2:
+                                baseline_seconds += elapsed
+                                baseline_tokens += 1
+                            advance(last, [pending])
+                            last = captured[0][:,-1:].clone()
+                            if len(generated) == 8:
+                                LOG.info("Qwen4 MTP auto target baseline: %.2f tokens/s",
+                                         baseline_tokens / max(baseline_seconds, 1e-9))
+                        elif len(generated) % 32 == 0:
+                            LOG.info("Qwen4 MTP auto ordinary decode: %d tokens, %.2f tokens/s",
+                                     len(generated), len(generated) / max(perf_counter()-decode_started,1e-9))
+                        pending = next_token
+                        continue
+                    draft_hidden = advance(last, [pending], readout=True)
+                    proposal = int(runtime.lm_head(draft_hidden[:, -1, :])[0].argmax().item())
+                    actual, accepted, out = verify_pair(
+                        cache, target, pending, proposal,
+                        lambda result, i: sample(runtime.lm_head(result.last_hidden_state[:, i, :])[0],
+                                                 history + generated))
+                    if not accepted:
+                        if not target_prefix or target_prefix.pop()!=proposal:
+                            raise RuntimeError("Qwen4 MTP host history diverged from rollback")
+                    proposed_count += 1
+                    wide = captured[0]
+                    if accepted:
+                        accepted_count += 1
+                        if actual in runtime.stop_ids:
+                            break
+                        generated.append(actual)
+                        report(generated)
+                        if len(generated) >= max_length:
+                            break
+                        advance(wide[:, :1], [actual])
+                        last = wide[:, 1:2].clone()
+                        pending = sample(runtime.lm_head(out.last_hidden_state[:, 1, :])[0],
+                                         history + generated)
+                    else:
+                        last = wide[:, :1].clone()
+                        pending = actual
+                    if tune and proposed_count == 4:
+                        # Exclude initial GEMV compilation and per-bank checks.
+                        spec_started = clock()
+                        spec_tokens = len(generated)
+                        spec_accepted = accepted_count
+                    elif tune and proposed_count == 20 and spec_started is not None:
+                        elapsed = clock()-spec_started
+                        emitted = len(generated)-spec_tokens
+                        disabled = should_disable_mtp(baseline_seconds, baseline_tokens, elapsed,
+                                                      emitted, accepted_count-spec_accepted,16)
+                        LOG.info("Qwen4 MTP auto: measured speculative %.2f vs ordinary %.2f tokens/s; %s",
+                                 emitted/max(elapsed,1e-9), baseline_tokens/max(baseline_seconds,1e-9),
+                                 "switching to ordinary decode" if disabled else "retaining MTP")
+                    if proposed_count % 16 == 0:
+                        LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
+                                 len(generated), accepted_count, proposed_count,
+                                 100 * accepted_count / proposed_count,
+                                 len(generated) / max(perf_counter() - decode_started, 1e-9))
         elapsed = clock() - decode_started
         from .runtime import report_experts
         report_experts(runtime)
