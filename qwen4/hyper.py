@@ -103,23 +103,14 @@ def _hyper_forward(self,hyper_input):
     if self.training or hyper_input.shape[-1]!=self.hc_count*self.hidden_size:
         return type(self).forward(self,hyper_input)
     norm=self.hc_norm(hyper_input)
-    # Both projections read the same normalized activation. Quantize it once
-    # for ordinary decode, keeping native cast leases local to the helper.
-    inject_logits=None
-    if self.block_inject_weight is not None and norm.numel()==norm.shape[-1]:
-        from .decode_quant import shared_decode_projections
-        w,inject_logits=shared_decode_projections(
-            self,"hyper",norm,(self.input_mix_weight_down,self.block_inject_weight))
-    else:
-        w=self.input_mix_weight_down(norm)
-    w=F.silu(w/self.hc_count)
+    # The inject projection is often only hc_count channels, so forcing a
+    # shared INT8 path can add work or disturb the native projection order.
+    w=F.silu(self.input_mix_weight_down(norm)/self.hc_count)
     gate=self.input_mix_weight_up(w)
     mixed=checked(self,"hyper_mix",mix,reference_mix,(norm,gate,self.hc_count,self.hidden_size))
     if self.block_inject_weight is None:
         return mixed
-    if inject_logits is None:
-        inject_logits=self.block_inject_weight(norm)
-    weights=2*torch.sigmoid(inject_logits/self.hc_count)
+    weights=2*torch.sigmoid(self.block_inject_weight(norm)/self.hc_count)
     return mixed,hyper_input,weights
 
 
