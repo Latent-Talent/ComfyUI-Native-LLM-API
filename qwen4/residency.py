@@ -125,15 +125,38 @@ def attach_host_accounting(patcher):
     """
     ref = weakref.ref(patcher)
     native = getattr(type(patcher), "loaded_ram_size", None)
+    native_unload = getattr(type(patcher), "partially_unload_ram", None)
+
+    def get_store(p):
+        return getattr(getattr(p.model,"transformer",None),"_qwen4_native_store",None)
 
     def loaded_ram_size():
         p = ref()
         if p is None:
             return 0
         base = native(p) if callable(native) else 0
-        return base + int(getattr(p.model, "host_embedding_bytes", 0))
+        store=get_store(p)
+        # Only committed unregistered host storage is reported for native
+        # tables. Logical mmap size is not a claim of resident RAM.
+        return base + (store.committed if store is not None
+                       else int(getattr(p.model, "host_embedding_bytes", 0)))
+
+    def partially_unload_ram(requested,*args,**kwargs):
+        p=ref()
+        if p is None:
+            return 0
+        freed=native_unload(p,requested,*args,**kwargs) if callable(native_unload) else 0
+        store=get_store(p)
+        subsets=kwargs.get("subsets",args[0] if args else None)
+        # Treat PLE as regular host weights, not CUDA registrations or fast
+        # transfer buffers. Respect the native caller's eviction tier.
+        if store is not None and (subsets is None or "weights" in subsets):
+            freed+=store.release(requested-freed)
+        return freed
 
     patcher.loaded_ram_size = loaded_ram_size
+    if get_store(patcher) is not None and callable(native_unload):
+        patcher.partially_unload_ram=partially_unload_ram
     if hasattr(patcher, "set_attachments"):
         patcher.set_attachments("qwen4_host_backing_bytes",
                                 int(getattr(patcher.model, "host_embedding_bytes", 0)))
