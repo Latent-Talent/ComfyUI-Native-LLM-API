@@ -1,0 +1,92 @@
+"""GPU-only regression tests for the packed W3A8 fused decode kernels.
+
+Uses canonical packed INT3 bytes and the Kitchen-compatible INT8 grid. No
+checkpoint download, ComfyUI server or full model required. The runtime also
+checks exact output parity on actual banks before selecting a fused path.
+"""
+import unittest
+try:
+    import torch
+except ImportError:
+    torch=None
+
+
+@unittest.skipIf(torch is None or not torch.cuda.is_available(),"CUDA required")
+class FusedExpertTests(unittest.TestCase):
+    def setUp(self):
+        from qwen4 import grouped_experts as kernels
+        if kernels.triton is None or torch.version.hip is not None:
+            self.skipTest("NVIDIA Triton required")
+        self.k=kernels
+        self.device=torch.device("cuda")
+        self.gen=torch.Generator(device=self.device).manual_seed(137)
+        self.experts=8
+        self.route=torch.stack((torch.zeros(self.experts,dtype=torch.int32,device=self.device),
+                                torch.arange(self.experts,dtype=torch.int32,device=self.device)),dim=1)
+        self.lut=kernels._host_decode_lut((-1.,-.7,-.4,-.1,.1,.4,.7,1.)).to(self.device)
+
+    def weights(self,n,k):
+        rows=self.experts*n
+        w=torch.randint(-128,128,(rows,k*3//8),dtype=torch.int8,device=self.device,generator=self.gen)
+        rel=torch.randint(56,104,(rows,k//16),dtype=torch.uint8,device=self.device,generator=self.gen)
+        channel=torch.rand(rows,device=self.device,generator=self.gen)*.01+.002
+        return w,rel,channel
+
+    def activations(self,rows,k):
+        x=torch.randint(-127,128,(rows,k),dtype=torch.int8,device=self.device,generator=self.gen)
+        scale=torch.rand(rows,device=self.device,generator=self.gen)*.003+.001
+        return x,scale
+
+    def baseline_projection(self,x,xs,w,rel,channel,ids,n,k,first,dtype):
+        triton=self.k.triton
+        y=torch.empty((ids.numel(),n),device=self.device,dtype=dtype)
+        self.k._grouped_dp4a[(ids.numel(),triton.cdiv(n,8))](
+            x.view(torch.int32),xs,w,rel,channel,self.lut,self.route,ids,y,
+            K=k,N=n,ROW_BYTES=k*3//8,BITS=3,GROUP=0,TOPK=ids.shape[-1],
+            FIRST=first,BN=8,BK4=64,num_warps=4)
+        return y
+
+    def test_gate_up_swiglu(self):
+        triton=self.k.triton
+        ids=torch.tensor([[6,1,4,0,7]],dtype=torch.long,device=self.device)
+        k,h=256,128
+        w,rel,channel=self.weights(2*h,k)
+        x,xs=self.activations(1,k)
+        for dtype in (torch.float16,torch.bfloat16):
+            projection=self.baseline_projection(x,xs,w,rel,channel,ids,2*h,k,True,dtype)
+            g,u=projection.chunk(2,dim=-1)
+            expected=torch.nn.functional.silu(g)*u
+            out=torch.empty_like(expected)
+            for bn,bk4,warps in self.k._FUSED_GATE_CANDIDATES:
+                self.k._w3a8_gate_swiglu[(ids.numel(),triton.cdiv(h,bn))](
+                    x.view(torch.int32),xs,w,rel,channel,self.lut,self.route,ids,out,
+                    K=k,H=h,BN=bn,BK4=bk4,num_warps=warps,enable_fp_fusion=False)
+                # libdevice SiLU may differ by a final low-precision ULP.
+                # Production activation is more conservative: exact parity or
+                # the candidate is not selected for that checkpoint.
+                torch.testing.assert_close(out,expected,rtol=.009,atol=.0002)
+
+    def test_down_projection_ordered_reduction(self):
+        triton=self.k.triton
+        k,n=256,128
+        w,rel,channel=self.weights(n,k)
+        for ids_list in ([6,1,4,0,7],[7,6,5,4,3,2,1,0]):
+            ids=torch.tensor([ids_list],dtype=torch.long,device=self.device)
+            scores=torch.rand(ids.shape,device=self.device,generator=self.gen)
+            scores=scores/scores.sum(-1,keepdim=True)
+            order=ids.argsort(dim=-1,stable=True).contiguous()
+            x,xs=self.activations(ids.numel(),k)
+            for dtype in (torch.float16,torch.bfloat16):
+                values=self.baseline_projection(x,xs,w,rel,channel,ids,n,k,False,dtype)
+                expected=self.k.reduce_experts(values,ids,scores,dtype,fused=False)
+                out=torch.empty_like(expected)
+                for bn,bk4,warps in self.k._FUSED_DOWN_CANDIDATES:
+                    self.k._w3a8_down_reduce[(triton.cdiv(n,bn),)](
+                        x.view(torch.int32),xs,w,rel,channel,self.lut,self.route,ids,scores,
+                        order,out,K=k,N=n,TOPK=ids.shape[-1],E=triton.next_power_of_2(ids.shape[-1]),
+                        BN=bn,BK4=bk4,num_warps=warps,enable_fp_fusion=False)
+                    torch.testing.assert_close(out,expected,rtol=0,atol=0)
+
+
+if __name__=="__main__":
+    unittest.main()
