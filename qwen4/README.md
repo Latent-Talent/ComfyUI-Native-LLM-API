@@ -663,3 +663,29 @@ seed, maximum length and profiling disabled. Use steady decode
 Set profile_decode=true only for a separate CUDA trace if needed.
 QSA itself is still outside graph capture; persistent graphs across
 requests and MTP are not enabled by this change.
+
+
+### Native memory admission
+
+Before allocating anonymous CPU embedding tables, the loader asks ComfyUI
+to release inactive workflow outputs to the required available-RAM target,
+then requests native pin reclamation for any remaining shortfall. It
+rechecks measured available memory (including the cgroup limit) before
+copying; reported reclaimed bytes do not establish actual availability.
+Explicit mapped mode and reuse of existing identical RAM tables do not
+trigger reclamation. The high-RAM setting and native pin pressure policy
+are respected, and active output eviction is not requested.
+
+Before native dynamic GPU admission, Qwen4 requests bounded reclamation
+from other dynamic models not in the current prompt. The requested model
+and its clones/dependencies are protected. The target covers remaining
+model weights plus scratch and native reserve when the complete working
+set fits on the device, otherwise scratch only. Actual model loading,
+paging and placement still belong to ComfyUI. This is not a force-full-load
+operation. Other processes, current-prompt allocations, and non-reclaimable
+memory can prevent the target from being reached.
+
+Look for `Qwen4 native RAM admission`, `Qwen4 native RAM admission result`,
+and `Qwen4 native VRAM admission` when there is a shortfall. Existing mapped
+instances are not automatically converted to anonymous RAM on reuse; this
+admission is part of constructing a new checkpoint instance.
