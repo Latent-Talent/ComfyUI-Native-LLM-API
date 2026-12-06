@@ -5,11 +5,25 @@ only attempted when the host can afford them alongside native weight backing.
 The mmap path remains available on constrained machines.
 """
 import logging
+import threading
+import weakref
 from pathlib import Path
 from time import perf_counter
 
 LOG=logging.getLogger("native_llm_api.qwen4.host_memory")
 GIB=1<<30
+_RAM_BACKINGS = weakref.WeakValueDictionary()
+_RAM_LOCK = threading.RLock()
+
+
+class _RAMBacking:
+    def __init__(self, tensors):
+        self.tensors = tuple(tensors)
+
+
+def _table_signature(t):
+    return tuple(None if x is None else (tuple(x.shape), str(x.dtype))
+                 for x in (t.weight,t.scale))
 
 
 def available_bytes():
@@ -65,7 +79,13 @@ def copy_to_ram(source,interrupt):
     return target
 
 
-def configure_host_embeddings(model,mode,reserve_bytes,interrupt=lambda:None):
+def configure_host_embeddings(model,mode,reserve_bytes,interrupt=lambda:None,identity=None):
+    # Serialize copy/reuse so concurrent loaders cannot allocate duplicate RAM.
+    with _RAM_LOCK:
+        return _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity)
+
+
+def _configure_host_embeddings(model,mode,reserve_bytes,interrupt,identity):
     if mode not in ("auto","mapped","ram"):
         raise ValueError("Invalid host embedding backing mode")
     tables=list(embedding_tables(model))
@@ -73,6 +93,14 @@ def configure_host_embeddings(model,mode,reserve_bytes,interrupt=lambda:None):
     if mode=="mapped" or not total:
         LOG.info("Qwen4 host embedding backing: mapped, %.2f GiB",total/GIB)
         return "mapped"
+    key = (identity, tuple(_table_signature(t) for t in tables)) if identity is not None else None
+    backing = _RAM_BACKINGS.get(key) if key is not None else None
+    if backing is not None:
+        for table,(weight,scale) in zip(tables,backing.tensors):
+            table.weight,table.scale=weight,scale
+        model._qwen4_ram_backing=backing
+        LOG.info("Qwen4 reusing identical anonymous RAM embedding backing: %.2f GiB",total/GIB)
+        return "ram"
     available=available_bytes()
     required=total+max(0,int(reserve_bytes))
     if available is None or available<required:
@@ -104,6 +132,10 @@ def configure_host_embeddings(model,mode,reserve_bytes,interrupt=lambda:None):
     # Publish only a complete replacement. Source and converted bytes are identical.
     for table,weight,scale in copied:
         table.weight,table.scale=weight,scale
+    if key is not None:
+        backing=_RAMBacking((weight,scale) for _,weight,scale in copied)
+        model._qwen4_ram_backing=backing
+        _RAM_BACKINGS[key]=backing
     LOG.info("Qwen4 host embeddings copied to anonymous RAM: %.2f GiB in %.3fs",
              total/GIB,perf_counter()-started)
     return "ram"
