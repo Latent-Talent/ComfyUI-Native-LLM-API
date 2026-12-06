@@ -1003,7 +1003,8 @@ def build_clip(path, arguments, force_full=False):
             gc = json.loads(read_asset(reader, "generation_config.json", manifest))
             e = gc.get("eos_token_id", [])
             stop_ids.extend([e] if isinstance(e, int) else e or [])
-        identity = f"{os.path.realpath(path)}:{os.stat(path).st_size}:{os.stat(path).st_mtime_ns}"
+        st = os.stat(path)
+        identity = f"{os.path.realpath(path)}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
         if mode == "dynamic":
             adapt_text_direct_modules(model)
         from .host_memory import configure_host_embeddings
@@ -1015,7 +1016,7 @@ def build_clip(path, arguments, force_full=False):
                    + (6 << 30))
         host_mode = configure_host_embeddings(
             model, settings.get("host_embedding_mode", "auto"), reserve,
-            interrupt=mm.throw_exception_if_processing_interrupted)
+            interrupt=mm.throw_exception_if_processing_interrupted, identity=identity)
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
                                    mode=mode, settings=settings).eval()
         runtime.host_embedding_mode = host_mode
