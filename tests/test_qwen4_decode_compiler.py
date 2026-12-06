@@ -195,6 +195,67 @@ class CompilerTests(unittest.TestCase):
                 self.assertFalse(c.completed)
         self.assertFalse(any(hasattr(layer,"_qwen4_decode_compiler") for layer in layers))
 
+    def test_mixed_group_plan_respects_ple_and_single_qsa(self):
+        from qwen4.decode_compiler import mixed_groups
+        layers=[SimpleNamespace(layer_type=k,ple=p) for k,p in (
+            ("linear_attention",None),("indexed_attention",None),("linear_attention",None),
+            ("linear_attention",None),("indexed_attention",None),("indexed_attention",None),
+            ("linear_attention",None),("linear_attention",object()),("linear_attention",None),
+            ("linear_attention",None))]
+        self.assertEqual(mixed_groups(layers,4),{0:(0,1,2,3),5:(5,6),8:(8,9)})
+        self.assertEqual(mixed_groups(layers,1),{})
+
+    def test_mixed_graph_updates_all_states_and_dynamic_inputs(self):
+        from unittest.mock import patch
+        from torch import nn
+        class Layer(nn.Module):
+            def __init__(self,index,kind):
+                super().__init__()
+                self.index=index
+                self.layer_type=kind
+                self.ple=None
+                self._v_block=(index,0,1)
+            def forward(self,x,cache=None,position_embeddings=None,attention_mask=None,**kw):
+                state=cache.layers[self.index].state
+                state.add_(1)
+                return x*2+state+position_embeddings[0]+attention_mask[0,-1]
+        layers=nn.ModuleList([Layer(i,k).eval() for i,k in enumerate(
+            ("linear_attention","indexed_attention","linear_attention","linear_attention"))])
+        cache=SimpleNamespace(layers=[SimpleNamespace(state=torch.zeros(1,dtype=torch.int64),
+            max_cache_len=4) for _ in layers],is_recording_past=lambda i:False)
+        c=self._compiler()
+        c.enabled=True
+        c.owned=False
+        c.group_size=4
+        c.originals=[]
+        c.completed={}
+        c.runtime=SimpleNamespace(transformer=SimpleNamespace(layers=layers,config=SimpleNamespace()))
+        with patch("qwen4.decode_compiler.recurrent_tensors",
+                   side_effect=lambda cache,index,device:(cache.layers[index].state,)), \
+             patch("qwen4.static_qsa.static_qsa_tensors",side_effect=lambda layer:(layer.state,)):
+            with c:
+                c.qsa_enabled=True
+                c.plan_groups(4)
+                self.assertEqual(c.mixed,{0:(0,1,2,3)})
+                for i in range(1,6):
+                    x=torch.ones((1,1,4))
+                    rope=(torch.tensor([i]),torch.tensor([0]))
+                    mask=torch.full((1,5),2*i)
+                    for layer in layers:
+                        x=layer(x,cache=cache,position_embeddings=rope,attention_mask=mask)
+                    self.assertFalse(c.completed)
+                    expected=torch.ones_like(x)
+                    for _ in layers:
+                        expected=expected*2+4*i
+                    torch.testing.assert_close(x,expected,rtol=0,atol=0)
+                    self.assertEqual([int(l.state.item()) for l in cache.layers],[i]*4)
+                seg=c.segments[(id(layers[0]),"mixed_group")]
+                self.assertTrue(seg.verified)
+                self.assertEqual(seg.replays,3)
+                self.assertEqual(seg.roots,tuple(layers))
+                self.assertIsNone(c.try_mixed((0,1,2,3),x,{"cache":cache,
+                    "position_embeddings":rope,"attention_mask":mask,"output_hidden_states":True}))
+
     def test_sampling_matches_reference_for_same_seed(self):
         from qwen4.runtime import sample_token
         from qwen4.decode_sampling import DecodeSampler
