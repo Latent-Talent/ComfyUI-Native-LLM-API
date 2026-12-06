@@ -179,8 +179,8 @@ def report_quantization(model):
 
 
 @contextmanager
-def profile_decode_step(model, device):
-    """Opt-in synchronous attribution for one decode step, not throughput."""
+def profile_decode_step(model, device, phase="decode"):
+    """Opt-in synchronous attribution, not throughput."""
     totals = defaultdict(float)
     counts = Counter()
     handles = []
@@ -217,7 +217,7 @@ def profile_decode_step(model, device):
         elapsed = perf_counter() - start
         for h in handles:
             h.remove()
-        LOG.info("Qwen4 synchronous decode profile (instrumented; slower than normal): total=%.1fms", elapsed * 1000)
+        LOG.info("Qwen4 synchronous %s profile (instrumented; slower than normal): total=%.1fms", phase, elapsed * 1000)
         for label, seconds in sorted(totals.items(), key=lambda p: -p[1]):
             LOG.info("Qwen4 profile: %s %.1fms calls=%d", label, seconds * 1000, counts[label])
         LOG.info("Qwen4 profile: unattributed %.1fms", max(0, elapsed - sum(totals.values())) * 1000)
@@ -632,6 +632,13 @@ class Qwen4TextEncoder(nn.Module):
         self.qsa_attention = settings.get("qsa_attention", "eager")
         self.layer_prefetch = settings.get("layer_prefetch", False)
         self.hyper_fusion = settings.get("hyper_fusion", False)
+        self.ple_batch_lookup = settings.get("ple_batch_lookup", True)
+        self.profile_prefill = settings.get("profile_prefill", False)
+        if self.ple_batch_lookup:
+            from .host_ple import HostPLE
+            self.host_ple = HostPLE(model)
+        else:
+            self.host_ple = None
         if self.hyper_fusion:
             from .hyper import install_hyper
             install_hyper(model)
@@ -695,6 +702,14 @@ class Qwen4TextEncoder(nn.Module):
         from .paged_cache import native_paged_cache
         with native_paged_cache(cache, layers, config, capacity, self.dtype, device) as managed:
             yield managed
+
+    @contextmanager
+    def prepare_ple(self, ids, previous, cache, device):
+        if self.host_ple is None:
+            yield {"host_ms": 0., "enqueue_ms": 0., "bytes": 0}
+        else:
+            with self.host_ple.prepare(ids, previous, cache, device) as stats:
+                yield stats
 
     def encode_token_weights(self, tokens):
         raise NotImplementedError("Qwen4 currently supports Generate Text, not diffusion conditioning")
@@ -808,14 +823,27 @@ class Qwen4TextEncoder(nn.Module):
             chunk_size = self.prefill_chunk_size
             for start in range(0, len(history), chunk_size):
                 mm.throw_exception_if_processing_interrupted()
-                x = torch.tensor([history[start:start+chunk_size]], dtype=torch.long, device=device)
-                if embeds is None:
-                    out = self.transformer(input_ids=x, cache=cache, use_cache=True)
-                else:
-                    out = self.transformer(inputs_embeds=embeds[:, start:start+chunk_size].to(device),
-                                           ple_input_ids=x, position_ids=pos[:, :, start:start+chunk_size],
-                                           cache=cache, use_cache=True)
-                cache = out.cache
+                ids_chunk = history[start:start+chunk_size]
+                context_len = self.host_ple.context_len if self.host_ple is not None else 0
+                previous = history[max(0,start-context_len):start]
+                x = torch.tensor([ids_chunk], dtype=torch.long, device=device)
+                chunk_start = clock()
+                LOG.info("Qwen4 prefill chunk %d/%d: %d tokens; resident weights %.2f GiB",
+                         start // chunk_size + 1, math.ceil(len(history)/chunk_size),
+                         len(ids_chunk), patcher.loaded_size() / (1 << 30))
+                with self.prepare_ple(ids_chunk, previous, cache, device) as stats, ExitStack() as diagnostics:
+                    if self.profile_prefill and start == 0:
+                        diagnostics.enter_context(profile_decode_step(self, device, phase="prefill"))
+                    if embeds is None:
+                        out = self.transformer(input_ids=x, cache=cache, use_cache=True)
+                    else:
+                        out = self.transformer(inputs_embeds=embeds[:, start:start+chunk_size].to(device),
+                                               ple_input_ids=x, position_ids=pos[:, :, start:start+chunk_size],
+                                               cache=cache, use_cache=True)
+                    cache = out.cache
+                LOG.info("Qwen4 prefill chunk complete: %.3fs; PLE host %.1fms enqueue %.1fms selected %.2f MiB; resident weights %.2f GiB",
+                         clock()-chunk_start, stats["host_ms"], stats["enqueue_ms"],
+                         stats["bytes"]/(1<<20), patcher.loaded_size()/(1<<30))
             del embeds, pos
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
@@ -845,13 +873,11 @@ class Qwen4TextEncoder(nn.Module):
                                                   device=device, dtype=torch.long) + delta.to(device))
                 # One diagnostic token only, outside the regular steady-state
                 # path. Never synchronize per layer unless explicitly requested.
-                if self.profile_decode and len(generated) == 8:
-                    with profile_decode_step(self, device):
-                        out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
-                                               position_ids=decode_position, cache=cache, use_cache=True)
-                        cache = out.cache
-                        logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
-                else:
+                context_len = self.host_ple.context_len if self.host_ple is not None else 0
+                context = (history[-context_len:] + generated[-context_len-1:-1])[-context_len:] if context_len else []
+                with self.prepare_ple([nxt], context, cache, device), ExitStack() as diagnostics:
+                    if self.profile_decode and len(generated) == 8:
+                        diagnostics.enter_context(profile_decode_step(self, device))
                     out = self.transformer(input_ids=torch.tensor([[nxt]], device=device),
                                            position_ids=decode_position, cache=cache, use_cache=True)
                     cache = out.cache
