@@ -672,6 +672,7 @@ class Qwen4TextEncoder(nn.Module):
         self.prefill_pipeline = settings.get("prefill_pipeline", False)
         self.prefill_shared_quant = settings.get("prefill_shared_quant", False)
         self.prefill_deltanet = settings.get("prefill_deltanet", "reference")
+        self.decode_deltanet = settings.get("decode_deltanet", "reference")
         self.host_embedding_mode = settings.get("host_embedding_mode", "auto")
         if self.ple_batch_lookup:
             from .host_ple import HostPLE
@@ -860,7 +861,7 @@ class Qwen4TextEncoder(nn.Module):
         from .decode_compiler import DecodeCompiler
         with self.cache_context(self.config, len(history) + max_length, device,
                                 self.transformer.layers, cache=cache) as cache, \
-                DecodeCompiler(self, device, dynamic) as compiler:
+                DecodeCompiler(self, device, dynamic) as compiler, ExitStack() as decode_optimizations:
             prefill_started = clock()
             if media is not None:
                 LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
@@ -933,6 +934,8 @@ class Qwen4TextEncoder(nn.Module):
             log_cache_storage("prefill", cache)
             LOG.info("Qwen4 prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), prefill_seconds, len(history) / max(prefill_seconds, 1e-9))
+            decode_optimizations.enter_context(prefill_delta_context(
+                self.transformer,self.decode_deltanet,device,recurrent_step=True))
             compiler.prepare_qsa(cache,len(history)+max_length)
             from .decode_sampling import DecodeSampler
             sampler = DecodeSampler(logits, history, gen, do_sample, temperature, top_k,
