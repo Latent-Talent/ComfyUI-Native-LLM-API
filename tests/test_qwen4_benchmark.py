@@ -1,0 +1,40 @@
+"""CPU-only checks for the benchmark report and test matrix."""
+import unittest
+from qwen4.benchmark_node import cases, metrics, summarize, BASE
+from qwen4.loader_settings import validate_settings
+
+
+class BenchmarkTests(unittest.TestCase):
+    def test_matrix(self):
+        self.assertEqual(len(cases("allocator")),3)
+        self.assertEqual(len(cases("extended")),8)
+        for name, changes in cases("extended"):
+            validate_settings(**{**BASE,**changes})
+
+    def test_metrics(self):
+        log=("Qwen4 prefill: 27 tokens in 0.359s (75.20 tokens/s)\n"
+             "Qwen4 decode: 512 tokens, 39.42 tokens/s; PLE host 2.87ms/forward hits=880 backing_reads=7296\n"
+             "Qwen4 steady decode: 496 tokens in 11.207s (44.26 tokens/s; excludes first 16 tokens)\n"
+             "Qwen4 decode complete: 512 tokens in 12.987s (39.42 tokens/s); inference total 13.347s\n"
+             "Comfy model compiler graph breaks: 0, rogues: 0")
+        m=metrics(log)
+        self.assertEqual(m["steady_tokens_per_second"],44.26)
+        self.assertEqual(m["decode_tokens_per_second"],39.42)
+        self.assertEqual(m["prefill_tokens_per_second"],75.20)
+        self.assertEqual(m["ple_hits"],880)
+        self.assertAlmostEqual(m["ple_hit_rate"],880/8176)
+        self.assertEqual(len(m["compiler_messages"]),1)
+
+    def test_summary(self):
+        row=dict(status="ok", context="short",case="graph",generated_tokens=2,
+                 token_ids=[1,2],steady_tokens_per_second=40)
+        workers=[dict(allocator="native",result=dict(runs=[row,{**row,"steady_tokens_per_second":44}])),
+                 dict(allocator="cudaMallocAsync",result=dict(runs=[{**row,"token_ids":[1,3]}])),
+                 dict(allocator="native",status="failed")]
+        summary=summarize(workers)
+        self.assertEqual(summary[0]["median_steady_tokens_per_second"],42)
+        self.assertEqual(summary[1]["matches_native_graph"],[False])
+
+
+if __name__=="__main__":
+    unittest.main()
