@@ -31,9 +31,10 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
             decode_graph_group_size=4, decode_qsa_graph=True, decode_deltanet="fla")
 
 
-PRECISION_SUITES=("qsa_parity","qsa_precision")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed")
-AUTO_SUITES=("qsa_precision","decode_optimization","qsa_speed")
+PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation")
+AUTO_SUITES=("qsa_isolation","projection_ablation")
+COLD_SUITES=("decode_optimization","projection_ablation")
 
 
 def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
@@ -45,9 +46,8 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     if suite=="auto":
         return [dict(suite=name,allocator="cudaMallocAsync",max_new_tokens=tokens,
                      repeats=count,timeout_minutes=60)
-                for name,tokens,count in (("qsa_precision",128,1),
-                                          ("decode_optimization",512,2),
-                                          ("qsa_speed",512,2))]
+                for name,tokens,count in (("qsa_isolation",128,1),
+                                          ("projection_ablation",512,2))]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
@@ -62,6 +62,22 @@ def cases(suite):
     graph = ("graph", {})
     # The focused graph sweep provisionally favored group size 3.
     group=dict(decode_graph_group_size=3)
+    if suite=="qsa_isolation":
+        common=dict(decode_shared_quant="native",**group)
+        return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
+                ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
+                ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common)),
+                ("static_graph_no_direct",dict(decode_qsa_precision="static_upstream",decode_direct=False,**common)),
+                ("static_graph_direct",dict(decode_qsa_precision="static_upstream",**common)),
+                ("graph",common)]
+    if suite=="projection_ablation":
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
+        return [("graph",dict(group)),
+                ("native_projection",dict(decode_shared_quant="native",**group)),
+                ("shared_projection",dict(decode_shared_quant="shared",**group)),
+                ("fast_auto_projection",fast),
+                ("fast_native_projection",dict(decode_shared_quant="native",**fast)),
+                ("fast_shared_projection",dict(decode_shared_quant="shared",**fast))]
     if suite=="qsa_precision":
         return [("eager_reference", dict(decode_engine="eager",decode_qsa_graph=False,**group)),
                 ("graph_without_qsa", dict(decode_qsa_graph=False,**group)),
@@ -120,7 +136,7 @@ def schedule(suite, repeats, seed):
             order = matrix[:]
             rng.shuffle(order)
             for name, changes in order:
-                if suite=="decode_optimization":
+                if suite in COLD_SUITES:
                     yield name, changes, repeat, "cold"
                 yield name, changes, repeat, "measured"
     else:
@@ -247,6 +263,10 @@ def metrics(log):
         result["qsa_calibration"]=qsa
         result["qsa_indexed_layers"]=sum(x["selected"]=="indexed" for x in qsa)
     result["qsa_warnings"]=[line for line in log.splitlines() if "Qwen4 indexed QSA unavailable" in line]
+    shared=re.findall(r"Qwen4 shared decode INT8: verified_groups=(\d+)",log)
+    if shared:
+        result["shared_decode_verified_groups"]=int(shared[-1])
+    result["static_qsa_promoted"]=bool(re.search(r"Qwen4 static QSA: \d+ indexed layers",log))
     result["compiler_messages"] = [line for line in log.splitlines()
                                   if "compiler complete:" in line or "graph breaks:" in line
                                   or "kernel autotuning:" in line]
@@ -383,7 +403,7 @@ def worker(request_path, result_path):
         reference_logits = {}
         focused = request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES)
         diagnostic = request["suite"] in PRECISION_SUITES
-        teacher_force = request["suite"] == "qsa_precision"
+        teacher_force = request["suite"] in ("qsa_precision","qsa_isolation")
         if focused:
             # Avoid an automatic profiler trace contaminating measured rounds.
             os.environ["QWEN4_AUTO_DECODE_TRACE"] = "off"
@@ -405,7 +425,7 @@ def worker(request_path, result_path):
                            settings=settings, prompt_tokens=len(prompt_ids),
                            prompt_sha256=hashlib.sha256(json.dumps(prompt_ids).encode()).hexdigest(),
                            status="running")
-                if request["suite"]=="decode_optimization":
+                if request["suite"] in COLD_SUITES:
                     row["cache_condition"]="cold_rows" if phase=="cold" else "warm_rows"
                 result["runs"].append(row)
                 atomic_json(result_path, result)
@@ -512,7 +532,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization"], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation"], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),

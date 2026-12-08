@@ -677,6 +677,8 @@ class Qwen4TextEncoder(nn.Module):
         self.decode_qsa_graph = settings.get("decode_qsa_graph", False)
         self.decode_qsa_precision = settings.get("decode_qsa_precision", "legacy")
         self.kernel_tuning = settings.get("kernel_tuning", "legacy")
+        self.decode_shared_quant = settings.get("decode_shared_quant", "auto")
+        self.decode_direct = settings.get("decode_direct", True)
         self.decode_fast_sampling = settings.get("decode_fast_sampling", False)
         self.decode_fast_ple = settings.get("decode_fast_ple", False)
         self.prefill_gemm = settings.get("prefill_gemm", "baseline")
@@ -1058,9 +1060,9 @@ class Qwen4TextEncoder(nn.Module):
                     ple_decode_reads += stats["backing_reads"]
             finished = clock()
             timing.report()
-            from .optimization_policy import tuning_policy
-            shared_groups = sum(
-                sum(v is True and key[-1]==tuning_policy()
+            from .optimization_policy import tuning_policy, shared_decode_mode
+            shared_groups = 0 if shared_decode_mode()=="native" else sum(
+                sum(v is True and key[-1]==tuning_policy() and key[-2]==shared_decode_mode()
                     for key,v in getattr(mod,"_qwen4_shared_decode_checks",{}).items())
                 for mod in self.transformer.modules())
             LOG.info("Qwen4 shared decode INT8: verified_groups=%d",shared_groups)

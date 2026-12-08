@@ -58,7 +58,9 @@ class Qwen4CLIPLoader:
             "decode_graph_group_size": ("INT", {"default":4,"min":1,"max":4,"step":1,"tooltip":"Maximum consecutive non-PLE layers in a native CUDA graph. With QSA graphs enabled, groups can include one indexed-attention layer. Native memory headroom may reduce the group size."}),
             "decode_deltanet": (["reference","fla"], {"default":"fla","tooltip":"Use validated Flash Linear Attention fused single-token DeltaNet recurrence. Falls back to reference when unavailable or numerical validation fails."}),
             "decode_qsa_graph": ("BOOLEAN", {"default":True,"tooltip":"Capture indexed-attention layers using fixed-capacity QSA storage and mixed-layer graphs. Direct indexed attention is selected only after parity and speed checks. Requires graph mode, preallocated cache and SDPA."}),
-            "decode_qsa_precision": (["legacy","static_upstream","static_sdpa","compensated","fp32"], {"default":"legacy","tooltip":"Experimental QSA comparison. Legacy uses automatic BF16 indexed attention; static_upstream keeps upstream attention; static_sdpa uses the same static wrapper with SDPA; compensated uses two tensor-core products; fp32 uses IEEE FP32 probability/value multiplication. Explicit precision modes may be slower."}),
+            "decode_qsa_precision": (["legacy","static_upstream","static_sdpa","static_uncompiled","compensated","fp32"], {"default":"legacy","tooltip":"Experimental QSA comparison. Legacy uses automatic BF16 indexed attention; static_upstream keeps upstream attention; static_sdpa uses the same static wrapper with SDPA; compensated uses two tensor-core products; fp32 uses IEEE FP32 probability/value multiplication. Explicit precision modes may be slower."}),
+            "decode_shared_quant": (["auto","native","shared"], {"default":"auto","tooltip":"Native disables shared decode projections; shared requests shared activation quantization even when the timing gate rejects it, retaining exact parity checks; auto uses existing timing selection."}),
+            "decode_direct": ("BOOLEAN", {"default":True,"tooltip":"Allow direct single-token decoder execution. Disable to isolate graph replay from the direct model forward path."}),
             "kernel_tuning": (["legacy","robust"], {"default":"legacy","tooltip":"Robust uses repeated median event measurements and separate tuning decisions. Does not create temporary graphs with the async allocator."}),
             "decode_fast_sampling": ("BOOLEAN", {"default":False,"tooltip":"Avoid unnecessary full-vocabulary copies in ordinary decoding. Greedy unpenalized BF16/FP16 logits use direct argmax."}),
             "decode_fast_ple": ("BOOLEAN", {"default":False,"tooltip":"Optimize small decoded CPU row lookups and single-table PLE packing without changing lookup IDs or cache contents."}),
@@ -85,7 +87,8 @@ class Qwen4CLIPLoader:
                   prefill_gemm="tuned", prefill_row_cache="normal", prefill_pipeline=True,
                   prefill_shared_quant=True, prefill_deltanet="fla", decode_graph_group_size=4, decode_qsa_graph=True, decode_deltanet="fla",
                   decode_qsa_precision="legacy", kernel_tuning="legacy",
-                  decode_fast_sampling=False, decode_fast_ple=False):
+                  decode_fast_sampling=False, decode_fast_ple=False,
+                  decode_shared_quant="auto", decode_direct=True):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
@@ -93,7 +96,8 @@ class Qwen4CLIPLoader:
                                      expert_execution, ple_convolution, qsa_attention, layer_prefetch, hyper_fusion,
                                      ple_batch_lookup, profile_prefill, host_embedding_mode, decode_engine, prefill_gemm, prefill_row_cache, prefill_pipeline,
                                      prefill_shared_quant, prefill_deltanet, decode_graph_group_size, decode_qsa_graph, decode_deltanet,
-                                     decode_qsa_precision,kernel_tuning,decode_fast_sampling,decode_fast_ple)
+                                     decode_qsa_precision,kernel_tuning,decode_fast_sampling,decode_fast_ple,
+                                     decode_shared_quant,decode_direct)
         path = checkpoint_path(folder_paths, clip_name)
         if "." in __package__:
             from ..shared_clip_cache import shared_clip_cache

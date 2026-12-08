@@ -26,11 +26,11 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["qsa_precision","decode_optimization","qsa_speed"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[128,512,512])
-        self.assertEqual([p["repeats"] for p in plan],[1,2,2])
+        self.assertEqual([p["suite"] for p in plan],["qsa_isolation","projection_ablation"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[128,512])
+        self.assertEqual([p["repeats"] for p in plan],[1,2])
         self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
-        self.assertEqual([planned_runs(p,42) for p in plan],[14,70,24])
+        self.assertEqual([planned_runs(p,42) for p in plan],[12,60])
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
@@ -46,7 +46,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([r["median_steady_tokens_per_second"] for r in result],[50,70])
 
     def test_new_suites(self):
-        for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7)):
+        for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7),("qsa_isolation",6),("projection_ablation",6)):
             matrix=cases(suite)
             self.assertEqual(len(matrix),count)
             for _, changes in matrix:

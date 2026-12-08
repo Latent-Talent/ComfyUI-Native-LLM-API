@@ -194,7 +194,7 @@ class DecodeCompiler:
         self.direct_skipped = 0
         self.direct_probed = False
         self.direct_verified = False
-        self.direct_enabled = os.environ.get("QWEN4_DIRECT_DECODE","auto").lower() not in ("0","off","false")
+        self.direct_enabled = getattr(runtime,"decode_direct",True) and os.environ.get("QWEN4_DIRECT_DECODE","auto").lower() not in ("0","off","false")
         self.qsa_enabled = False
         self.attention_originals=[]
         self.attention_selector=None
@@ -320,13 +320,19 @@ class DecodeCompiler:
             LOG.info("Qwen4 static QSA skipped: insufficient available VRAM")
             return
         from .static_qsa import promote_qsa_cache
-        self.qsa_enabled=bool(promote_qsa_cache(cache,self.runtime.config,capacity))
+        promoted=bool(promote_qsa_cache(cache,self.runtime.config,capacity))
+        mode=getattr(self.runtime,"decode_qsa_precision","legacy")
+        self.qsa_enabled=promoted and mode!="static_uncompiled"
+        if promoted and mode=="static_uncompiled":
+            # Keep upstream static cache and attention, but no QSA graph or
+            # direct decoder. Recurrent graph groups remain available.
+            LOG.info("Qwen4 static QSA diagnostic: upstream attention, no QSA capture/direct decode")
+            return
         if not self.qsa_enabled:
             LOG.info("Qwen4 static QSA unavailable for current cache layout")
         else:
             self.plan_groups(self.group_size)
             from .indexed_decode import install_static_attention
-            mode=getattr(self.runtime,"decode_qsa_precision","legacy")
             LOG.info("Qwen4 static QSA attention mode: %s",mode)
             self.attention_originals,self.attention_selector=install_static_attention(
                 self.runtime.transformer.layers,mode=mode)

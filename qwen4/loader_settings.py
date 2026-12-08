@@ -7,7 +7,8 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                       prefill_gemm="baseline", prefill_row_cache="normal", prefill_pipeline=False,
                       prefill_shared_quant=False, prefill_deltanet="reference", decode_graph_group_size=1, decode_qsa_graph=False, decode_deltanet="reference",
                       decode_qsa_precision="legacy", kernel_tuning="legacy",
-                      decode_fast_sampling=False, decode_fast_ple=False):
+                      decode_fast_sampling=False, decode_fast_ple=False,
+                      decode_shared_quant="auto", decode_direct=True):
     if vram_mode not in ("auto", "dynamic", "full"):
         raise ValueError("Invalid Qwen4 VRAM mode")
     if cache_mode not in ("resident", "preallocated", "paged"):
@@ -48,13 +49,16 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("Invalid Qwen4 DeltaNet decode mode")
     if type(decode_qsa_graph) is not bool:
         raise ValueError("Qwen4 QSA graph mode must be boolean")
-    if decode_qsa_precision not in ("legacy", "static_upstream", "static_sdpa", "compensated", "fp32"):
+    if decode_qsa_precision not in ("legacy", "static_upstream", "static_sdpa", "static_uncompiled", "compensated", "fp32"):
         raise ValueError("Invalid Qwen4 QSA precision")
     if kernel_tuning not in ("legacy","robust"):
         raise ValueError("Invalid Qwen4 kernel tuning policy")
     if type(decode_fast_sampling) is not bool or type(decode_fast_ple) is not bool:
         raise ValueError("Qwen4 decode optimizations must be boolean")
-    return dict(decode_qsa_precision=decode_qsa_precision,kernel_tuning=kernel_tuning,
+    if decode_shared_quant not in ("auto","native","shared") or type(decode_direct) is not bool:
+        raise ValueError("Invalid Qwen4 decode projection or direct mode")
+    return dict(decode_shared_quant=decode_shared_quant,decode_direct=decode_direct,
+                decode_qsa_precision=decode_qsa_precision,kernel_tuning=kernel_tuning,
                 decode_fast_sampling=decode_fast_sampling,decode_fast_ple=decode_fast_ple,
                 vram_mode=vram_mode, cache_mode=cache_mode, expert_page_size=expert_page_size,
                 mtp_override=mtp_override, prefill_chunk_size=prefill_chunk_size,
@@ -101,7 +105,8 @@ _EXECUTION_DEFAULTS = dict(cache_mode="resident", mtp_override="node",
                            prefill_row_cache="normal", prefill_pipeline=False,
                            prefill_shared_quant=False, prefill_deltanet="reference", decode_graph_group_size=1, decode_qsa_graph=False, decode_deltanet="reference",
                            decode_qsa_precision="legacy",kernel_tuning="legacy",
-                           decode_fast_sampling=False,decode_fast_ple=False)
+                           decode_fast_sampling=False,decode_fast_ple=False,
+                           decode_shared_quant="auto",decode_direct=True)
 
 
 def split_execution_settings(settings):
@@ -128,7 +133,8 @@ def scoped_execution_options(runtime, options, dynamic):
             setattr(runtime,k,v)
         from .optimization_policy import execution_policy
         with execution_policy(getattr(runtime,"kernel_tuning","legacy"),
-                              getattr(runtime,"decode_fast_ple",False)):
+                              getattr(runtime,"decode_fast_ple",False),
+                              getattr(runtime,"decode_shared_quant","auto")):
             yield
     finally:
         for k,v in saved.items():

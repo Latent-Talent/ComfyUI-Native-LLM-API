@@ -137,13 +137,15 @@ def shared_decode_projections(owner, name, x, modules):
     """
     def reference():
         return tuple(mod(x) for mod in modules)
-    if (os.environ.get("QWEN4_SHARED_DECODE_QUANT","auto").lower() in ("0","off","false")
+    from .optimization_policy import shared_decode_mode
+    mode=shared_decode_mode()
+    if (mode=="native" or os.environ.get("QWEN4_SHARED_DECODE_QUANT","auto").lower() in ("0","off","false")
             or not x.is_cuda or x.ndim<2 or x.numel()!=x.shape[-1]
             or x.dtype not in (torch.bfloat16,torch.float16)
             or x.shape[-1]%256):
         return reference()
     from .optimization_policy import tuning_policy
-    key=(name,str(x.device),str(x.dtype),tuple(x.shape),tuning_policy())
+    key=(name,str(x.device),str(x.dtype),tuple(x.shape),mode,tuning_policy())
     checks=getattr(owner,"_qwen4_shared_decode_checks",None)
     if checks is None:
         checks=owner._qwen4_shared_decode_checks={}
@@ -208,7 +210,7 @@ def shared_decode_projections(owner, name, x, modules):
                 actual.append(y.reshape(*x.shape[:-1],mod.out_features))
         actual=tuple(actual)
         if tuning:
-            if shared_ms>=base_ms*.95:
+            if mode=="auto" and shared_ms>=base_ms*.95:
                 checks[key]=False
                 LOG.debug("Qwen4 shared decode group %s retained fused native: %.4f vs %.4fms",
                           name,base_ms,shared_ms)
