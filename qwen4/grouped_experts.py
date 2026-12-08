@@ -84,8 +84,22 @@ def _tune_gemm(launch, output, key):
     return best
 
 
+@lru_cache(maxsize=1)
+def _kernel_timing_backend():
+    # The PyTorch allocator is process-wide and cannot be switched here.
+    # Unknown backends are treated conservatively, just like cudaMallocAsync.
+    backend = getattr(torch.cuda, "get_allocator_backend", lambda: "unknown")()
+    LOG.info("Qwen4 kernel autotuning: allocator=%s timing=%s", backend,
+             "cuda_graph" if backend == "native" else "cuda_events_eager")
+    return backend
+
+
 def _graph_kernel_ms(fn, device, repeats=16):
-    """Measure stateless GPU work without repeated Python dispatch gaps.
+    """Measure stateless GPU work using allocator-compatible timing.
+
+    Native allocator timing removes Python dispatch gaps via graph replay.
+    Other allocators use eager CUDA events (including launch gaps), avoiding
+    graph-owned temporary allocations and their unsafe destruction.
 
     The caller owns a live native bank lease throughout this function. Never
     capture casts, native paging, a model forward, or recurrent cache writes.
@@ -101,6 +115,18 @@ def _graph_kernel_ms(fn, device, repeats=16):
         pass
     with torch.cuda.device(device):
         current=torch.cuda.current_stream(device)
+        if _kernel_timing_backend() != "native":
+            # Stay on the caller's stream under its existing native bank
+            # lease. Warm up before recording; no captured allocation can
+            # escape or be freed after a temporary graph is destroyed.
+            fn()
+            start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+            start.record(current)
+            for _ in range(3*repeats):
+                fn()
+            end.record(current)
+            end.synchronize()
+            return start.elapsed_time(end)/(3*repeats)
         stream=torch.cuda.Stream(device=device)
         stream.wait_stream(current)
         with torch.cuda.stream(stream):
