@@ -10,6 +10,8 @@ import torch
 def tensor_error(a,b):
     if a.shape!=b.shape:
         return dict(reference_shape=list(a.shape),candidate_shape=list(b.shape),shape_match=False)
+    if not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
+        return dict(shape_match=True,exact=bool(torch.equal(a,b)),nonfinite=True)
     delta=(a.float()-b.float()).abs()
     return dict(shape_match=True,exact=bool(torch.equal(a,b)),
                 max_abs=float(delta.max()) if delta.numel() else 0.,
@@ -101,5 +103,17 @@ class CacheProbe:
         self.pending.clear()
 
     def report(self):
+        first={}
+        for row in sorted(self.rows,key=lambda r:(r["step"],r["layer"])):
+            for name,check in row.get("tensors",{}).items():
+                if not check.get("exact",False) or check.get("nonfinite",False):
+                    first.setdefault(name,dict(layer=row["layer"],step=row["step"],**check))
+            if not row.get("index_set",{}).get("exact",True):
+                first.setdefault("indices",dict(layer=row["layer"],step=row["step"],**row["index_set"]))
+        expected=len(self.reference)
+        missing=sum(bool(row.get("missing_reference")) for row in self.rows)
+        status=("missing_observations" if not self.rows else
+                "incomplete" if not self.record and (missing or len(self.rows)!=expected) else "ok")
         return dict(mode="reference" if self.record else "comparison",steps=self.steps,
-                    observations=len(self.rows),rows=self.rows)
+                    status=status,observations=len(self.rows),reference_observations=expected,
+                    missing_reference=missing,first_differences=first,rows=self.rows)

@@ -319,7 +319,8 @@ def summarize(workers):
     for (suite,backend, context, case, cache_condition), rows in groups.items():
         item = dict(suite=suite,allocator=backend, context=context, case=case,cache_condition=cache_condition,
                     completed_repeats=len(rows),
-                    generated_tokens=[r["generated_tokens"] for r in rows])
+                    generated_tokens=[r["generated_tokens"] for r in rows],
+                    prompt_tokens=rows[0].get("prompt_tokens"))
         for metric in ("steady_tokens_per_second", "decode_tokens_per_second",
                        "prefill_tokens_per_second", "wall_tokens_per_second",
                        "wall_seconds", "ple_host_ms", "ple_hit_rate", "mtp_acceptance_rate",
@@ -366,6 +367,7 @@ def summarize_parity(workers):
                              teacher_forced=comparison.get("teacher_forced",False),
                              indexed_layers=row.get("qsa_indexed_layers",0),
                              qsa_warnings=row.get("qsa_warnings",[]),
+                             cache_validation={k:v for k,v in row.get("cache_validation",{}).items() if k!="rows"},
                              divergence=next((x for x in steps if x["step"]==difference),None)))
     return rows
 

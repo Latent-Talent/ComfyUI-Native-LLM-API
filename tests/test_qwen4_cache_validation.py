@@ -1,6 +1,6 @@
 import unittest
 import torch
-from qwen4.cache_validation import tensor_error,logical_indices
+from qwen4.cache_validation import tensor_error,logical_indices,CacheProbe
 
 
 class CacheValidationTests(unittest.TestCase):
@@ -12,3 +12,10 @@ class CacheValidationTests(unittest.TestCase):
         self.assertTrue(tensor_error(a,a)["exact"])
         self.assertEqual(tensor_error(a,a+1)["max_abs"],1.)
         self.assertFalse(tensor_error(a,a[:1])["shape_match"])
+        self.assertTrue(tensor_error(a,torch.tensor([float("nan"),2.]))["nonfinite"])
+
+    def test_no_observations_not_parity(self):
+        from types import SimpleNamespace
+        model=SimpleNamespace(config=SimpleNamespace(indexer_compress_ratio=4))
+        probe=CacheProbe(model,55,{},False)
+        self.assertEqual(probe.report()["status"],"missing_observations")
