@@ -26,17 +26,45 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full","mtp_graph_fused"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[256]*5)
-        self.assertEqual([p["repeats"] for p in plan],[1]*5)
+        self.assertEqual([p["suite"] for p in plan],["mtp_prefill","mtp_pair_kernel","mtp_direct","mtp_combined"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[32,512,512,512])
+        self.assertEqual([p["repeats"] for p in plan],[1,2,2,2])
         self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
-        self.assertEqual([planned_runs(p,42) for p in plan],[12,8,8,8,8])
+        self.assertEqual([planned_runs(p,42) for p in plan],[24,12,12,24])
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_varied_prefill_fixture_and_cold_schedule(self):
+        from qwen4.benchmark_node import varied_prefill_prompt
+        a=varied_prefill_prompt(64,"Answer in detail.",42)
+        self.assertEqual(a,varied_prefill_prompt(64,"Answer in detail.",42))
+        self.assertNotEqual(a,varied_prefill_prompt(64,"Answer in detail.",43))
+        self.assertEqual(len(a.splitlines()),65)
+        self.assertEqual(len(set(a.splitlines())),65)
+        self.assertTrue(a.endswith("Answer in detail."))
+        rows=list(schedule("mtp_prefill",1,42))
+        self.assertEqual(len(rows),12)
+        for cold,warm in zip(rows[4::2],rows[5::2]):
+            self.assertEqual(cold[:3],warm[:3])
+            self.assertEqual((cold[3],warm[3]),("cold","measured"))
+
+    def test_prefill_and_mtp_steady_metrics(self):
+        log=("Qwen4 prefill rows: hits=7 backing_reads=13 exposed_host_wait_ms=12.50\n"
+             "Qwen4 MTP prefill breakdown: target 0.500s; draft 0.250s\n"
+             "Qwen4 MTP prefill: 1200 tokens in 0.800s (1500.00 tokens/s)\n"
+             "Qwen4 MTP steady decode: 300 tokens in 3.000s (100.00 tokens/s; excludes first 30 tokens)\n"
+             "Qwen4 MTP complete: 330 tokens in 4.000s (82.50 tokens/s), accepted=150/180")
+        row=metrics(log)
+        self.assertEqual(row["steady_tokens_per_second"],100.)
+        self.assertEqual(row["prompt_processing_tokens_per_second"],1500.)
+        self.assertEqual(row["mtp_target_prefill_seconds"],.5)
+        self.assertEqual(row["mtp_draft_prefill_seconds"],.25)
+        self.assertEqual(row["prefill_ple_hit_rate"],.35)
+        self.assertEqual(row["prefill_exposed_host_wait_ms"],12.5)
 
     def test_auto_summary_keeps_suites_separate(self):
         row=dict(status="ok",context="short",case="graph",generated_tokens=1,
@@ -49,7 +77,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([r["median_steady_tokens_per_second"] for r in result],[50,70])
 
     def test_new_suites(self):
-        for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7),("qsa_isolation",6),("projection_ablation",6),("qsa_cache_validation",3),("mtp_baseline",5),("context_scaling",2),("mtp_pair_optimization",7)):
+        for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7),("qsa_isolation",6),("projection_ablation",6),("qsa_cache_validation",3),("mtp_baseline",5),("context_scaling",2),("mtp_pair_optimization",7),("mtp_prefill",4),("mtp_pair_kernel",2),("mtp_direct",2),("mtp_combined",4)):
             matrix=cases(suite)
             self.assertEqual(len(matrix),count)
             for _, changes in matrix:

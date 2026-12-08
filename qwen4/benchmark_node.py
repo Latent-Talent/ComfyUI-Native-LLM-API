@@ -33,9 +33,10 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
 
 PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation","qsa_cache_validation")
 GRAPH_MTP_SUITES=("mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full","mtp_graph_fused")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES)
-AUTO_SUITES=GRAPH_MTP_SUITES
-COLD_SUITES=("decode_optimization","projection_ablation")
+MTP_NEXT_SUITES=("mtp_prefill","mtp_pair_kernel","mtp_direct","mtp_combined")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES)
+AUTO_SUITES=MTP_NEXT_SUITES
+COLD_SUITES=("decode_optimization","projection_ablation","mtp_prefill")
 
 
 def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
@@ -47,7 +48,8 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     if suite=="auto":
         return [dict(suite=name,allocator="cudaMallocAsync",max_new_tokens=tokens,
                      repeats=count,timeout_minutes=60)
-                for name,tokens,count in ((name,256,1) for name in AUTO_SUITES)]
+                for name,tokens,count in ((name,32 if name=="mtp_prefill" else 512,
+                                            1 if name=="mtp_prefill" else 2) for name in AUTO_SUITES)]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
@@ -67,6 +69,23 @@ def cases(suite):
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
                 ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
                 ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite in MTP_NEXT_SUITES:
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
+        def mtp(mode,**extra):
+            return {**fast,"mtp_override":mode,**extra}
+        if suite=="mtp_prefill":
+            return [("graph",fast),
+                    ("graph_512",{**fast,"prefill_chunk_size":512}),
+                    ("mtp_previous",mtp("2_graph_full")),
+                    ("mtp_prefill",mtp("2_graph_prefill"))]
+        baseline=("mtp_prefill",mtp("2_graph_prefill"))
+        if suite=="mtp_pair_kernel":
+            return [baseline,("mtp_pair_kernel",mtp("2_graph_pair_kernel"))]
+        if suite=="mtp_direct":
+            return [baseline,("mtp_direct",mtp("2_graph_direct"))]
+        return [("graph",fast),baseline,
+                ("mtp_combined",mtp("2_graph_combined")),
+                ("mtp_combined_large_graphs",mtp("2_graph_combined",decode_graph_group_size=4))]
     if suite in GRAPH_MTP_SUITES:
         fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
         mode="2_graph_"+suite.removeprefix("mtp_graph_")
@@ -225,6 +244,58 @@ def reference_sampling_ids(ids, trace, limit, stop_ids):
     return ids
 
 
+def varied_prefill_prompt(paragraphs, suffix, seed=42):
+    """Deterministic varied synthetic text; no downloads or user data.
+
+    Broad subject vocabulary and changing sentence structures reduce the
+    repeated n-grams in the old CPU-register fixture. Report actual token
+    counts and PLE misses instead of claiming zero reuse.
+    """
+    import random
+    rng=random.Random(seed)
+    subjects=(
+        "urban transit dispatch","marine sediment surveys","ceramic kiln scheduling",
+        "distributed database recovery","orchard irrigation","violin restoration",
+        "aircraft maintenance","historical archive indexing","robotic warehouse picking",
+        "alpine weather forecasting","network intrusion detection","optical microscopy",
+        "semiconductor fabrication","river basin monitoring","language translation",
+        "theatrical lighting","renewable energy storage","wildlife migration tracking",
+        "clinical appointment scheduling","bridge vibration analysis","soil chemistry",
+        "precision machining","food distribution","document accessibility",
+        "satellite navigation","ocean acoustic mapping","financial reconciliation",
+        "university course planning","railway signalling","museum conservation",
+        "structural engineering","municipal waste collection","botanical taxonomy",
+        "radio telescope calibration","industrial ventilation","video compression",
+        "geothermal prospecting","library cataloguing","forest restoration","applied cryptography")
+    methods=(
+        "compare independent measurements","inspect the timestamped observations",
+        "sample the residual errors","estimate the variance before aggregation",
+        "review the original records","rank competing explanations",
+        "check the instrument calibration","measure the end-to-end latency",
+        "reconstruct the missing sequence","validate the boundary conditions",
+        "separate systematic bias from noise","repeat the procedure under controlled conditions",
+        "document the unexpected exceptions","track changes in resource utilization",
+        "reconcile the recorded quantities","test an alternative operating procedure")
+    constraints=(
+        "unreliable clocks","limited storage","seasonal variation","intermittent connectivity",
+        "unbalanced observations","contaminated samples","restricted access","sparse labels",
+        "changing environmental conditions","ambiguous terminology","variable workloads",
+        "maintenance windows","uneven measurement precision","outdated reference data",
+        "unexpected demand","incomplete documentation")
+    templates=(
+        "Case {i}: During {subject}, the team must {method} because of {constraint}. Record {n} observations and explain the uncertainty.",
+        "Report {i} examines {subject}. Investigators {method} while accounting for {constraint}; their preliminary sample contains {n} entries.",
+        "For the {subject} project, {constraint} complicates interpretation. In trial {i}, {method} and compare the resulting {n} measurements.",
+        "A review of {subject} describes {n} events in experiment {i}. To address {constraint}, first {method} before drawing conclusions.",
+        "Field note {i} concerns {subject}: {method}, retaining {n} distinct observations. Discuss how {constraint} might alter the conclusion.")
+    lines=[]
+    for i in range(paragraphs):
+        lines.append(rng.choice(templates).format(i=i+1,subject=rng.choice(subjects),
+                     method=rng.choice(methods),constraint=rng.choice(constraints),
+                     n=rng.randrange(17,99991)))
+    return "\n".join(lines)+"\n"+suffix
+
+
 def clear_decoded_rows(runtime):
     """Cold decoded row-cache only: leave native RAM/VRAM weights resident."""
     from qwen4.memory import ShardedCPUEmbedding
@@ -268,7 +339,7 @@ def metrics(log):
     result = {}
     patterns = {
         "prefill_tokens_per_second": r"Qwen4 prefill: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s\)",
-        "steady_tokens_per_second": r"Qwen4 steady decode: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s;",
+        "steady_tokens_per_second": r"Qwen4 (?:MTP )?steady decode: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s;",
         "decode_tokens_per_second": r"Qwen4 decode complete: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s\)",
         "inference_seconds": r"inference total ([\d.]+)s",
         "mtp_prefill_tokens_per_second": r"Qwen4 MTP prefill: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s\)",
@@ -277,6 +348,22 @@ def metrics(log):
         found = re.findall(pattern, log)
         if found:
             result[name] = float(found[-1])
+    prefill=re.findall(r"Qwen4 MTP prefill breakdown: target ([\d.]+)s; draft ([\d.]+)s",log)
+    if prefill:
+        target,draft=prefill[-1]
+        result["mtp_target_prefill_seconds"]=float(target)
+        result["mtp_draft_prefill_seconds"]=float(draft)
+    rows=re.findall(r"Qwen4 prefill rows: hits=(\d+) backing_reads=(\d+) exposed_host_wait_ms=([\d.]+)",log)
+    if rows:
+        hits,misses,wait=rows[-1]
+        hits,misses=int(hits),int(misses)
+        result.update(prefill_ple_hits=hits,prefill_ple_backing_reads=misses,
+                      prefill_ple_hit_rate=hits/max(1,hits+misses),
+                      prefill_exposed_host_wait_ms=float(wait))
+    if "mtp_prefill_tokens_per_second" in result:
+        result["prompt_processing_tokens_per_second"]=result["mtp_prefill_tokens_per_second"]
+    elif "prefill_tokens_per_second" in result:
+        result["prompt_processing_tokens_per_second"]=result["prefill_tokens_per_second"]
     mtp=re.findall(r"Qwen4 MTP complete: (\d+) tokens in ([\d.]+)s \(([\d.]+) tokens/s\), accepted=(\d+)/(\d+)",log)
     if mtp:
         count,seconds,rate,accepted,proposed=mtp[-1]
@@ -330,6 +417,10 @@ def metrics(log):
             result["mtp_target_verified_segments"]=sum(v.get("verified",0) for k,v in stats.items() if k!="mtp_draft")
             result["mtp_target_qsa_replays"]=sum(stats.get(k,{}).get("replays",0) for k in ("qsa","mixed_group"))
             result["mtp_draft_verified_segments"]=stats.get("mtp_draft",{}).get("verified",0)
+        direct=re.findall(r"direct_verified=(True|False) direct_tokens=(\d+) bypassed_wrappers=(\d+)",log)
+        if direct:
+            verified,tokens,bypassed=direct[-1]
+            result.update(mtp_direct_verified=verified=="True",mtp_direct_pairs=int(tokens),mtp_bypassed_wrappers=int(bypassed))
     transactions=re.findall(r"Qwen4 fixed speculative cache complete: pairs=(\d+) rejected=(\d+)",log)
     if transactions:
         result["mtp_fixed_transactions"]=dict(pairs=int(transactions[-1][0]),rejected=int(transactions[-1][1]))
@@ -363,13 +454,16 @@ def summarize(workers):
         for metric in ("steady_tokens_per_second", "decode_tokens_per_second",
                        "prefill_tokens_per_second", "wall_tokens_per_second",
                        "wall_seconds", "ple_host_ms", "ple_hit_rate", "mtp_acceptance_rate",
-                       "mtp_prefill_tokens_per_second", "mtp_decode_seconds"):
+                       "mtp_prefill_tokens_per_second", "mtp_decode_seconds",
+                       "prompt_processing_tokens_per_second","mtp_target_prefill_seconds",
+                       "mtp_draft_prefill_seconds","prefill_ple_hit_rate","prefill_ple_backing_reads",
+                       "prefill_exposed_host_wait_ms"):
             values = [r[metric] for r in rows if metric in r]
             if values:
                 item["median_" + metric] = median(values)
         if (suite,context) in references:
             item["matches_native_graph"] = [r["token_ids"] == references[suite,context] for r in rows]
-        if suite in ("mtp_baseline","mtp_pair_optimization",*GRAPH_MTP_SUITES):
+        if suite in ("mtp_baseline","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES):
             item["mtp_active_runs"]=sum(bool(r.get("mtp_active")) for r in rows)
             item["instrumented"]=case=="mtp_profile"
             item["graph_replay_runs"]=sum(r.get("mtp_graph_replays",0)>0 for r in rows)
@@ -381,7 +475,18 @@ def summarize(workers):
             item["mtp_fixed_transactions"]=[r.get("mtp_fixed_transactions") for r in rows]
             item["mtp_pair_fused_gate_banks"]=[r.get("mtp_pair_fused_gate_banks",0) for r in rows]
             item["mtp_pair_fused_down_banks"]=[r.get("mtp_pair_fused_down_banks",0) for r in rows]
+            item["mtp_direct_pairs"]=[r.get("mtp_direct_pairs",0) for r in rows]
+            item["mtp_single_pair_dispatches"]=[r.get("decode_delta_counts",{}).get("pair_single_kernel",0) for r in rows]
+            item["mtp_single_pair_rejected"]=[r.get("decode_delta_counts",{}).get("pair_single_rejected",0) for r in rows]
         baseline=groups.get((suite,backend,context,"graph",cache_condition))
+        mtp_baseline=groups.get((suite,backend,context,"mtp_prefill",cache_condition))
+        if mtp_baseline:
+            item["matches_optimized_mtp_control"]=[r["token_ids"]==mtp_baseline[0]["token_ids"] for r in rows]
+            for metric in ("steady_tokens_per_second","decode_tokens_per_second","wall_tokens_per_second","prompt_processing_tokens_per_second"):
+                values=[r[metric] for r in mtp_baseline if metric in r]
+                key="median_"+metric
+                if values and median(values)>0 and key in item:
+                    item["speedup_vs_mtp_"+metric]=item[key]/median(values)
         eager=groups.get((suite,backend,context,"eager_reference",cache_condition))
         if eager:
             item["matches_eager_reference"]=[r["token_ids"]==eager[0]["token_ids"] for r in rows]
@@ -389,7 +494,7 @@ def summarize(workers):
                 min(len(r["token_ids"]),len(eager[0]["token_ids"])) if len(r["token_ids"])!=len(eager[0]["token_ids"]) else None) for r in rows]
         if baseline:
             item["matches_same_allocator_graph"]=[r["token_ids"]==baseline[0]["token_ids"] for r in rows]
-            for metric in ("steady_tokens_per_second","decode_tokens_per_second","wall_tokens_per_second","prefill_tokens_per_second"):
+            for metric in ("steady_tokens_per_second","decode_tokens_per_second","wall_tokens_per_second","prefill_tokens_per_second","prompt_processing_tokens_per_second"):
                 values=[r[metric] for r in baseline if metric in r]
                 key="median_"+metric
                 if values and median(values)>0 and key in item:
@@ -480,7 +585,10 @@ def worker(request_path, result_path):
         if not clip.patcher.is_dynamic():
             raise RuntimeError("Benchmark requires native dynamic VRAM")
         prompts = {"short": request["prompt"]}
-        if request["suite"]=="context_scaling":
+        if request["suite"]=="mtp_prefill":
+            prompts={label:varied_prefill_prompt(n,request["prompt"],request["seed"])
+                     for label,n in (("varied_short",64),("varied_long",256))}
+        elif request["suite"]=="context_scaling":
             prompts={label:"\n".join(f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling." for i in range(n))+"\n"+request["prompt"] for label,n in (("approx_2k",128),("approx_8k",512),("approx_16k",1024))}
         elif request["suite"] == "extended" or request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES):
             # Same deterministic context across cases and allocators.
@@ -531,7 +639,7 @@ def worker(request_path, result_path):
                         from qwen4.cache_validation import CacheProbe
                         cache_probe=CacheProbe(clip.cond_stage_model.transformer,len(prompt_ids),cache_reference,name=="eager_reference")
                         cache_probe.install()
-                    os.environ["QWEN4_MTP_PHASE_TIMING"]="1" if name=="mtp_profile" or (request["suite"] in ("mtp_pair_optimization",*GRAPH_MTP_SUITES) and phase=="warmup" and settings["mtp_override"].startswith("2")) else "0"
+                    os.environ["QWEN4_MTP_PHASE_TIMING"]="1" if name=="mtp_profile" or (request["suite"] in ("mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES) and phase=="warmup" and settings["mtp_override"].startswith("2")) else "0"
                     if phase=="cold":
                         row["cleared_row_tables"]=clear_decoded_rows(clip.cond_stage_model)
                     if diagnostic:
@@ -632,7 +740,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
