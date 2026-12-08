@@ -42,3 +42,30 @@ class PairTests(unittest.TestCase):
             self.assertFalse(use_grouped_gemm(1))
         self.assertFalse(use_grouped_gemm(2))
         self.assertTrue(use_grouped_gemm(9))
+
+
+    def test_batched_pair_head_exact_and_rejected(self):
+        from qwen4.mtp import BatchedPairHead
+        timing=SimpleNamespace(call=lambda _name,fn,*args:fn(*args))
+        hidden=torch.tensor([[[1.,2.,3.],[3.,2.,1.]]])
+        head=BatchedPairHead(lambda x:x,timing,True)
+        for _ in range(4):
+            self.assertEqual(head.predictions(hidden),[2,0])
+        self.assertEqual(head.checks,2)
+        self.assertEqual(head.calls,2)
+        self.assertIsNone(BatchedPairHead(lambda x:x,timing,False).predictions(hidden))
+        bad=BatchedPairHead(lambda x:x+1 if x.shape[0]==2 else x,timing,True)
+        self.assertEqual(bad.predictions(hidden),[2,0])
+        self.assertTrue(bad.rejected)
+        self.assertIsNone(bad.predictions(hidden))
+
+    def test_pair_dispatch_deltas_are_request_local(self):
+        from qwen4.mtp import pair_dispatch_snapshot,pair_dispatch_delta
+        model=torch.nn.Sequential(torch.nn.Linear(2,2))
+        model[0]._qwen4_reuse_gate_dispatches=7
+        before=pair_dispatch_snapshot(model)
+        self.assertEqual(pair_dispatch_delta(before,pair_dispatch_snapshot(model))["reuse_gate_modules"],0)
+        model[0]._qwen4_reuse_gate_dispatches+=3
+        after=pair_dispatch_delta(before,pair_dispatch_snapshot(model))
+        self.assertEqual(after["reuse_gate_dispatches"],3)
+        self.assertEqual(after["reuse_gate_modules"],1)

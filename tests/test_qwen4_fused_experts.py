@@ -118,5 +118,39 @@ class FusedExpertTests(unittest.TestCase):
         torch.testing.assert_close(out,expected,rtol=0,atol=0)
 
 
+    def test_pair_gate_weight_reuse(self):
+        triton=self.k.triton
+        k,h=256,128
+        w,rel,channel=self.weights(2*h,k)
+        x,xs=self.activations(2,k)
+        for routes in (
+                [[0,1,2,3],[4,5,6,7]],
+                [[0,1,2,3],[3,6,1,7]],
+                [[0,1,2,3],[3,2,1,0]],
+                [[6,1,4,0,7],[3,2,1,7,5]]):
+            ids=torch.tensor(routes,dtype=torch.long,device=self.device)
+            for dtype in (torch.float16,torch.bfloat16):
+                expected=torch.empty((ids.numel(),h),device=self.device,dtype=dtype)
+                out=torch.full_like(expected,float("nan"))
+                for bn,bk4,warps in self.k._FUSED_GATE_CANDIDATES:
+                    for fn,dst in ((self.k._w3a8_gate_swiglu,expected),
+                                   (self.k._w3a8_gate_swiglu_reuse,out)):
+                        fn[(ids.numel(),triton.cdiv(h,bn))](
+                            x.view(torch.int32),xs,w,rel,channel,self.lut,self.route,ids,dst,
+                            K=k,H=h,BN=bn,BK4=bk4,TOPK=ids.shape[-1],
+                            num_warps=warps,enable_fp_fusion=False)
+                    torch.testing.assert_close(out,expected,rtol=0,atol=0)
+
+    def test_dense_pair_weight_reuse(self):
+        from qwen4.decode_quant import dense_pair_dp4a,dense_dp4a
+        k,n=512,257
+        x,xs=self.activations(2,k)
+        w=torch.randint(-127,128,(n,k),device=self.device,dtype=torch.int8,generator=self.gen)
+        scale=torch.rand(n,device=self.device,generator=self.gen)*.01
+        for dtype in (torch.float16,torch.bfloat16):
+            expected=torch.cat([dense_dp4a(x[i:i+1],w,xs[i:i+1],scale,dtype,(8,64)) for i in range(2)],0)
+            torch.testing.assert_close(dense_pair_dp4a(x,w,xs,scale,dtype),expected,rtol=0,atol=0)
+
+
 if __name__=="__main__":
     unittest.main()

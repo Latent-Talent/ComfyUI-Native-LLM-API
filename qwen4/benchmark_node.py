@@ -34,8 +34,10 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
 PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation","qsa_cache_validation")
 GRAPH_MTP_SUITES=("mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full","mtp_graph_fused")
 MTP_NEXT_SUITES=("mtp_prefill","mtp_pair_kernel","mtp_direct","mtp_combined")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES)
-AUTO_SUITES=MTP_NEXT_SUITES
+MTP_WEIGHT_SUITES=("mtp_weight_reuse","mtp_dense_pair","mtp_batch_head","mtp_next_combined")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES)
+AUTO_SUITES=MTP_WEIGHT_SUITES
+LOADED_BENCHMARK_SHA256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 COLD_SUITES=("decode_optimization","projection_ablation","mtp_prefill")
 
 
@@ -56,7 +58,7 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
 
 
 def planned_runs(job,seed):
-    contexts=3 if job["suite"]=="context_scaling" else 2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
+    contexts=3 if job["suite"] in ("context_scaling","mtp_next_combined") else 2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
     return contexts*len(list(schedule(job["suite"],job["repeats"],seed)))
 
 
@@ -69,6 +71,21 @@ def cases(suite):
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
                 ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
                 ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite in MTP_WEIGHT_SUITES:
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
+        def mtp(mode,**extra):
+            return {**fast,"mtp_override":mode,**extra}
+        control=("mtp_fused_direct",mtp("2_graph_fused_direct"))
+        if suite=="mtp_weight_reuse":
+            return [control,("mtp_weight_reuse",mtp("2_graph_reuse"))]
+        if suite=="mtp_dense_pair":
+            return [control,("mtp_dense_pair",mtp("2_graph_dense"))]
+        if suite=="mtp_batch_head":
+            return [control,("mtp_batch_head",mtp("2_graph_head"))]
+        return [("graph",fast),control,
+                ("mtp_previous_combined",mtp("2_graph_combined",decode_graph_group_size=4)),
+                ("mtp_next",mtp("2_graph_next")),
+                ("mtp_next_large_graphs",mtp("2_graph_next",decode_graph_group_size=4))]
     if suite in MTP_NEXT_SUITES:
         fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
         def mtp(mode,**extra):
@@ -421,6 +438,16 @@ def metrics(log):
         if direct:
             verified,tokens,bypassed=direct[-1]
             result.update(mtp_direct_verified=verified=="True",mtp_direct_pairs=int(tokens),mtp_bypassed_wrappers=int(bypassed))
+    dispatch=re.findall(r"Qwen4 MTP request dispatch: (\{[^\n]+\})",log)
+    if dispatch:
+        import ast
+        result["mtp_request_dispatch"]=ast.literal_eval(dispatch[-1])
+    batch=re.findall(r"Qwen4 MTP batched head: enabled=(True|False) checks=(\d+) calls=(\d+) rejected=(True|False)",log)
+    if batch:
+        enabled,checks,calls,rejected=batch[-1]
+        result.update(mtp_batch_head_enabled=enabled=="True",
+                      mtp_batch_head_checks=int(checks),mtp_batch_head_calls=int(calls),
+                      mtp_batch_head_rejected=rejected=="True")
     transactions=re.findall(r"Qwen4 fixed speculative cache complete: pairs=(\d+) rejected=(\d+)",log)
     if transactions:
         result["mtp_fixed_transactions"]=dict(pairs=int(transactions[-1][0]),rejected=int(transactions[-1][1]))
@@ -463,7 +490,7 @@ def summarize(workers):
                 item["median_" + metric] = median(values)
         if (suite,context) in references:
             item["matches_native_graph"] = [r["token_ids"] == references[suite,context] for r in rows]
-        if suite in ("mtp_baseline","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES):
+        if suite in ("mtp_baseline","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES):
             item["mtp_active_runs"]=sum(bool(r.get("mtp_active")) for r in rows)
             item["instrumented"]=case=="mtp_profile"
             item["graph_replay_runs"]=sum(r.get("mtp_graph_replays",0)>0 for r in rows)
@@ -478,10 +505,15 @@ def summarize(workers):
             item["mtp_direct_pairs"]=[r.get("mtp_direct_pairs",0) for r in rows]
             item["mtp_single_pair_dispatches"]=[r.get("decode_delta_counts",{}).get("pair_single_kernel",0) for r in rows]
             item["mtp_single_pair_rejected"]=[r.get("decode_delta_counts",{}).get("pair_single_rejected",0) for r in rows]
+            item["mtp_request_dispatch"]=[r.get("mtp_request_dispatch",{}) for r in rows]
+            item["mtp_batch_head_calls"]=[r.get("mtp_batch_head_calls",0) for r in rows]
+            item["mtp_batch_head_checks"]=[r.get("mtp_batch_head_checks",0) for r in rows]
+            item["mtp_batch_head_rejected"]=[r.get("mtp_batch_head_rejected",False) for r in rows]
         baseline=groups.get((suite,backend,context,"graph",cache_condition))
-        mtp_baseline=groups.get((suite,backend,context,"mtp_prefill",cache_condition))
+        mtp_baseline=groups.get((suite,backend,context,"mtp_fused_direct",cache_condition)) if suite in MTP_WEIGHT_SUITES else groups.get((suite,backend,context,"mtp_prefill",cache_condition))
         if mtp_baseline:
             item["matches_optimized_mtp_control"]=[r["token_ids"]==mtp_baseline[0]["token_ids"] for r in rows]
+            item["first_difference_to_mtp_control"]=[next((i for i,(a,b) in enumerate(zip(r["token_ids"],mtp_baseline[0]["token_ids"])) if a!=b),min(len(r["token_ids"]),len(mtp_baseline[0]["token_ids"])) if len(r["token_ids"])!=len(mtp_baseline[0]["token_ids"]) else None) for r in rows]
             for metric in ("steady_tokens_per_second","decode_tokens_per_second","wall_tokens_per_second","prompt_processing_tokens_per_second"):
                 values=[r[metric] for r in mtp_baseline if metric in r]
                 key="median_"+metric
@@ -595,6 +627,8 @@ def worker(request_path, result_path):
             prompts["long"] = "\n".join(
                 f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling."
                 for i in range(128)) + "\n" + request["prompt"]
+        if request["suite"]=="mtp_next_combined":
+            prompts["varied_8k"]=varied_prefill_prompt(256,request["prompt"],request["seed"])
         reference = {}
         reference_logits = {}
         focused = request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES)
@@ -639,7 +673,7 @@ def worker(request_path, result_path):
                         from qwen4.cache_validation import CacheProbe
                         cache_probe=CacheProbe(clip.cond_stage_model.transformer,len(prompt_ids),cache_reference,name=="eager_reference")
                         cache_probe.install()
-                    os.environ["QWEN4_MTP_PHASE_TIMING"]="1" if name=="mtp_profile" or (request["suite"] in ("mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES) and phase=="warmup" and settings["mtp_override"].startswith("2")) else "0"
+                    os.environ["QWEN4_MTP_PHASE_TIMING"]="1" if name=="mtp_profile" or (request["suite"] in ("mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES) and phase=="warmup" and settings["mtp_override"].startswith("2")) else "0"
                     if phase=="cold":
                         row["cleared_row_tables"]=clear_decoded_rows(clip.cond_stage_model)
                     if diagnostic:
@@ -740,7 +774,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
@@ -771,6 +805,8 @@ class Qwen4Benchmark:
         import torch
         from .loader_node import checkpoint_path
 
+        if hashlib.sha256(Path(__file__).read_bytes()).hexdigest()!=LOADED_BENCHMARK_SHA256:
+            raise RuntimeError("Qwen4 benchmark code changed on disk; fully restart ComfyUI before queueing")
         root = Path(folder_paths.__file__).resolve().parent
         repo = Path(__file__).resolve().parents[1]
         if not (root / "main.py").is_file():
@@ -789,7 +825,7 @@ class Qwen4Benchmark:
             job["planned_runs"]=planned_runs(job,seed)
         choices=list(dict.fromkeys(job["allocator"] for job in plan))
         total_runs=sum(job["planned_runs"] for job in plan)
-        report = dict(schema_version=2, suite=suite, model=clip_name,
+        report = dict(schema_version=3, benchmark_source_sha256=LOADED_BENCHMARK_SHA256, suite=suite, model=clip_name,
                       model_bytes=st.st_size, model_mtime_ns=st.st_mtime_ns,
                       comfy_revision=revision(root), native_llm_revision=revision(repo),
                       versions=versions(), max_new_tokens=None if suite=="auto" else max_new_tokens,

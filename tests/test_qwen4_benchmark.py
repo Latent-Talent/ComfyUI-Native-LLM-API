@@ -26,17 +26,26 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["mtp_prefill","mtp_pair_kernel","mtp_direct","mtp_combined"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[32,512,512,512])
-        self.assertEqual([p["repeats"] for p in plan],[1,2,2,2])
+        self.assertEqual([p["suite"] for p in plan],["mtp_weight_reuse","mtp_dense_pair","mtp_batch_head","mtp_next_combined"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*4)
+        self.assertEqual([p["repeats"] for p in plan],[2]*4)
         self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
-        self.assertEqual([planned_runs(p,42) for p in plan],[24,12,12,24])
+        self.assertEqual([planned_runs(p,42) for p in plan],[12,12,12,45])
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_next_mtp_metrics(self):
+        log=("Qwen4 MTP request dispatch: {'reuse_gate_dispatches': 60, 'reuse_gate_modules': 30, 'pair_dense_dispatches': 12}\n"
+             "Qwen4 MTP batched head: enabled=True checks=2 calls=200 rejected=False")
+        row=metrics(log)
+        self.assertEqual(row["mtp_request_dispatch"]["reuse_gate_modules"],30)
+        self.assertEqual(row["mtp_batch_head_calls"],200)
+        self.assertEqual(row["mtp_batch_head_checks"],2)
+        self.assertFalse(row["mtp_batch_head_rejected"])
 
     def test_varied_prefill_fixture_and_cold_schedule(self):
         from qwen4.benchmark_node import varied_prefill_prompt
