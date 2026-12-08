@@ -24,6 +24,20 @@ except ImportError:
 
 _PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
 _PAIR_GEMM = ContextVar("qwen4_mtp_pair_gemm",default=False)
+_PAIR_FUSED = ContextVar("qwen4_mtp_pair_fused",default=False)
+
+
+@contextmanager
+def mtp_pair_fused(enabled):
+    token=_PAIR_FUSED.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _PAIR_FUSED.reset(token)
+
+
+def fused_rows(rows):
+    return rows==1 or (rows==2 and _PAIR_FUSED.get())
 
 
 def use_grouped_gemm(rows):
@@ -375,7 +389,8 @@ if triton is not None:
         # tensor or second reduction launch is needed.
         ei = tl.arange(0, E)
         rows = tl.program_id(0) * BN + tl.arange(0, BN)
-        slot = tl.load(ORDER + ei, ei < TOPK, other=0).to(tl.int32)
+        token = tl.program_id(1)
+        slot = tl.load(ORDER + token * TOPK + ei, ei < TOPK, other=0).to(tl.int32) + token * TOPK
         expert = tl.load(IDS + slot, ei < TOPK, other=0).to(tl.int32)
         local = tl.load(ROUTE + 2 * expert + 1, ei < TOPK, other=0).to(tl.int32)
         r = local[:, None] * N + rows[None, :]
@@ -421,16 +436,17 @@ if triton is not None:
         for j in tl.static_range(TOPK):
             value = tl.sum(tl.where(ei[:, None] == j, weighted, 0.), 0)
             result = (result + value).to(OUT.dtype.element_ty).to(tl.float32)
-        tl.store(OUT + rows, result, rows < N)
+        tl.store(OUT + token * N + rows, result, rows < N)
 
     @triton.jit
     def _w3a8_gate_swiglu(X4, XS, W, SR, SC, LUT, ROUTE, IDS, OUT,
                            K: tl.constexpr, H: tl.constexpr,
-                           BN: tl.constexpr, BK4: tl.constexpr):
+                           BN: tl.constexpr, BK4: tl.constexpr, TOPK: tl.constexpr=0):
         # One CTA computes matching gate/up channels for a routed expert.
         # Keep both dot products and the intermediate activation in registers.
         # Packed weight layout and ConvRot activation quantization are unchanged.
         a = tl.program_id(0)
+        token = a // TOPK if TOPK else 0
         rows = tl.program_id(1) * BN + tl.arange(0, BN)
         branch = tl.arange(0, 2)
         expert = tl.load(IDS + a).to(tl.int32)
@@ -457,14 +473,14 @@ if triton is not None:
             w2 = tl.load(LUT + scale + c2, mask, 0).to(tl.int32) & 255
             w3 = tl.load(LUT + scale + c3, mask, 0).to(tl.int32) & 255
             wp = w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
-            xp = tl.load(X4 + c, c < K // 4, 0)
+            xp = tl.load(X4 + token * (K // 4) + c, c < K // 4, 0)
             acc = tl.inline_asm_elementwise(
                 "dp4a.s32.s32 $0, $1, $2, $3;",
                 constraints="=r,r,r,r", args=[wp, xp[None, None, :], acc],
                 dtype=tl.int32, is_pure=True, pack=1)
         total = tl.sum(acc, 2).to(tl.float32)
         channel = tl.load(SC + r, rows[None, :] < H, 0.).to(tl.float32)
-        scale_x = tl.load(XS).to(tl.float32)
+        scale_x = tl.load(XS + token).to(tl.float32)
         projected = (total * scale_x * channel).to(OUT.dtype.element_ty).to(tl.float32)
         # Pick gate and up separately, matching the native projection layout.
         g = tl.sum(tl.where(branch[:, None] == 0, projected, 0.), 0)
@@ -878,8 +894,8 @@ def _down_reduce_launch(down, middle, ids, scores, tile):
         if bits != 3 or not fp8:
             raise RuntimeError("Fused down requires packed W3A8 with FP8 relative scales")
         lut = decode_lut(bank, cb, middle.device)
-        out = torch.empty((1, n), device=middle.device, dtype=middle.dtype)
-        _w3a8_down_reduce[(triton.cdiv(n, bn),)](
+        out = torch.empty((ids.shape[0], n), device=middle.device, dtype=middle.dtype)
+        _w3a8_down_reduce[(triton.cdiv(n, bn),ids.shape[0])](
             xq.view(torch.int32), xs, weight._qdata, rel, channel, lut,
             route, ids, scores, order, out, K=k, N=n, TOPK=ids.shape[-1],
             E=triton.next_power_of_2(ids.shape[-1]), BN=bn, BK4=bk4,
@@ -921,7 +937,7 @@ def _fused_stage_graph_tuning(packed,x,ids,*,scores=None,activation=None):
             out=torch.empty((ids.numel(),h),device=x.device,dtype=x.dtype)
             options=_FUSED_GATE_CANDIDATES
         else:
-            out=torch.empty((1,n),device=x.device,dtype=x.dtype)
+            out=torch.empty((ids.shape[0],n),device=x.device,dtype=x.dtype)
             options=_FUSED_DOWN_CANDIDATES
 
         def separate():
@@ -931,7 +947,7 @@ def _fused_stage_graph_tuning(packed,x,ids,*,scores=None,activation=None):
                 return activation(g)*u
             if getattr(packed,"_qwen4_reduce_failed",False):
                 return reduce_experts(values,ids,scores,x.dtype,fused=False)
-            _reduce_experts[(1,triton.cdiv(n,256))](
+            _reduce_experts[(ids.shape[0],triton.cdiv(n,256))](
                 values,scores,order,out,n,topk,256,num_warps=4,enable_fp_fusion=False)
             return out
 
@@ -940,10 +956,10 @@ def _fused_stage_graph_tuning(packed,x,ids,*,scores=None,activation=None):
             if first:
                 _w3a8_gate_swiglu[(ids.numel(),triton.cdiv(h,bn))](
                     q.view(torch.int32),xs,weight._qdata,rel,channel,lut,
-                    route,ids,out,K=k,H=h,BN=bn,BK4=bk4,num_warps=warps,
+                    route,ids,out,K=k,H=h,BN=bn,BK4=bk4,TOPK=topk,num_warps=warps,
                     enable_fp_fusion=False)
             else:
-                _w3a8_down_reduce[(triton.cdiv(n,bn),)](
+                _w3a8_down_reduce[(triton.cdiv(n,bn),ids.shape[0])](
                     q.view(torch.int32),xs,weight._qdata,rel,channel,lut,
                     route,ids,scores,order,out,K=k,N=n,TOPK=topk,
                     E=triton.next_power_of_2(topk),BN=bn,BK4=bk4,
@@ -969,7 +985,7 @@ def _try_fused_down(down, middle, ids, scores, dtype):
     """Opt in only after exact parity and a measured end-to-end stage win."""
     if (os.environ.get("QWEN4_FUSED_DOWN", "auto").lower() in ("0", "off", "false")
             or triton is None or not middle.is_cuda or len(down.banks) != 1
-            or ids.ndim != 2 or ids.shape[0] != 1
+            or ids.ndim != 2 or not fused_rows(ids.shape[0])
             or not 1 <= ids.shape[-1] <= 16 or middle.shape[0] != ids.numel()
             or middle.dtype != dtype or dtype not in (torch.bfloat16, torch.float16)
             or scores.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
@@ -982,8 +998,8 @@ def _try_fused_down(down, middle, ids, scores, dtype):
         return None
     k, n = geometry[:2]
     key = (str(middle.device), k, n, ids.shape[-1], str(dtype),
-           str(scores.dtype), str(geometry[5].dtype), bank.num_experts,tuning_policy())
-    decision_attr="_qwen4_fused_down_decision"+("_robust" if tuning_policy()=="robust" else "")
+           str(scores.dtype), str(geometry[5].dtype), bank.num_experts,tuning_policy(),ids.shape[0])
+    decision_attr="_qwen4_fused_down_decision"+("_robust" if tuning_policy()=="robust" else "")+("_pair" if ids.shape[0]==2 else "")
     decision = getattr(down, decision_attr, None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error
@@ -1061,7 +1077,7 @@ def _gate_swiglu_launch(gate, x, ids, tile):
         out = torch.empty((ids.numel(), h), device=x.device, dtype=x.dtype)
         _w3a8_gate_swiglu[(ids.numel(), triton.cdiv(h,bn))](
             xq.view(torch.int32), xs, weight._qdata, rel, channel, lut,
-            route, ids, out, K=k, H=h, BN=bn, BK4=bk4, num_warps=warps,
+            route, ids, out, K=k, H=h, BN=bn, BK4=bk4, TOPK=ids.shape[-1], num_warps=warps,
             enable_fp_fusion=False)
     return out
 
@@ -1082,7 +1098,7 @@ def _try_fused_gate(gate, x, ids, activation):
     """
     if (os.environ.get("QWEN4_FUSED_GATE", "auto").lower() in ("0","off","false")
             or triton is None or not x.is_cuda or len(gate.banks) != 1
-            or x.shape[0] != 1 or ids.ndim != 2 or ids.shape[0] != 1
+            or not fused_rows(x.shape[0]) or ids.ndim != 2 or ids.shape[0] != x.shape[0]
             or not 1 <= ids.shape[-1] <= 16 or not _is_silu(activation)):
         return None
     bank = gate.banks[0]
@@ -1092,8 +1108,8 @@ def _try_fused_gate(gate, x, ids, activation):
             or bank.num_experts != len(gate.route)):
         return None
     key = (str(x.device),geometry[0],geometry[1],ids.shape[-1],
-           str(x.dtype),str(geometry[5].dtype),bank.num_experts,tuning_policy())
-    decision_attr="_qwen4_fused_gate_decision"+("_robust" if tuning_policy()=="robust" else "")
+           str(x.dtype),str(geometry[5].dtype),bank.num_experts,tuning_policy(),ids.shape[0])
+    decision_attr="_qwen4_fused_gate_decision"+("_robust" if tuning_policy()=="robust" else "")+("_pair" if ids.shape[0]==2 else "")
     decision = getattr(gate,decision_attr,None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error
@@ -1158,10 +1174,10 @@ def _try_fused_gate(gate, x, ids, activation):
 def grouped_decode(gate, down, x, ids, scores, activation):
     # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
     plan = make_plan(ids, len(gate.route)) if use_grouped_gemm(x.shape[0]) else None
-    middle = _try_fused_gate(gate,x,ids,activation) if x.shape[0] == 1 else None
+    middle = _try_fused_gate(gate,x,ids,activation) if fused_rows(x.shape[0]) and plan is None else None
     if middle is None:
         middle = _gate_swiglu_reference(gate,x,ids,activation,plan)
-    if x.shape[0] == 1:
+    if fused_rows(x.shape[0]) and plan is None:
         fused = _try_fused_down(down, middle, ids, scores, x.dtype)
         if fused is not None:
             return fused

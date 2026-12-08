@@ -26,11 +26,11 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[256]*4)
-        self.assertEqual([p["repeats"] for p in plan],[1]*4)
+        self.assertEqual([p["suite"] for p in plan],["mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full","mtp_graph_fused"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[256]*5)
+        self.assertEqual([p["repeats"] for p in plan],[1]*5)
         self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
-        self.assertEqual([planned_runs(p,42) for p in plan],[12,8,8,8])
+        self.assertEqual([planned_runs(p,42) for p in plan],[12,8,8,8,8])
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})

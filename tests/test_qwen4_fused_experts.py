@@ -88,5 +88,35 @@ class FusedExpertTests(unittest.TestCase):
                     torch.testing.assert_close(out,expected,rtol=0,atol=0)
 
 
+    def test_pair_fused_experts(self):
+        triton=self.k.triton
+        ids=torch.tensor([[6,1,4,0,7],[3,2,1,7,5]],dtype=torch.long,device=self.device)
+        topk=ids.shape[-1]
+        k,h=256,128
+        w,rel,channel=self.weights(2*h,k)
+        x,xs=self.activations(2,k)
+        projection=self.baseline_projection(x,xs,w,rel,channel,ids,2*h,k,True,torch.bfloat16)
+        g,u=projection.chunk(2,dim=-1)
+        expected=torch.nn.functional.silu(g)*u
+        out=torch.empty_like(expected)
+        self.k._w3a8_gate_swiglu[(ids.numel(),triton.cdiv(h,4))](
+            x.view(torch.int32),xs,w,rel,channel,self.lut,self.route,ids,out,
+            K=k,H=h,BN=4,BK4=32,TOPK=topk,num_warps=4,enable_fp_fusion=False)
+        torch.testing.assert_close(out,expected,rtol=.009,atol=.0002)
+        w,rel,channel=self.weights(h,k)
+        x,xs=self.activations(ids.numel(),k)
+        scores=torch.rand(ids.shape,device=self.device,generator=self.gen)
+        scores=scores/scores.sum(-1,keepdim=True)
+        order=ids.argsort(dim=-1,stable=True).contiguous()
+        values=self.baseline_projection(x,xs,w,rel,channel,ids,h,k,False,torch.bfloat16)
+        expected=self.k.reduce_experts(values,ids,scores,torch.bfloat16,fused=False)
+        out=torch.empty_like(expected)
+        self.k._w3a8_down_reduce[(triton.cdiv(h,4),2)](
+            x.view(torch.int32),xs,w,rel,channel,self.lut,self.route,ids,scores,
+            order,out,K=k,N=h,TOPK=topk,E=triton.next_power_of_2(topk),
+            BN=4,BK4=32,num_warps=4,enable_fp_fusion=False)
+        torch.testing.assert_close(out,expected,rtol=0,atol=0)
+
+
 if __name__=="__main__":
     unittest.main()

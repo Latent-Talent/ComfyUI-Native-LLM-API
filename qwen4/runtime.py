@@ -176,6 +176,12 @@ def report_experts(model):
             gate = getattr(module, "_qwen4_fused_gate_decision"+suffix, None)
             if gate is not None and gate[1] is not None and gate[2]>=2:
                 banks["fused_w3a8_gate"] += 1
+            pair_down=getattr(module,"_qwen4_fused_down_decision"+suffix+"_pair",None)
+            if pair_down is not None and pair_down[1] is not None:
+                banks["fused_pair_down"]+=1
+            pair_gate=getattr(module,"_qwen4_fused_gate_decision"+suffix+"_pair",None)
+            if pair_gate is not None and pair_gate[1] is not None and pair_gate[2]>=2:
+                banks["fused_pair_gate"]+=1
             if getattr(module, "_qwen4_reduce_failed", False):
                 banks["reduce_fallback"] += 1
     LOG.info("Qwen4 optimized expert dispatch (layer counts): %s", dict(counts))
@@ -834,7 +840,7 @@ class Qwen4TextEncoder(nn.Module):
                 # silently replace a faster ordinary graph with eager MTP.
                 LOG.info("Qwen4 MTP auto: retaining ordinary graph decode; speculative graph speedup not validated")
             elif mode not in ("auto", "2", "2_fla", "2_gemm", "2_fla_gemm",
-                              "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full"):
+                              "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full","2_graph_fused"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
                 from .mtp import run_mtp

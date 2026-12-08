@@ -32,7 +32,7 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
 
 
 PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation","qsa_cache_validation")
-GRAPH_MTP_SUITES=("mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full")
+GRAPH_MTP_SUITES=("mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full","mtp_graph_fused")
 PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES)
 AUTO_SUITES=GRAPH_MTP_SUITES
 COLD_SUITES=("decode_optimization","projection_ablation")
@@ -316,6 +316,11 @@ def metrics(log):
         result["decode_delta_counts"]=ast.literal_eval(pair_stats[-1])
     if "Qwen4 MTP graph admitted:" in log:
         import ast
+        bank_stats=re.findall(r"Qwen4 expert kernel details \(bank/projection counts\): (\{[^\n]+\})",log)
+        if bank_stats:
+            counts=ast.literal_eval(bank_stats[0])
+            result["mtp_pair_fused_gate_banks"]=counts.get("fused_pair_gate",0)
+            result["mtp_pair_fused_down_banks"]=counts.get("fused_pair_down",0)
         match=re.search(r"Qwen4 compiler complete: mode=\w+ steps=\d+ (\{.*?\}) skipped=",log)
         if match:
             stats=ast.literal_eval(match.group(1))
@@ -374,6 +379,8 @@ def summarize(workers):
             item["mtp_target_verified_segments"]=[r.get("mtp_target_verified_segments",0) for r in rows]
             item["mtp_draft_verified_segments"]=[r.get("mtp_draft_verified_segments",0) for r in rows]
             item["mtp_fixed_transactions"]=[r.get("mtp_fixed_transactions") for r in rows]
+            item["mtp_pair_fused_gate_banks"]=[r.get("mtp_pair_fused_gate_banks",0) for r in rows]
+            item["mtp_pair_fused_down_banks"]=[r.get("mtp_pair_fused_down_banks",0) for r in rows]
         baseline=groups.get((suite,backend,context,"graph",cache_condition))
         eager=groups.get((suite,backend,context,"eager_reference",cache_condition))
         if eager:

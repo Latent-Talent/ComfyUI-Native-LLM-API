@@ -216,7 +216,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     from .runtime import CPUEmbedding
     from .prefill_delta import prefill_delta_context
     from .prefill_quant import shared_quant_context
-    from .grouped_experts import mtp_pair_gemm
+    from .grouped_experts import mtp_pair_gemm,mtp_pair_fused
     LOG.info("Qwen4 MTP pair options: fla=%s gemm=%s",pair_fla,pair_gemm)
     capacity = len(history) + max_length
     with runtime.cache_context(runtime.config, capacity, device, runtime.transformer.layers) as cache, \
@@ -267,7 +267,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             if paired:
                 target_steps+=1
             scope=compiler.step(target_steps) if paired and compiler is not None else nullcontext()
-            with mtp_pair_gemm(pair_gemm and paired), scope:
+            with mtp_pair_gemm(pair_gemm and paired), mtp_pair_fused(graph_variant=="fused" and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False):
             nonlocal draft_steps
@@ -331,7 +331,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         if graph_variant!="recurrent":
                             compiler.prepare_qsa(cache,capacity,precision="static_upstream" if graph_variant=="static" else "legacy")
                         transaction=graph_stack.enter_context(SpeculativePairCache(cache,runtime.config))
-                        if graph_variant=="full" and promote_qsa_cache(draft_cache,draft.config,capacity):
+                        if graph_variant in ("full","fused") and promote_qsa_cache(draft_cache,draft.config,capacity):
                             originals,_=install_static_attention(draft.layers,mode="legacy")
                             graph_stack.callback(restore_static_attention,originals)
                             draft._qwen4_mtp_compiler=compiler
