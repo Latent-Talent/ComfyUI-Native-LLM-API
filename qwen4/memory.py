@@ -330,6 +330,21 @@ class ShardedCPUEmbedding:
                     self._cache=_RowCache(self.width,dtype,self.cache_rows)
                 cache=self._cache
                 hits,slots,misses=cache.get(unique)
+                from .optimization_policy import fast_ple
+                small_fast=fast_ple() and len(flat)<=64
+                if small_fast and not misses:
+                    # Map the original request directly into cache slots.
+                    # NumPy advanced indexing returns an independent copy.
+                    result=_take_rows(cache.data,np.asarray(slots,dtype=np.int64)[inverse])
+                    self.last_lookup={"requested":len(flat),"unique":len(unique),
+                                      "cache_hits":len(hits),"backing_reads":0}
+                    return result.reshape(*ids.shape,self.width).to(target)
+                if small_fast and not hits:
+                    rows=self._gather(unique,dtype)
+                    cache.put(unique,rows)
+                    self.last_lookup={"requested":len(flat),"unique":len(unique),
+                                      "cache_hits":0,"backing_reads":len(unique)}
+                    return _take_rows(rows,inverse).reshape(*ids.shape,self.width).to(target)
                 rows=torch.empty((len(unique),self.width),dtype=dtype)
                 output=_raw_array(rows)
                 if hits:

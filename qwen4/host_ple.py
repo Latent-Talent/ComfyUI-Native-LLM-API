@@ -105,7 +105,9 @@ class HostPLE:
             for name,value in lookup_stats.items():
                 timing[name] += value
         # One contiguous H2D upload, no per-layer blocking index transfers.
-        host = torch.cat([row.reshape(-1) for row in rows])
+        from .optimization_policy import fast_ple
+        host = (rows[0].reshape(-1) if len(ids)==1 and len(rows)==1 and fast_ple()
+                else torch.cat([row.reshape(-1) for row in rows]))
         timing["host_ms"] = (perf_counter()-started)*1000
         timing["io"] = io_delta(before_io,io_snapshot()) if before_io else {}
         timing["bytes"] = host.nbytes

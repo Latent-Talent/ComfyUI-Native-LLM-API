@@ -22,7 +22,7 @@ if triton is not None:
                  N:tl.constexpr,S:tl.constexpr,D:tl.constexpr,G:tl.constexpr,
                  QH:tl.constexpr,KH:tl.constexpr,KT:tl.constexpr,KD:tl.constexpr,
                  VH:tl.constexpr,VT:tl.constexpr,VD:tl.constexpr,
-                 TILES:tl.constexpr,B:tl.constexpr,SCALE:tl.constexpr):
+                 TILES:tl.constexpr,B:tl.constexpr,SCALE:tl.constexpr,PRECISION:tl.constexpr):
         tile=tl.program_id(0)
         head=tl.program_id(1)
         j=tile*B+tl.arange(0,B)
@@ -39,7 +39,17 @@ if triton is not None:
         maximum=tl.max(scores,axis=1)
         probs=tl.where(valid[None,:],tl.exp(scores-maximum[:,None]),0.)
         sums=tl.sum(probs,axis=1)
-        out=tl.dot(probs.to(v.dtype),v)
+        if PRECISION == "fp32":
+            # IEEE FP32 (not TF32): isolate intermediate probability rounding.
+            out=tl.dot(probs,v.to(tl.float32),input_precision="ieee")
+        elif PRECISION == "compensated":
+            # Two BF16/FP16 tensor-core products, retaining the FP32
+            # probability residual. V is already stored in the input dtype.
+            hi=probs.to(v.dtype)
+            lo=(probs-hi.to(tl.float32)).to(v.dtype)
+            out=tl.dot(hi,v)+tl.dot(lo,v)
+        else:
+            out=tl.dot(probs.to(v.dtype),v)
         base=(head*G+h)*TILES+tile
         tl.store(P+base[:,None]*D+d[None,:],out,h[:,None]<G)
         tl.store(M+base,maximum,h<G)
@@ -73,7 +83,9 @@ def eligible(q,k,v,indices):
             and indices.shape[-1]>0 and indices.dtype in (torch.int32,torch.int64))
 
 
-def indexed_attention(q,k,v,indices,scale):
+def indexed_attention(q,k,v,indices,scale,precision="legacy"):
+    if precision not in ("legacy","compensated","fp32"):
+        raise ValueError("Unsupported indexed attention precision")
     if not eligible(q,k,v,indices):
         raise ValueError("Unsupported indexed decode geometry")
     h,d=q.shape[1],q.shape[-1]
@@ -90,7 +102,7 @@ def indexed_attention(q,k,v,indices,scale):
     ids=indices.contiguous()
     _partial[(tiles,kv)](q,k,v,ids,partial,maxima,sums,n,s,d,h//kv,
         q.stride(1),k.stride(1),k.stride(2),k.stride(3),
-        v.stride(1),v.stride(2),v.stride(3),tiles,block,float(scale),num_warps=4)
+        v.stride(1),v.stride(2),v.stride(3),tiles,block,float(scale),precision,num_warps=4)
     _merge[(h,)](partial,maxima,sums,out,tiles,d,triton.next_power_of_2(tiles),
                  num_warps=8 if tiles>=64 else 4)
     return out
@@ -119,13 +131,14 @@ def _measure(fn,repeats=5):
 
 class Selector:
     """Request-local calibration; never benchmark or synchronize in capture."""
-    def __init__(self):
+    def __init__(self, mode="legacy"):
+        self.mode=mode
         self.choices={}
         self.used=0
 
     def run(self,module,q,k,v,indices,kwargs):
         ref=lambda:reference_attention(module,q,k,v,indices,kwargs)
-        if not eligible(q,k,v,indices):
+        if self.mode == "static_sdpa" or not eligible(q,k,v,indices):
             return ref()
         # Shape/stride signature matters to the Triton specialization. Use
         # one decision per geometry, but check parity on every layer before
@@ -136,7 +149,7 @@ class Selector:
         choice=self.choices.get(key)
         if choice is False:
             return ref()
-        fast=lambda:indexed_attention(q,k,v,indices,module.scaling)
+        fast=lambda:indexed_attention(q,k,v,indices,module.scaling,precision=self.mode)
         if choice is True:
             return fast()
         if torch.cuda.is_current_stream_capturing():
@@ -149,11 +162,16 @@ class Selector:
             # Includes mask construction/allocations for the reference.
             fast_ms=_measure(fast)
             ref_ms=_measure(ref)
-            use=fast_ms<.95*ref_ms
+            # Explicit precision experiments must measure the requested
+            # kernel, even if slower. Keep the existing automatic legacy
+            # speed gate and all per-layer numerical checks.
+            use=self.mode!="legacy" or fast_ms<.95*ref_ms
             self.choices[key]=use
             self.used+=int(use)
-            LOG.info("Qwen4 indexed QSA layer=%d fast=%.3fms sdpa=%.3fms selected=%s",
-                     module.layer_idx,fast_ms,ref_ms,"indexed" if use else "sdpa")
+            LOG.info("Qwen4 indexed QSA layer=%d fast=%.3fms sdpa=%.3fms selected=%s precision=%s max_abs=%.6g rmse=%.6g",
+                     module.layer_idx,fast_ms,ref_ms,"indexed" if use else "sdpa",self.mode,
+                     (actual.float()-expected.float()).abs().max().item(),
+                     (actual.float()-expected.float()).square().mean().sqrt().item())
             return expected
         except Exception as exc:
             from .kernel_errors import fatal_cuda_error
@@ -164,12 +182,12 @@ class Selector:
             return ref()
 
 
-def install_static_attention(layers):
+def install_static_attention(layers, mode="legacy"):
     """Only intercept post-prefill static QSA, restore every instance on exit."""
     from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
-    selector=Selector()
+    selector=Selector(mode)
     originals=[]
-    if triton is None:
+    if mode == "static_upstream" or (triton is None and mode != "static_sdpa"):
         return originals,selector
     for layer in layers:
         if layer.layer_type!="indexed_attention":

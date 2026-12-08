@@ -58,6 +58,10 @@ class Qwen4CLIPLoader:
             "decode_graph_group_size": ("INT", {"default":4,"min":1,"max":4,"step":1,"tooltip":"Maximum consecutive non-PLE layers in a native CUDA graph. With QSA graphs enabled, groups can include one indexed-attention layer. Native memory headroom may reduce the group size."}),
             "decode_deltanet": (["reference","fla"], {"default":"fla","tooltip":"Use validated Flash Linear Attention fused single-token DeltaNet recurrence. Falls back to reference when unavailable or numerical validation fails."}),
             "decode_qsa_graph": ("BOOLEAN", {"default":True,"tooltip":"Capture indexed-attention layers using fixed-capacity QSA storage and mixed-layer graphs. Direct indexed attention is selected only after parity and speed checks. Requires graph mode, preallocated cache and SDPA."}),
+            "decode_qsa_precision": (["legacy","static_upstream","static_sdpa","compensated","fp32"], {"default":"legacy","tooltip":"Experimental QSA comparison. Legacy uses automatic BF16 indexed attention; static_upstream keeps upstream attention; static_sdpa uses the same static wrapper with SDPA; compensated uses two tensor-core products; fp32 uses IEEE FP32 probability/value multiplication. Explicit precision modes may be slower."}),
+            "kernel_tuning": (["legacy","robust"], {"default":"legacy","tooltip":"Robust uses repeated median event measurements and separate tuning decisions. Does not create temporary graphs with the async allocator."}),
+            "decode_fast_sampling": ("BOOLEAN", {"default":False,"tooltip":"Avoid unnecessary full-vocabulary copies in ordinary decoding. Greedy unpenalized BF16/FP16 logits use direct argmax."}),
+            "decode_fast_ple": ("BOOLEAN", {"default":False,"tooltip":"Optimize small decoded CPU row lookups and single-table PLE packing without changing lookup IDs or cache contents."}),
             "host_embedding_mode": (["auto", "mapped", "ram"], {"default": "auto", "tooltip": "Auto uses reclaimable native AIMDO host blocks when supported, with mapped fallback for uncommitted blocks. Mapped retains checkpoint-backed storage. RAM requires full host residency; embedding storage is not CUDA-pinned."}),
         }}
 
@@ -79,14 +83,17 @@ class Qwen4CLIPLoader:
                   ple_convolution="auto", qsa_attention="sdpa", layer_prefetch=False, hyper_fusion=True,
                   ple_batch_lookup=True, profile_prefill=False, host_embedding_mode="auto", decode_engine="graph",
                   prefill_gemm="tuned", prefill_row_cache="normal", prefill_pipeline=True,
-                  prefill_shared_quant=True, prefill_deltanet="fla", decode_graph_group_size=4, decode_qsa_graph=True, decode_deltanet="fla"):
+                  prefill_shared_quant=True, prefill_deltanet="fla", decode_graph_group_size=4, decode_qsa_graph=True, decode_deltanet="fla",
+                  decode_qsa_precision="legacy", kernel_tuning="legacy",
+                  decode_fast_sampling=False, decode_fast_ple=False):
         import folder_paths
         from .loader import maybe_load
         settings = validate_settings(vram_mode, cache_mode, expert_page_size,
                                      mtp_override, prefill_chunk_size, profile_decode,
                                      expert_execution, ple_convolution, qsa_attention, layer_prefetch, hyper_fusion,
                                      ple_batch_lookup, profile_prefill, host_embedding_mode, decode_engine, prefill_gemm, prefill_row_cache, prefill_pipeline,
-                                     prefill_shared_quant, prefill_deltanet, decode_graph_group_size, decode_qsa_graph, decode_deltanet)
+                                     prefill_shared_quant, prefill_deltanet, decode_graph_group_size, decode_qsa_graph, decode_deltanet,
+                                     decode_qsa_precision,kernel_tuning,decode_fast_sampling,decode_fast_ple)
         path = checkpoint_path(folder_paths, clip_name)
         if "." in __package__:
             from ..shared_clip_cache import shared_clip_cache

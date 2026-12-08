@@ -673,6 +673,10 @@ class Qwen4TextEncoder(nn.Module):
         self.decode_engine = settings.get("decode_engine", "eager")
         self.decode_graph_group_size = settings.get("decode_graph_group_size", 1)
         self.decode_qsa_graph = settings.get("decode_qsa_graph", False)
+        self.decode_qsa_precision = settings.get("decode_qsa_precision", "legacy")
+        self.kernel_tuning = settings.get("kernel_tuning", "legacy")
+        self.decode_fast_sampling = settings.get("decode_fast_sampling", False)
+        self.decode_fast_ple = settings.get("decode_fast_ple", False)
         self.prefill_gemm = settings.get("prefill_gemm", "baseline")
         self.prefill_row_cache = settings.get("prefill_row_cache", "normal")
         self.prefill_pipeline = settings.get("prefill_pipeline", False)
@@ -947,7 +951,8 @@ class Qwen4TextEncoder(nn.Module):
             compiler.prepare_qsa(cache,len(history)+max_length)
             from .decode_sampling import DecodeSampler
             sampler = DecodeSampler(logits, history, gen, do_sample, temperature, top_k,
-                                    top_p, min_p, repetition_penalty, presence_penalty)
+                                    top_p, min_p, repetition_penalty, presence_penalty,
+                                    fast=self.decode_fast_sampling)
             decode_ids = torch.empty((1,1), device=device, dtype=torch.long)
             decode_positions = torch.empty((3,1,1), device=device, dtype=torch.long)
             decode_delta = None if delta is None else delta.to(device)

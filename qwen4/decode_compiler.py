@@ -326,8 +326,10 @@ class DecodeCompiler:
         else:
             self.plan_groups(self.group_size)
             from .indexed_decode import install_static_attention
+            mode=getattr(self.runtime,"decode_qsa_precision","legacy")
+            LOG.info("Qwen4 static QSA attention mode: %s",mode)
             self.attention_originals,self.attention_selector=install_static_attention(
-                self.runtime.transformer.layers)
+                self.runtime.transformer.layers,mode=mode)
 
     def plan_groups(self,limit):
         layers=self.runtime.transformer.layers

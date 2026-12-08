@@ -5,7 +5,8 @@ import torch
 
 class DecodeSampler:
     def __init__(self, logits, history, generator, do_sample, temperature, top_k,
-                 top_p, min_p, repetition_penalty, presence_penalty):
+                 top_p, min_p, repetition_penalty, presence_penalty, fast=False):
+        self.fast=bool(fast)
         self.generator=generator
         self.do_sample=do_sample
         self.temperature=temperature
@@ -22,7 +23,11 @@ class DecodeSampler:
                 self.seen.index_fill_(0,torch.tensor(sorted(set(history)),device=logits.device,dtype=torch.long),True)
 
     def sample(self, logits):
-        scores=logits.float().clone()
+        if self.fast and not self.do_sample and self.seen is None and logits.dtype in (
+                torch.bfloat16,torch.float16,torch.float32):
+            return int(logits.argmax().item())
+        # copy=True preserves the non-mutating contract even for FP32 inputs.
+        scores=logits.to(dtype=torch.float32,copy=True) if self.fast else logits.float().clone()
         if self.seen is not None:
             vals=scores
             p=self.repetition_penalty
