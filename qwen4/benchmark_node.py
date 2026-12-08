@@ -41,6 +41,20 @@ LOADED_BENCHMARK_SHA256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 COLD_SUITES=("decode_optimization","projection_ablation","mtp_prefill")
 
 
+def syntax_preflight(root):
+    """Compile source without importing CUDA or writing bytecode files."""
+    failures=[]
+    sources=sorted(Path(root).rglob("*.py"))
+    for path in sources:
+        try:
+            compile(path.read_bytes(),str(path),"exec")
+        except (SyntaxError,ValueError,OSError) as exc:
+            failures.append(str(exc))
+    if failures:
+        raise RuntimeError("Qwen4 source syntax preflight failed:\n"+"\n".join(failures))
+    return len(sources)
+
+
 def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     """One-click current development matrix; old manual suites remain available.
 
@@ -807,6 +821,8 @@ class Qwen4Benchmark:
 
         if hashlib.sha256(Path(__file__).read_bytes()).hexdigest()!=LOADED_BENCHMARK_SHA256:
             raise RuntimeError("Qwen4 benchmark code changed on disk; fully restart ComfyUI before queueing")
+        checked=syntax_preflight(Path(__file__).resolve().parent)
+        LOG.info("Qwen4 benchmark syntax preflight: %d Python files compiled",checked)
         root = Path(folder_paths.__file__).resolve().parent
         repo = Path(__file__).resolve().parents[1]
         if not (root / "main.py").is_file():

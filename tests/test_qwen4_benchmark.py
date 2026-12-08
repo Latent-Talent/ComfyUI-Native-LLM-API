@@ -5,6 +5,18 @@ from qwen4.loader_settings import validate_settings
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_syntax_preflight(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from qwen4.benchmark_node import syntax_preflight
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"good.py").write_text("x = 1\n")
+            self.assertEqual(syntax_preflight(root),1)
+            (root/"bad.py").write_text("@decorator\nx = 1\n")
+            with self.assertRaisesRegex(RuntimeError,"syntax preflight failed"):
+                syntax_preflight(root)
+
     def test_matrix(self):
         self.assertEqual(len(cases("allocator")),3)
         self.assertEqual(len(cases("extended")),8)
