@@ -202,8 +202,70 @@ class MTPPhaseTiming:
 
 
 @torch.no_grad()
+NEXT_VARIANTS=("fused_direct","reuse","dense","head","next")
+
+
+def pair_dispatch_snapshot(model):
+    """Monotonic Python dispatch counters; subtract the request entry snapshot.
+
+    A dispatch during graph recording does not imply a launch on each replay.
+    The compiler separately reports graph replay counts.
+    """
+    names=("reuse_gate","pair_gate","pair_down","pair_dense")
+    return {name:{id(m):getattr(m,"_qwen4_"+name+"_dispatches",0)
+                  for m in model.modules()} for name in names}
+
+
+def pair_dispatch_delta(before,after):
+    result={}
+    for name,counts in after.items():
+        changes=[count-before.get(name,{}).get(mid,0) for mid,count in counts.items()]
+        result[name+"_dispatches"]=sum(changes)
+        result[name+"_modules"]=sum(n>0 for n in changes)
+    return result
+
+
+class BatchedPairHead:
+    """Use the same output head for both verified tokens in one call.
+
+    Only unpenalized greedy sampling can bypass the existing sampler.
+    Require exact logits for two real pairs before enabling batched argmax.
+    Rejection never samples the second row or consumes an RNG draw.
+    """
+    def __init__(self,head,timing,enabled):
+        self.head=head
+        self.timing=timing
+        self.enabled=bool(enabled)
+        self.checks=0
+        self.calls=0
+        self.rejected=False
+
+    def predictions(self,hidden):
+        if not self.enabled or self.rejected or hidden.ndim!=3 or hidden.shape[:2]!=(1,2):
+            return None
+        if self.checks<2:
+            reference=torch.cat([self.timing.call("output_head",self.head,hidden[:,i,:])
+                                 for i in range(2)],dim=0)
+            try:
+                actual=self.timing.call("output_head_pair",self.head,hidden[0].contiguous())
+                torch.testing.assert_close(actual,reference,rtol=0,atol=0)
+                self.checks+=1
+                if self.checks==2:
+                    LOG.info("Qwen4 MTP batched head exact parity verified")
+            except Exception as exc:
+                from .kernel_errors import fatal_cuda_error
+                if fatal_cuda_error(exc):
+                    raise
+                self.rejected=True
+                LOG.info("Qwen4 MTP batched head rejected: %s",str(exc).splitlines()[0])
+            return reference.argmax(dim=-1).tolist()
+        actual=self.timing.call("output_head_pair",self.head,hidden[0].contiguous())
+        self.calls+=1
+        return actual.argmax(dim=-1).tolist()
+
+
 def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt, adaptive=False,
-            pair_fla=False,pair_gemm=False,graph_variant=None,dynamic=False):
+            pair_fla=False,pair_gemm=False,graph_variant=None,dynamic=False,greedy_plain=False):
     """One-token deterministic proposal; target sampling remains authoritative.
 
     At the start of each iteration the target has processed every emitted
@@ -216,7 +278,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     from .runtime import CPUEmbedding
     from .prefill_delta import prefill_delta_context
     from .prefill_quant import shared_quant_context
-    from .grouped_experts import mtp_pair_gemm,mtp_pair_fused
+    from .grouped_experts import mtp_pair_gemm,mtp_pair_fused,mtp_pair_reuse
+    from .decode_quant import pair_dense_mode
     LOG.info("Qwen4 MTP pair options: fla=%s gemm=%s",pair_fla,pair_gemm)
     capacity = len(history) + max_length
     with runtime.cache_context(runtime.config, capacity, device, runtime.transformer.layers) as cache, \
@@ -229,14 +292,21 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         transaction=None
         target_steps=draft_steps=0
         draft_compiled=False
-        optimized_prefill=graph_variant in ("prefill","pair_kernel","direct","combined")
-        direct_pair=graph_variant in ("direct","combined")
+        optimized_prefill=graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
+        direct_pair=graph_variant in ("direct","combined",*NEXT_VARIANTS)
+        reuse_gate=graph_variant in ("reuse","next")
+        dense_pair=graph_variant in ("dense","next")
+        dispatch_before=pair_dispatch_snapshot(model)
         prefill_embedding=None
         prefill_wait_ms=prefill_reads=prefill_hits=0
         steady_started=None
         steady_count=0
         steady_ended=None
         timing=MTPPhaseTiming(device)
+        pair_head=BatchedPairHead(runtime.lm_head,timing,
+                                 greedy_plain and graph_variant in ("head","next"))
+        LOG.info("Qwen4 MTP next policies: reuse_gate=%s dense_pair=%s batched_head=%s",
+                 reuse_gate,dense_pair,pair_head.enabled)
         proposed_count = accepted_count = 0
         def clock():
             if device.type == "cuda":
@@ -290,7 +360,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             if paired:
                 target_steps+=1
             scope=compiler.step(target_steps) if paired and compiler is not None else nullcontext()
-            with mtp_pair_gemm(pair_gemm and paired), mtp_pair_fused(graph_variant in ("fused","combined") and paired), scope:
+            with mtp_pair_gemm(pair_gemm and paired), \
+                    mtp_pair_fused(graph_variant in ("fused","combined",*NEXT_VARIANTS) and paired), \
+                    mtp_pair_reuse(reuse_gate and paired), pair_dense_mode(dense_pair and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False):
             nonlocal draft_steps
@@ -399,7 +471,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         if graph_variant!="recurrent":
                             compiler.prepare_qsa(cache,capacity,precision="static_upstream" if graph_variant=="static" else "legacy")
                         transaction=graph_stack.enter_context(SpeculativePairCache(cache,runtime.config))
-                        if graph_variant in ("full","fused","prefill","pair_kernel","direct","combined") and promote_qsa_cache(draft_cache,draft.config,capacity):
+                        if graph_variant in ("full","fused","prefill","pair_kernel","direct","combined",*NEXT_VARIANTS) and promote_qsa_cache(draft_cache,draft.config,capacity):
                             originals,_=install_static_attention(draft.layers,mode="legacy")
                             graph_stack.callback(restore_static_attention,originals)
                             draft._qwen4_mtp_compiler=compiler
@@ -455,10 +527,14 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         continue
                     draft_hidden = advance(last, [pending], readout=True)
                     proposal = int(head(draft_hidden[:, -1, :]).argmax().item())
+                    predictions=None
+                    def verify_first(result,i):
+                        nonlocal predictions
+                        predictions=pair_head.predictions(result.last_hidden_state)
+                        return int(predictions[0]) if predictions is not None else sample(
+                            head(result.last_hidden_state[:,i,:]),history+generated)
                     actual, accepted, out = verify_pair(
-                        cache, target, pending, proposal,
-                        lambda result, i: sample(head(result.last_hidden_state[:, i, :]),
-                                                 history + generated),crop=crop,
+                        cache, target, pending, proposal,verify_first,crop=crop,
                         begin=None if transaction is None else transaction.begin)
                     if not accepted:
                         if not target_prefix or target_prefix.pop()!=proposal:
@@ -475,8 +551,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                             break
                         advance(wide[:, :1], [actual])
                         last = wide[:, 1:2].clone()
-                        pending = sample(head(out.last_hidden_state[:, 1, :]),
-                                         history + generated)
+                        pending = (int(predictions[1]) if predictions is not None else
+                                   sample(head(out.last_hidden_state[:,1,:]),history+generated))
                     else:
                         last = wide[:, :1].clone()
                         pending = actual
@@ -510,6 +586,10 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                      len(generated)-steady_count,steady_seconds,
                      (len(generated)-steady_count)/max(steady_seconds,1e-9),steady_count)
         timing.report()
+        LOG.info("Qwen4 MTP request dispatch: %s",
+                 pair_dispatch_delta(dispatch_before,pair_dispatch_snapshot(model)))
+        LOG.info("Qwen4 MTP batched head: enabled=%s checks=%d calls=%d rejected=%s",
+                 pair_head.enabled,pair_head.checks,pair_head.calls,pair_head.rejected)
         from .runtime import report_experts
         report_experts(runtime)
         report_experts(draft)

@@ -514,7 +514,7 @@ if triton is not None:
         a=tl.program_id(0)
         token=a//TOPK
         expert=tl.load(IDS+a).to(tl.int32)
-        rids=tl.arange(0,triton.next_power_of_2(TOPK))
+        rids=tl.arange(0,16)
         opposite=tl.load(IDS+(1-token)*TOPK+rids,rids<TOPK,other=-1)
         match=tl.min(tl.where((rids<TOPK)&(opposite==expert),rids,TOPK),0)
         paired=(token==0)&(match<TOPK)
@@ -1095,7 +1095,10 @@ def _try_fused_down(down, middle, ids, scores, dtype):
         if decision[1] is None:
             return None
         try:
-            return _down_reduce_launch(down, middle, ids, scores, decision[1])
+            result=_down_reduce_launch(down, middle, ids, scores, decision[1])
+            if ids.shape[0]==2:
+                down._qwen4_pair_down_dispatches=getattr(down,"_qwen4_pair_down_dispatches",0)+1
+            return result
         except Exception as exc:
             if fatal_cuda_error(exc) or capture:
                 raise

@@ -841,7 +841,8 @@ class Qwen4TextEncoder(nn.Module):
                 LOG.info("Qwen4 MTP auto: retaining ordinary graph decode; speculative graph speedup not validated")
             elif mode not in ("auto", "2", "2_fla", "2_gemm", "2_fla_gemm",
                               "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full","2_graph_fused",
-                              "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined"):
+                              "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined",
+                              "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
                 from .mtp import run_mtp
@@ -874,7 +875,10 @@ class Qwen4TextEncoder(nn.Module):
                                             pair_fla=mode in ("2_fla","2_fla_gemm") or mode.startswith("2_graph_"),
                                             pair_gemm=mode in ("2_gemm","2_fla_gemm"),
                                             graph_variant=mode.removeprefix("2_graph_") if mode.startswith("2_graph_") else None,
-                                            dynamic=dynamic)
+                                            dynamic=dynamic,
+                                            greedy_plain=(not do_sample and
+                                                (repetition_penalty<=0 or repetition_penalty==1)
+                                                and presence_penalty==0))
                         if state is not None:
                             state.metadata["qwen4_checkpoint"] = self.identity
                             state.metadata["qwen4_ids"] = history + generated
