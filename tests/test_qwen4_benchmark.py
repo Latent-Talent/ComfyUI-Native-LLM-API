@@ -1,6 +1,6 @@
 """CPU-only checks for the benchmark report and test matrix."""
 import unittest
-from qwen4.benchmark_node import cases, metrics, summarize, BASE
+from qwen4.benchmark_node import cases, metrics, summarize, schedule, compare_logits, BASE
 from qwen4.loader_settings import validate_settings
 
 
@@ -10,6 +10,33 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(len(cases("extended")),8)
         for name, changes in cases("extended"):
             validate_settings(**{**BASE,**changes})
+
+    def test_focused_matrix(self):
+        for suite in ("qsa_parity", "graph_sweep"):
+            self.assertEqual(len(cases(suite)),4)
+            for _, changes in cases(suite):
+                validate_settings(**{**BASE,**changes})
+        order=list(schedule("graph_sweep",2,42))
+        self.assertEqual(order,list(schedule("graph_sweep",2,42)))
+        self.assertEqual(len(order),12)
+        self.assertEqual([x[3] for x in order[:4]],["warmup"]*4)
+        for offset in (0,4,8):
+            self.assertEqual(len(set(x[0] for x in order[offset:offset+4])),4)
+        self.assertEqual(list(schedule("qsa_parity",1,42))[0][0],"eager_reference")
+
+    def test_logit_comparison_stops_at_divergence(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch required")
+        ref=[torch.tensor(x,dtype=torch.float32) for x in ([2,1],[2,1],[3,1])]
+        candidate=[torch.tensor(x,dtype=torch.float32) for x in ([2,1],[1,2],[1,3])]
+        result=compare_logits(ref,candidate,[0,0,0],[0,1,1])
+        self.assertEqual(result["status"],"ok")
+        self.assertEqual(result["common_prefix_steps"],2)
+        self.assertEqual(result["first_argmax_difference"],1)
+        self.assertEqual(result["steps"][1]["reference_top_ids"][0],0)
+        self.assertEqual(result["steps"][1]["candidate_top_ids"][0],1)
 
     def test_metrics(self):
         log=("Qwen4 prefill: 27 tokens in 0.359s (75.20 tokens/s)\n"
