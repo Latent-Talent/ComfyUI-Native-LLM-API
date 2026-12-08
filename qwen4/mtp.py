@@ -424,7 +424,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             # FLA's own guards decline rollback-recording pair forwards.
             # Non-speculative warmup/fallback retains the optimized recurrent path.
             with prefill_delta_context(model,runtime.decode_deltanet,device,recurrent_step=True,
-                                       recording_pair=pair_fla):
+                                       recording_pair=pair_fla,single_pair=graph_variant in ("pair_kernel","combined")):
                 while len(generated) < max_length:
                     interrupt()
                     if pending in runtime.stop_ids:

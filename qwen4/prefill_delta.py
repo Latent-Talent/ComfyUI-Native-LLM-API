@@ -122,7 +122,56 @@ def pair_recurrence(module,fast,ref,q,k,v,g,beta,state,stats):
         return expected if expected is not None else reference()
 
 
-def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,recurrent_step=False,recording_pair=False):
+def single_pair_checked(module,fast,ref,q,k,v,g,beta,state,middle,stats):
+    """Require two real-pair comparisons before mutating persistent buffers.
+
+    The first two calls return the established FLA result. A failure leaves
+    both persistent states untouched and disables only the new specialization.
+    Once enabled, a failed in-place execution must abort the request rather
+    than retry a partially updated state.
+    """
+    from .pair_delta import eligible,pair_delta
+    if not eligible(q,k,v,g,beta,state):
+        stats["pair_single_ineligible"]+=1
+        return pair_recurrence(module,fast,ref,q,k,v,g,beta,state,stats)
+    key=(q.device,q.dtype,tuple(q.shape),tuple(v.shape),state.dtype)
+    decisions=getattr(module,"_qwen4_single_pair_checks",None)
+    if decisions is None:
+        decisions=module._qwen4_single_pair_checks={}
+    count=decisions.get(key,0)
+    if count>=2:
+        stats["pair_single_kernel"]+=1
+        return pair_delta(q,k,v,g,beta,state,middle=middle,final=state)
+    baseline=pair_recurrence(module,fast,ref,q,k,v,g,beta,state,stats)
+    if count<0 or torch.cuda.is_current_stream_capturing():
+        return baseline
+    try:
+        actual=pair_delta(q,k,v,g,beta,state)
+        for a,b in zip(actual[1],baseline[1]):
+            check_chunk_parity((actual[0],a),(baseline[0],b))
+        # Also validate the aliasing form with disposable buffers. Do not
+        # risk a real cache until both warmup calls have passed.
+        clone=state.clone()
+        rollback=torch.empty_like(clone)
+        inplace=pair_delta(q,k,v,g,beta,clone,middle=rollback,final=clone)
+        for a,b in zip(inplace[1],actual[1]):
+            torch.testing.assert_close(a,b,rtol=0,atol=0)
+        torch.testing.assert_close(inplace[0],actual[0],rtol=0,atol=0)
+        decisions[key]=count+1
+        if count+1==2:
+            stats["pair_single_verified"]+=1
+    except Exception as exc:
+        from .kernel_errors import fatal_cuda_error
+        if fatal_cuda_error(exc):
+            raise
+        decisions[key]=-1
+        stats["pair_single_rejected"]+=1
+        LOG.warning("Qwen4 single-launch MTP recurrence rejected at layer %s: %s",
+                    module.layer_idx,str(exc).splitlines()[0])
+    return baseline
+
+
+def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,recurrent_step=False,recording_pair=False,single_pair=False):
     # Mirrors pinned Qwen4MoeTextGatedDeltaNet.forward for seq_len>1,
     # ordinary (non-recording) cache, no packed/variable-length inputs.
     b,t,_=hidden_states.shape
@@ -147,24 +196,31 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
     k=k.reshape(b,t,-1,module.head_k_dim)
     v=v.reshape(b,t,-1,module.head_v_dim)
     g=-module.A_log.float().exp()*F.softplus(a.float()+module.dt_bias)
+    inplace=False
     if recording_pair:
-        y,state=pair_recurrence(module,fast,ref,q,k,v,g,beta,recurrent,stats)
         layer=cache.layers[module.layer_idx]
         middle=getattr(layer,"_qwen4_pair_recurrent",None)
+        if single_pair and middle is not None:
+            y,state=single_pair_checked(module,fast,ref,q,k,v,g,beta,recurrent,middle,stats)
+        else:
+            y,state=pair_recurrence(module,fast,ref,q,k,v,g,beta,recurrent,stats)
         if middle is not None:
-            middle.copy_(state[0])
+            if state[0] is not middle:
+                middle.copy_(state[0])
+            inplace=state[-1] is recurrent
             state=state[-1]
     else:
         reference=ref.torch_recurrent_gated_delta_rule if recurrent_step else ref.torch_chunk_gated_delta_rule
         y,state=chunk_with_validation(module,fast,reference,
                                         q,k,v,g,beta,recurrent,stats,recurrent_step=recurrent_step)
-    cache.update_recurrent_state(state,module.layer_idx)
+    if not inplace:
+        cache.update_recurrent_state(state,module.layer_idx)
     y=module.norm(y.reshape(-1,module.head_v_dim),z.reshape(-1,module.head_v_dim))
     return module.out_proj(y.reshape(b,t,-1))
 
 
 @contextmanager
-def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=False):
+def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=False,single_pair=False):
     stats=Counter()
     if mode!="fla" or device.type!="cuda":
         yield stats
@@ -215,7 +271,7 @@ def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=
                     stats["reference"]+=1
                     return _original(hidden_states,cache=cache,attention_mask=attention_mask,**kwargs)
                 return _ordinary_prefill(self,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,
-                                         recurrent_step=recurrent_step,recording_pair=pair)
+                                         recurrent_step=recurrent_step,recording_pair=pair,single_pair=single_pair)
             mod.forward=MethodType(wrapped,mod)
         yield stats
     finally:
