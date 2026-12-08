@@ -9,7 +9,7 @@ import copy
 import logging
 import math
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, nullcontext
 from time import perf_counter
 
 import torch
@@ -51,7 +51,19 @@ class Qwen4MTPTextEncoder(nn.Module):
         rope = self.rotary_emb(x, pos)
         mask = create_compression_mask(config=self.config, inputs_embeds=x,
                                        attention_mask=None, cache=cache)
-        x = self.layers[0](x, position_embeddings=rope, attention_mask=mask, cache=cache)
+        layer=self.layers[0]
+        compiler=getattr(self,"_qwen4_mtp_compiler",None)
+        if compiler is not None and compiler.active and x.shape[:2]==(1,1):
+            from .static_qsa import static_qsa_tensors
+            states=static_qsa_tensors(cache.layers[0])
+            if states:
+                def core(value,cos,sin,counts):
+                    return layer(value,position_embeddings=(cos,sin),attention_mask=counts,cache=cache)
+                x=compiler.run(layer,x,"mtp_draft",core,states,inputs=(*rope,mask))
+            else:
+                x=layer(x,position_embeddings=rope,attention_mask=mask,cache=cache)
+        else:
+            x=layer(x,position_embeddings=rope,attention_mask=mask,cache=cache)
         return self.hyper_connection_mixer(x[:, -1:, :]) if readout else None
 
 
@@ -135,9 +147,12 @@ def capture_wide(model):
         result.clear()
 
 
-def verify_pair(cache, forward, first, proposed, sample_next, crop=None):
+def verify_pair(cache, forward, first, proposed, sample_next, crop=None, begin=None):
     """Return the verified next token and output; crop only the rejected suffix."""
-    cache.activate_past_recording(recurrent_states_to_keep=1)
+    if begin is None:
+        cache.activate_past_recording(recurrent_states_to_keep=1)
+    else:
+        begin()
     out = forward([first, proposed])
     actual = sample_next(out, 0)
     accepted = actual == proposed
@@ -188,7 +203,7 @@ class MTPPhaseTiming:
 
 @torch.no_grad()
 def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt, adaptive=False,
-            pair_fla=False,pair_gemm=False):
+            pair_fla=False,pair_gemm=False,graph_variant=None,dynamic=False):
     """One-token deterministic proposal; target sampling remains authoritative.
 
     At the start of each iteration the target has processed every emitted
@@ -210,6 +225,10 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             raise RuntimeError("Qwen4 MTP requires rollback-capable Transformers DynamicCache")
         model = runtime.transformer
         generated = []
+        compiler=None
+        transaction=None
+        target_steps=draft_steps=0
+        draft_compiled=False
         timing=MTPPhaseTiming(device)
         proposed_count = accepted_count = 0
         def clock():
@@ -243,19 +262,31 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             target_prefix.extend(values)
             return out
         def target(values):
-            with mtp_pair_gemm(pair_gemm and timing.active and len(values)==2):
+            nonlocal target_steps
+            paired=timing.active and len(values)==2
+            if paired:
+                target_steps+=1
+            scope=compiler.step(target_steps) if paired and compiler is not None else nullcontext()
+            with mtp_pair_gemm(pair_gemm and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False):
+            nonlocal draft_steps
+            if draft_compiled and len(values)==1:
+                draft_steps+=1
+                with compiler.step(draft_steps):
+                    return timing.call("draft_proposal" if readout else "draft_advance",
+                                       lambda: draft(wide,embeddings(values),draft_cache,readout=readout))
             return timing.call("draft_proposal" if readout else "draft_advance",
                                lambda: draft(wide,embeddings(values),draft_cache,readout=readout))
         def head(hidden):
             return timing.call("output_head",runtime.lm_head,hidden)[0]
         def crop(n):
-            return timing.call("rollback" if n else "commit_pair",cache.crop,n)
+            return timing.call("rollback" if n else "commit_pair",
+                               cache.crop if transaction is None else transaction.finish,n)
 
         started = clock()
         target_prefill = draft_prefill = 0.0
-        with use_quantized_matmul(draft, device), capture_wide(model) as captured:
+        with use_quantized_matmul(draft, device), capture_wide(model) as captured, ExitStack() as graph_stack:
             last = None
             chunk_size = runtime.prefill_chunk_size
             with prefill_delta_context(model,runtime.prefill_deltanet,device), \
@@ -283,6 +314,33 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), decode_started - started,
                      len(history) / max(decode_started - started, 1e-9))
+            if graph_variant is not None:
+                from .decode_compiler import DecodeCompiler
+                from .speculative_cache import SpeculativePairCache
+                from .static_qsa import promote_qsa_cache
+                from .indexed_decode import install_static_attention,restore_static_attention
+                candidate=DecodeCompiler(runtime,device,dynamic,pair_mode=True)
+                if candidate.enabled and runtime.decode_deltanet=="fla":
+                    # Resolve the FLA dependency before changing any cache.
+                    try:
+                        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+                    except (ImportError,RuntimeError):
+                        LOG.warning("Qwen4 MTP graph unavailable: FLA dependency missing")
+                    else:
+                        compiler=graph_stack.enter_context(candidate)
+                        if graph_variant!="recurrent":
+                            compiler.prepare_qsa(cache,capacity)
+                        transaction=graph_stack.enter_context(SpeculativePairCache(cache,runtime.config))
+                        if graph_variant=="full" and promote_qsa_cache(draft_cache,draft.config,capacity):
+                            originals,_=install_static_attention(draft.layers,mode="legacy")
+                            graph_stack.callback(restore_static_attention,originals)
+                            draft._qwen4_mtp_compiler=compiler
+                            graph_stack.callback(delattr,draft,"_qwen4_mtp_compiler")
+                            draft_compiled=True
+                        LOG.info("Qwen4 MTP graph admitted: variant=%s static_target=%s draft_graph=%s",
+                                 graph_variant,compiler.qsa_enabled,draft_compiled)
+                if compiler is None:
+                    LOG.warning("Qwen4 MTP graph unavailable; retaining eager pair verification")
             timing.active=True
             pending = sample(logits, history)
             # Auto mode measures ordinary target decode before trying MTP.
@@ -332,7 +390,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     actual, accepted, out = verify_pair(
                         cache, target, pending, proposal,
                         lambda result, i: sample(head(result.last_hidden_state[:, i, :]),
-                                                 history + generated),crop=crop)
+                                                 history + generated),crop=crop,
+                        begin=None if transaction is None else transaction.begin)
                     if not accepted:
                         if not target_prefix or target_prefix.pop()!=proposal:
                             raise RuntimeError("Qwen4 MTP host history diverged from rollback")

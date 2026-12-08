@@ -30,7 +30,7 @@ def recurrent_tensors(cache, index, device):
                getattr(layer, "cumulative_length_linear", None))
     if not all(torch.is_tensor(t) and t.device == device for t in tensors):
         return ()
-    return tensors
+    return (*tensors,*getattr(layer,"_qwen4_pair_buffers",()))
 
 
 def tensor_identity(tensors):
@@ -184,7 +184,8 @@ class Segment:
 
 
 class DecodeCompiler:
-    def __init__(self, runtime, device, dynamic):
+    def __init__(self, runtime, device, dynamic, pair_mode=False):
+        self.pair_mode=pair_mode
         self.runtime = runtime
         self.device = device
         self.mode = runtime.decode_engine
@@ -335,7 +336,7 @@ class DecodeCompiler:
             from .indexed_decode import install_static_attention
             LOG.info("Qwen4 static QSA attention mode: %s",mode)
             self.attention_originals,self.attention_selector=install_static_attention(
-                self.runtime.transformer.layers,mode=mode)
+                self.runtime.transformer.layers,mode=mode,pair_mode=self.pair_mode)
 
     def plan_groups(self,limit):
         layers=self.runtime.transformer.layers
@@ -593,7 +594,8 @@ class DecodeCompiler:
         return result
 
     def _eligible(self, layer, x):
-        if not self.active or self.inside or not x.is_cuda or x.shape[:2] != (1,1):
+        shapes=((1,1),(1,2)) if self.pair_mode else ((1,1),)
+        if not self.active or self.inside or not x.is_cuda or tuple(x.shape[:2]) not in shapes:
             return False
         def skip(reason):
             self.skips[reason]+=1
@@ -830,7 +832,7 @@ class DecodeCompiler:
                     finally:
                         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
                 counts={}
-                for kind in ("recurrent","recurrent_group","qsa","mixed_group","mlp_tail"):
+                for kind in ("recurrent","recurrent_group","qsa","mixed_group","mlp_tail","mtp_draft"):
                     items=[s for s in self.segments.values() if s.kind==kind]
                     counts[kind]={"segments":len(items),"verified":sum(s.verified for s in items),
                                   "captures":sum(s.captures for s in items),

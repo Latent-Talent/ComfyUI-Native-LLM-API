@@ -149,6 +149,11 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
     g=-module.A_log.float().exp()*F.softplus(a.float()+module.dt_bias)
     if recording_pair:
         y,state=pair_recurrence(module,fast,ref,q,k,v,g,beta,recurrent,stats)
+        layer=cache.layers[module.layer_idx]
+        middle=getattr(layer,"_qwen4_pair_recurrent",None)
+        if middle is not None:
+            middle.copy_(state[0])
+            state=state[-1]
     else:
         reference=ref.torch_recurrent_gated_delta_rule if recurrent_step else ref.torch_chunk_gated_delta_rule
         y,state=chunk_with_validation(module,fast,reference,
@@ -186,10 +191,11 @@ def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=
                 # Skip masked/packed input, MTP rollback, short sequences and
                 # nonstandard kwargs. Cache mutation only occurs in the known
                 # ordinary branch; kernel fallback never repeats convolution.
+                fixed=(cache is not None and getattr(cache.layers[self.layer_idx],"_qwen4_pair_recurrent",None) is not None)
                 pair=(recording_pair and recurrent_step and cache is not None
                       and hidden_states.ndim==3 and hidden_states.shape[1]==2
-                      and cache.is_recording_past(self.layer_idx)
-                      and cache.get_recurrent_states_to_keep(self.layer_idx)==1)
+                      and (fixed or (cache.is_recording_past(self.layer_idx)
+                      and cache.get_recurrent_states_to_keep(self.layer_idx)==1)))
                 if (self.training or not hidden_states.is_cuda or hidden_states.ndim!=3
                         or (hidden_states.shape[1]!=1 and not pair if recurrent_step else hidden_states.shape[1]<2)
                         or cache is None or attention_mask is not None
@@ -204,6 +210,8 @@ def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=
                         or self.conv1d.weight.device!=hidden_states.device
                         or self.A_log.device!=hidden_states.device
                         or self.dt_bias.device!=hidden_states.device):
+                    if fixed and hidden_states.shape[1]==2:
+                        raise RuntimeError("Fixed MTP pair requires the rollback-aware DeltaNet path")
                     stats["reference"]+=1
                     return _original(hidden_states,cache=cache,attention_mask=attention_mask,**kwargs)
                 return _ordinary_prefill(self,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,

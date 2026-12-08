@@ -186,7 +186,7 @@ class Selector:
             return ref()
 
 
-def install_static_attention(layers, mode="legacy"):
+def install_static_attention(layers, mode="legacy", pair_mode=False):
     """Only intercept post-prefill static QSA, restore every instance on exit."""
     from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
     selector=Selector(mode)
@@ -201,7 +201,8 @@ def install_static_attention(layers, mode="legacy"):
         originals.append((module,"forward" in vars(module),vars(module).get("forward")))
         def forward(self,hidden_states,position_embeddings,attention_mask=None,cache=None,
                     _original=original,**kwargs):
-            if (self.training or not hidden_states.is_cuda or hidden_states.shape[:2]!=(1,1)
+            shapes=((1,1),(1,2)) if pair_mode else ((1,1),)
+            if (self.training or not hidden_states.is_cuda or tuple(hidden_states.shape[:2]) not in shapes
                     or cache is None or not getattr(cache.layers[self.layer_idx],"_qwen4_static_qsa",False)
                     or kwargs.get("output_attentions",False) or kwargs.get("softcap") is not None
                     or kwargs.get("position_bias") is not None):
@@ -220,7 +221,14 @@ def install_static_attention(layers, mode="legacy"):
             k,v=cache.update(k,v,self.layer_idx,kwargs=kwargs)
             indices=self.indexer(hidden_states=hidden_states,position_embeddings=position_embeddings,
                                  attention_mask=attention_mask,cache=cache,**kwargs)
-            out=selector.run(self,q,k,v,indices,kwargs)
+            if q.shape[2]==2:
+                # One pair projection/indexer update, independent selected
+                # rows for each causal query. Keep the proven single-query
+                # indexed kernel and its layer-specific validation.
+                out=torch.cat([selector.run(self,q[:,:,i:i+1],k,v,indices[:,i:i+1],kwargs)
+                               for i in range(2)],dim=1)
+            else:
+                out=selector.run(self,q,k,v,indices,kwargs)
             out=out.reshape(*shape,-1).contiguous()*torch.sigmoid(gate)
             return self.o_proj(out),None
         module.forward=MethodType(forward,module)

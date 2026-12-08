@@ -17,7 +17,8 @@ def static_qsa_tensors(layer):
         return ()
     return (layer.keys,layer.values,layer.cumulative_length,
             *[layer.compressed_states[k] for k in sorted(layer.compressed_states)],
-            *[layer.compression_tails[k] for k in sorted(layer.compression_tails)])
+            *[layer.compression_tails[k] for k in sorted(layer.compression_tails)],
+            *getattr(layer,"_qwen4_pair_buffers",()))
 
 
 def promote_qsa_cache(cache,config,capacity):

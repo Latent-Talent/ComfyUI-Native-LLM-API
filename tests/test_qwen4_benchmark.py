@@ -26,11 +26,14 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["mtp_pair_optimization"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[256])
-        self.assertEqual([p["repeats"] for p in plan],[2])
+        self.assertEqual([p["suite"] for p in plan],["mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[256]*4)
+        self.assertEqual([p["repeats"] for p in plan],[1]*4)
         self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
-        self.assertEqual([planned_runs(p,42) for p in plan],[42])
+        self.assertEqual([planned_runs(p,42) for p in plan],[12,8,8,8])
+        for job in plan:
+            for _,changes in cases(job["suite"]):
+                validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
