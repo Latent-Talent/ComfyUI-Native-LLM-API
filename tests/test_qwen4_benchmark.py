@@ -1,6 +1,6 @@
 """CPU-only checks for the benchmark report and test matrix."""
 import unittest
-from qwen4.benchmark_node import cases, metrics, summarize, schedule, compare_logits, reference_sampling_ids, BASE
+from qwen4.benchmark_node import cases, metrics, summarize, schedule, compare_logits, reference_sampling_ids, benchmark_plan, planned_runs, BASE
 from qwen4.loader_settings import validate_settings
 
 
@@ -23,6 +23,27 @@ class BenchmarkTests(unittest.TestCase):
         for offset in (0,4,8):
             self.assertEqual(len(set(x[0] for x in order[offset:offset+4])),4)
         self.assertEqual(list(schedule("qsa_parity",1,42))[0][0],"eager_reference")
+
+    def test_auto_plan(self):
+        plan=benchmark_plan("auto","both",32,5,5)
+        self.assertEqual([p["suite"] for p in plan],["qsa_precision","decode_optimization","qsa_speed"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[128,512,512])
+        self.assertEqual([p["repeats"] for p in plan],[1,2,2])
+        self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
+        self.assertEqual([planned_runs(p,42) for p in plan],[14,70,24])
+        manual=benchmark_plan("graph_sweep","both",256,1,30)
+        self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
+        self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_auto_summary_keeps_suites_separate(self):
+        row=dict(status="ok",context="short",case="graph",generated_tokens=1,
+                 token_ids=[1],steady_tokens_per_second=50)
+        workers=[dict(suite="qsa_speed",allocator="cudaMallocAsync",result=dict(runs=[row])),
+                 dict(suite="decode_optimization",allocator="cudaMallocAsync",
+                      result=dict(runs=[{**row,"steady_tokens_per_second":70}]))]
+        result=summarize(workers)
+        self.assertEqual(len(result),2)
+        self.assertEqual([r["median_steady_tokens_per_second"] for r in result],[50,70])
 
     def test_new_suites(self):
         for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7)):

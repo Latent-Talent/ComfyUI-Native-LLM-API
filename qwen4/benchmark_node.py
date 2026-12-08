@@ -33,6 +33,29 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
 
 PRECISION_SUITES=("qsa_parity","qsa_precision")
 PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed")
+AUTO_SUITES=("qsa_precision","decode_optimization","qsa_speed")
+
+
+def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
+    """One-click current development matrix; old manual suites remain available.
+
+    The async allocator already passed the full allocator matrix. Separate
+    processes for each suite isolate failures and keep timing caches local.
+    """
+    if suite=="auto":
+        return [dict(suite=name,allocator="cudaMallocAsync",max_new_tokens=tokens,
+                     repeats=count,timeout_minutes=60)
+                for name,tokens,count in (("qsa_precision",128,1),
+                                          ("decode_optimization",512,2),
+                                          ("qsa_speed",512,2))]
+    backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
+    return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
+                 repeats=repeats,timeout_minutes=timeout) for backend in backends]
+
+
+def planned_runs(job,seed):
+    contexts=2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
+    return contexts*len(list(schedule(job["suite"],job["repeats"],seed)))
 
 
 def cases(suite):
@@ -240,13 +263,14 @@ def summarize(workers):
             if row.get("status") != "ok" or row.get("phase") in ("warmup", "diagnostic"):
                 continue
             backend = entry["allocator"]
-            key = (backend, row["context"], row["case"], row.get("cache_condition","default"))
+            suite=entry.get("suite","")
+            key = (suite,backend, row["context"], row["case"], row.get("cache_condition","default"))
             groups.setdefault(key, []).append(row)
             if backend == "native" and row["case"] == "graph":
-                references.setdefault(row["context"], row["token_ids"])
+                references.setdefault((suite,row["context"]), row["token_ids"])
     summary = []
-    for (backend, context, case, cache_condition), rows in groups.items():
-        item = dict(allocator=backend, context=context, case=case,cache_condition=cache_condition,
+    for (suite,backend, context, case, cache_condition), rows in groups.items():
+        item = dict(suite=suite,allocator=backend, context=context, case=case,cache_condition=cache_condition,
                     completed_repeats=len(rows),
                     generated_tokens=[r["generated_tokens"] for r in rows])
         for metric in ("steady_tokens_per_second", "decode_tokens_per_second",
@@ -255,9 +279,9 @@ def summarize(workers):
             values = [r[metric] for r in rows if metric in r]
             if values:
                 item["median_" + metric] = median(values)
-        if context in references:
-            item["matches_native_graph"] = [r["token_ids"] == references[context] for r in rows]
-        baseline=groups.get((backend,context,"graph",cache_condition))
+        if (suite,context) in references:
+            item["matches_native_graph"] = [r["token_ids"] == references[suite,context] for r in rows]
+        baseline=groups.get((suite,backend,context,"graph",cache_condition))
         if baseline:
             item["matches_same_allocator_graph"]=[r["token_ids"]==baseline[0]["token_ids"] for r in rows]
             for metric in ("steady_tokens_per_second","wall_tokens_per_second","prefill_tokens_per_second"):
@@ -278,7 +302,7 @@ def summarize_parity(workers):
             comparison = row.get("logit_comparison", {})
             difference = comparison.get("first_argmax_difference")
             steps = comparison.get("steps", [])
-            rows.append(dict(allocator=entry["allocator"], context=row["context"],
+            rows.append(dict(suite=entry.get("suite",""),allocator=entry["allocator"], context=row["context"],
                              case=row["case"], repeat=row["repeat"],
                              generated_tokens=row["generated_tokens"],
                              reference_case=row["reference_case"],
@@ -488,7 +512,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization"], {"default": "allocator"}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization"], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
@@ -502,8 +526,8 @@ class Qwen4Benchmark:
     RETURN_TYPES = ("STRING", "STRING")
     RETURN_NAMES = ("report_path", "report_json")
     OUTPUT_NODE = True
-    DESCRIPTION = ("Loads Qwen4 in isolated native ComfyUI workers, compares allocator and "
-                   "execution settings, and saves an incremental JSON report. Unloads resident "
+    DESCRIPTION = ("Auto runs the complete current optimization test plan with no manual changes. "
+                   "Each suite runs in an isolated native ComfyUI worker and saves one combined incremental JSON report. Unloads resident "
                    "models before starting. Run this node by itself; do not queue other GPU work.")
 
     @classmethod
@@ -528,11 +552,21 @@ class Qwen4Benchmark:
         out = Path(folder_paths.get_output_directory()) / "qwen4_benchmarks" / uuid.uuid4().hex[:12]
         out.mkdir(parents=True, exist_ok=False)
         report_path = out / "report.json"
-        choices = ["native", "cudaMallocAsync"] if allocators == "both" else [allocators]
-        report = dict(schema_version=1, suite=suite, model=clip_name,
+        # Auto uses fixed, reproducible settings even if an existing node
+        # has saved manual values or a randomizing seed widget.
+        if suite=="auto":
+            seed=42
+        plan=benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout_minutes_per_allocator)
+        for job in plan:
+            job["planned_runs"]=planned_runs(job,seed)
+        choices=list(dict.fromkeys(job["allocator"] for job in plan))
+        total_runs=sum(job["planned_runs"] for job in plan)
+        report = dict(schema_version=2, suite=suite, model=clip_name,
                       model_bytes=st.st_size, model_mtime_ns=st.st_mtime_ns,
                       comfy_revision=revision(root), native_llm_revision=revision(repo),
-                      versions=versions(), max_new_tokens=max_new_tokens, repeats=repeats,
+                      versions=versions(), max_new_tokens=None if suite=="auto" else max_new_tokens,
+                      repeats=None if suite=="auto" else repeats,
+                      plan=plan,planned_runs=total_runs,
                       seed=seed, greedy=True, requested_allocators=choices,
                       parent_allocator=torch.cuda.get_allocator_backend(),
                       status="running", workers=[])
@@ -543,22 +577,28 @@ class Qwen4Benchmark:
             mm.unload_all_models()
             gc.collect()
             mm.soft_empty_cache()
-            progress = comfy.utils.ProgressBar(len(choices))
-            for index, backend in enumerate(choices):
+            progress = comfy.utils.ProgressBar(total_runs)
+            finished_slots=0
+            for index, job in enumerate(plan):
                 mm.throw_exception_if_processing_interrupted()
-                request_path = out / (backend + ".request.json")
-                result_path = out / (backend + ".json")
-                log_path = out / (backend + ".log")
+                backend=job["allocator"]
+                stage=job["suite"]
+                prefix=f"{index+1:02d}_{stage}_{backend}"
+                request_path = out / (prefix + ".request.json")
+                result_path = out / (prefix + ".json")
+                log_path = out / (prefix + ".log")
                 request = dict(comfy_root=str(root), allocator=backend, checkpoint=str(checkpoint),
-                               embeddings=folder_paths.get_folder_paths("embeddings"), suite=suite,
-                               prompt=prompt, max_new_tokens=max_new_tokens, repeats=repeats, seed=seed)
+                               embeddings=folder_paths.get_folder_paths("embeddings"), suite=stage,
+                               prompt=prompt,max_new_tokens=job["max_new_tokens"],repeats=job["repeats"],seed=seed)
+                LOG.info("Qwen4 benchmark stage %d/%d: %s allocator=%s planned=%d",
+                         index+1,len(plan),stage,backend,job["planned_runs"])
                 atomic_json(request_path, request)
                 env = os.environ.copy()
                 env["PYTORCH_ALLOC_CONF"] = "backend:" + backend
                 env["PYTORCH_CUDA_ALLOC_CONF"] = "backend:" + backend
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONFAULTHANDLER"] = "1"
-                entry = dict(allocator=backend, status="running")
+                entry = dict(suite=stage,allocator=backend, status="running",job=job,log_file=log_path.name)
                 report["workers"].append(entry)
                 atomic_json(report_path, report)
                 timed_out = False
@@ -586,10 +626,11 @@ class Qwen4Benchmark:
                                     state = (complete, planned, current.get("status"))
                                     if state != seen_progress:
                                         seen_progress = state
-                                        LOG.info("Qwen4 benchmark allocator=%s completed=%d/%s stage=%s",
-                                                 backend, complete, planned or "?", state[2])
+                                        LOG.info("Qwen4 benchmark suite=%s allocator=%s completed=%d/%s stage=%s",
+                                                 stage,backend, complete, planned or "?", state[2])
+                                        progress.update_absolute(min(total_runs,finished_slots+complete))
                                     atomic_json(report_path, report)
-                            if time.monotonic() - started > timeout_minutes_per_allocator * 60:
+                            if time.monotonic() - started > job["timeout_minutes"] * 60:
                                 timed_out = True
                                 break
                             time.sleep(0.25)
@@ -612,11 +653,13 @@ class Qwen4Benchmark:
                             f.seek(max(0, log_path.stat().st_size - 65536))
                             entry["log_tail"] = f.read().decode("utf-8", errors="replace")
                     report["summary"] = summarize(report["workers"])
-                    if suite in PRECISION_SUITES:
+                    if stage in PRECISION_SUITES:
                         report["parity_summary"] = summarize_parity(report["workers"])
                     atomic_json(report_path, report)
-                LOG.info("Qwen4 benchmark allocator=%s status=%s", backend, entry["status"])
-                progress.update_absolute(index + 1)
+                LOG.info("Qwen4 benchmark suite=%s allocator=%s status=%s",stage,backend,entry["status"])
+                finished_slots+=job["planned_runs"]
+                progress.update_absolute(finished_slots)
+            report["completed_runs"]=sum(r.get("status")=="ok" for w in report["workers"] for r in w.get("result",{}).get("runs",[]))
             report["status"] = ("completed" if all(w["status"] == "ok" for w in report["workers"])
                                 else "completed_with_errors")
         except BaseException:
