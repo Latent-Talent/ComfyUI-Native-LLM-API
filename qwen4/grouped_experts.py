@@ -10,6 +10,8 @@ import os
 from functools import lru_cache
 from contextvars import ContextVar
 from contextlib import contextmanager
+from statistics import median
+from .optimization_policy import tuning_policy
 import torch
 
 LOG = logging.getLogger("native_llm_api.qwen4.grouped")
@@ -52,6 +54,28 @@ def select_tile(timings, baseline=_BASE_TILE, threshold=.05):
     return best if timings[best] < timings[baseline]*(1-threshold) else baseline
 
 
+def _event_kernel_ms(fn, device, repeats=16, rounds=5):
+    """Repeated same-stream timings, with no transient CUDA graphs.
+
+    Includes Python launch gaps. A median rejects transient scheduler
+    stalls instead of letting one outlier pick a kernel for the process.
+    """
+    with torch.cuda.device(device):
+        stream=torch.cuda.current_stream(device)
+        for _ in range(3):
+            fn()
+        timings=[]
+        for _ in range(rounds):
+            start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+            start.record(stream)
+            for _ in range(repeats):
+                fn()
+            end.record(stream)
+            end.synchronize()
+            timings.append(start.elapsed_time(end)/repeats)
+        return median(timings)
+
+
 def _tune_gemm(launch, output, key):
     # This is deliberately outside decode/capture. Keep the bank lease and
     # real routing plan alive; compare every candidate to the same baseline.
@@ -64,13 +88,16 @@ def _tune_gemm(launch, output, key):
         try:
             launch(tile)  # compile/warm before measurement
             torch.testing.assert_close(output,expected,rtol=0,atol=0)
-            start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
-            start.record()
-            for _ in range(3):
-                launch(tile)
-            end.record()
-            end.synchronize()
-            times[tile]=start.elapsed_time(end)/3
+            if tuning_policy()=="robust":
+                times[tile]=_event_kernel_ms(lambda: launch(tile),output.device,repeats=5)
+            else:
+                start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                start.record()
+                for _ in range(3):
+                    launch(tile)
+                end.record()
+                end.synchronize()
+                times[tile]=start.elapsed_time(end)/3
         except Exception as exc:
             if fatal_cuda_error(exc) or tile==_BASE_TILE:
                 raise
@@ -116,6 +143,8 @@ def _graph_kernel_ms(fn, device, repeats=16):
     with torch.cuda.device(device):
         current=torch.cuda.current_stream(device)
         if _kernel_timing_backend() != "native":
+            if tuning_policy()=="robust":
+                return _event_kernel_ms(fn,device,repeats=repeats)
             # Stay on the caller's stream under its existing native bank
             # lease. Warm up before recording; no captured allocation can
             # escape or be freed after a temporary graph is destroyed.
@@ -137,13 +166,16 @@ def _graph_kernel_ms(fn, device, repeats=16):
             for _ in range(repeats):
                 fn()
         graph.replay()
-        start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
-        start.record(current)
-        for _ in range(3):
-            graph.replay()
-        end.record(current)
-        end.synchronize()
-        ms=start.elapsed_time(end)/(3*repeats)
+        timings=[]
+        for _ in range(5 if tuning_policy()=="robust" else 1):
+            start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+            start.record(current)
+            for _ in range(3):
+                graph.replay()
+            end.record(current)
+            end.synchronize()
+            timings.append(start.elapsed_time(end)/(3*repeats))
+        ms=median(timings)
         del graph  # graph must not outlive the native bank lease
         return ms
 
@@ -612,7 +644,7 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
         if (tune and _PREFILL_TUNE.get() and bank.num_experts==route.shape[0]
                 and ids.shape[0]>=64 and not torch.cuda.is_current_stream_capturing()):
             key=(str(xq.device),k,n,bits,rel_fp8,str(channel.dtype),str(output.dtype),
-                 route.shape[0],topk,first,(ids.shape[0]-1).bit_length())
+                 route.shape[0],topk,first,(ids.shape[0]-1).bit_length(),tuning_policy())
             tile=_GEMM_TILES.get(key)
             if tile is None:
                 tile=_tune_gemm(launch,output,key)
@@ -633,7 +665,7 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
             if tune and bank.num_experts == route.shape[0]:
                 key = (str(xq.device), k, n, bits, str(channel.dtype),
                        str(output.dtype), route.shape[0], topk, first,
-                       ids.shape[0])
+                       ids.shape[0],tuning_policy())
                 cached = _DECODE_TILES.get(key)
                 if cached is not None:
                     tile = cached
@@ -936,7 +968,7 @@ def _try_fused_down(down, middle, ids, scores, dtype):
         return None
     k, n = geometry[:2]
     key = (str(middle.device), k, n, ids.shape[-1], str(dtype),
-           str(scores.dtype), str(geometry[5].dtype), bank.num_experts)
+           str(scores.dtype), str(geometry[5].dtype), bank.num_experts,tuning_policy())
     decision = getattr(down, "_qwen4_fused_down_decision", None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error
@@ -1045,7 +1077,7 @@ def _try_fused_gate(gate, x, ids, activation):
             or bank.num_experts != len(gate.route)):
         return None
     key = (str(x.device),geometry[0],geometry[1],ids.shape[-1],
-           str(x.dtype),str(geometry[5].dtype),bank.num_experts)
+           str(x.dtype),str(geometry[5].dtype),bank.num_experts,tuning_policy())
     decision = getattr(gate,"_qwen4_fused_gate_decision",None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error

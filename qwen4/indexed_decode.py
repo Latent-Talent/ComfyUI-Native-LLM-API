@@ -119,6 +119,10 @@ def reference_attention(module,q,k,v,indices,kwargs):
 
 
 def _measure(fn,repeats=5):
+    from .optimization_policy import tuning_policy
+    if tuning_policy()=="robust":
+        from .grouped_experts import _event_kernel_ms
+        return _event_kernel_ms(fn,torch.cuda.current_device(),repeats=repeats)
     start=torch.cuda.Event(enable_timing=True)
     end=torch.cuda.Event(enable_timing=True)
     start.record()

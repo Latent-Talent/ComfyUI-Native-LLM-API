@@ -67,7 +67,8 @@ def dense_timing(b,x,q,xscale,w,scale):
     the original Linear is separately checked for every real projection group.
     """
     from .grouped_experts import _graph_kernel_ms
-    key=(str(x.device),str(x.dtype),tuple(w.shape),str(scale.dtype))
+    from .optimization_policy import tuning_policy
+    key=(str(x.device),str(x.dtype),tuple(w.shape),str(scale.dtype),tuning_policy())
     if key in _DENSE_TIMINGS:
         return _DENSE_TIMINGS[key]
     baseline=lambda:b.int8_linear(x.reshape(1,-1),w,scale,None,x.dtype,
@@ -101,7 +102,8 @@ def dense_timing(b,x,q,xscale,w,scale):
 
 def shared_quantizer_ms(b,x):
     from .grouped_experts import _graph_kernel_ms
-    key=(str(x.device),str(x.dtype),x.shape[-1])
+    from .optimization_policy import tuning_policy
+    key=(str(x.device),str(x.dtype),x.shape[-1],tuning_policy())
     if key not in _QUANT_TIMINGS:
         if len(_QUANT_TIMINGS)>=32:
             _QUANT_TIMINGS.clear()
@@ -140,7 +142,8 @@ def shared_decode_projections(owner, name, x, modules):
             or x.dtype not in (torch.bfloat16,torch.float16)
             or x.shape[-1]%256):
         return reference()
-    key=(name,str(x.device),str(x.dtype),tuple(x.shape))
+    from .optimization_policy import tuning_policy
+    key=(name,str(x.device),str(x.dtype),tuple(x.shape),tuning_policy())
     checks=getattr(owner,"_qwen4_shared_decode_checks",None)
     if checks is None:
         checks=owner._qwen4_shared_decode_checks={}
