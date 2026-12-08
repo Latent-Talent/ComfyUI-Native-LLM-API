@@ -840,7 +840,8 @@ class Qwen4TextEncoder(nn.Module):
                 # silently replace a faster ordinary graph with eager MTP.
                 LOG.info("Qwen4 MTP auto: retaining ordinary graph decode; speculative graph speedup not validated")
             elif mode not in ("auto", "2", "2_fla", "2_gemm", "2_fla_gemm",
-                              "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full","2_graph_fused"):
+                              "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full","2_graph_fused",
+                              "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
                 from .mtp import run_mtp

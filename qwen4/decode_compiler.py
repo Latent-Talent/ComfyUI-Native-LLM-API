@@ -356,7 +356,9 @@ class DecodeCompiler:
         model=self.runtime.transformer
         cfg=model.config
         return (self.direct_enabled and self.enabled and self.qsa_enabled
-                and not model.training and ids.shape==(1,1) and positions.shape==(3,1,1)
+                and not model.training and ids.ndim==2 and ids.shape[0]==1
+                and ids.shape[1] in ((1,2) if self.pair_mode else (1,))
+                and positions.shape==(3,1,ids.shape[1])
                 and cache is not None and not model._forward_hooks and not model._forward_pre_hooks
                 and not model._backward_hooks and not any(getattr(cfg,k,False) for k in
                     ("output_attentions","output_hidden_states","output_router_logits"))

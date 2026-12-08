@@ -229,6 +229,13 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         transaction=None
         target_steps=draft_steps=0
         draft_compiled=False
+        optimized_prefill=graph_variant in ("prefill","pair_kernel","direct","combined")
+        direct_pair=graph_variant in ("direct","combined")
+        prefill_embedding=None
+        prefill_wait_ms=prefill_reads=prefill_hits=0
+        steady_started=None
+        steady_count=0
+        steady_ended=None
         timing=MTPPhaseTiming(device)
         proposed_count = accepted_count = 0
         def clock():
@@ -247,16 +254,32 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                 return embedding.table.lookup(
                     torch.tensor([values],dtype=torch.long,device="cpu"),device,embedding.dtype)
             return embedding(ids(values))
-        def target_impl(values):
+        def target_impl(values,prepared=None):
+            nonlocal prefill_embedding,prefill_wait_ms,prefill_reads,prefill_hits
             token_ids=ids(values)
             context_len=runtime.host_ple.context_len if runtime.host_ple is not None else 0
             previous=target_prefix[-context_len:] if context_len else []
-            with runtime.prepare_ple(values,previous,cache,device):
-                if isinstance(model.embed_tokens,CPUEmbedding):
-                    out=model(inputs_embeds=embeddings(values),ple_input_ids=token_ids,
-                              cache=cache,use_cache=True)
+            with runtime.prepare_ple(values,previous,cache,device,prepared=prepared) as stats:
+                selected=embeddings(values) if isinstance(model.embed_tokens,CPUEmbedding) else None
+                if optimized_prefill and not timing.active:
+                    prefill_embedding=selected
+                if not timing.active:
+                    prefill_wait_ms+=stats["host_wait_ms"]
+                    prefill_reads+=stats["backing_reads"]
+                    prefill_hits+=stats["cache_hits"]
+                def reference():
+                    if selected is not None:
+                        return model(inputs_embeds=selected,ple_input_ids=token_ids,
+                                     cache=cache,use_cache=True)
+                    return model(input_ids=token_ids,cache=cache,use_cache=True)
+                if direct_pair and compiler is not None and timing.active and len(values)==2:
+                    from types import SimpleNamespace
+                    pos=(torch.arange(2,device=device,dtype=torch.long)+len(target_prefix)).view(1,1,2).expand(3,1,2)
+                    with compiler.probe_direct(token_ids,pos,cache,selected):
+                        hidden=compiler.direct_forward(token_ids,pos,cache,selected)
+                        out=reference() if hidden is None else SimpleNamespace(last_hidden_state=hidden,cache=cache)
                 else:
-                    out=model(input_ids=token_ids,cache=cache,use_cache=True)
+                    out=reference()
             if out.cache is not cache:
                 raise RuntimeError("Qwen4 MTP requires in-place target cache updates")
             target_prefix.extend(values)
@@ -267,7 +290,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             if paired:
                 target_steps+=1
             scope=compiler.step(target_steps) if paired and compiler is not None else nullcontext()
-            with mtp_pair_gemm(pair_gemm and paired), mtp_pair_fused(graph_variant=="fused" and paired), scope:
+            with mtp_pair_gemm(pair_gemm and paired), mtp_pair_fused(graph_variant in ("fused","combined") and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False):
             nonlocal draft_steps
@@ -289,25 +312,70 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         with use_quantized_matmul(draft, device), capture_wide(model) as captured, ExitStack() as graph_stack:
             last = None
             chunk_size = runtime.prefill_chunk_size
-            with prefill_delta_context(model,runtime.prefill_deltanet,device), \
-                    shared_quant_context(model,runtime.prefill_shared_quant,device):
-                for start in range(0, len(history), chunk_size):
+            from .grouped_experts import prefill_gemm_mode
+            from .memory import prefill_row_cache_mode
+            from .host_ple import PrefillPipeline
+            use_pipeline=optimized_prefill and runtime.prefill_pipeline and device.type=="cuda"
+            # On the optimized path keep GPU work queued on the caller stream.
+            # Events measure intervals without per-chunk device synchronization.
+            # The old path is retained as a benchmark control.
+            event_pairs=[]
+            def mark():
+                if optimized_prefill and device.type=="cuda":
+                    event=torch.cuda.Event(enable_timing=True)
+                    event.record()
+                    return event
+                return clock()
+            def duration(a,b,kind):
+                if optimized_prefill and device.type=="cuda":
+                    event_pairs.append((kind,a,b))
+                    return 0.
+                return b-a
+            with ExitStack() as prefill_stack:
+                prefill_stack.enter_context(prefill_delta_context(model,runtime.prefill_deltanet,device))
+                prefill_stack.enter_context(shared_quant_context(model,runtime.prefill_shared_quant,device))
+                if optimized_prefill:
+                    prefill_stack.enter_context(prefill_row_cache_mode(runtime.prefill_row_cache))
+                    prefill_stack.enter_context(prefill_gemm_mode(runtime.prefill_gemm))
+                    prefill_stack.enter_context(shared_quant_context(draft,runtime.prefill_shared_quant,device))
+                pipeline=prefill_stack.enter_context(PrefillPipeline(runtime.host_ple,history,chunk_size,use_pipeline))
+                for start in range(0,len(history),chunk_size):
                     interrupt()
-                    chunk = history[start:start+chunk_size]
-                    t0 = clock()
-                    out = target(chunk)
-                    t1 = clock()
-                    target_prefill += t1 - t0
-                    wide = captured[0]
+                    chunk=history[start:start+chunk_size]
+                    t0=mark()
+                    out=target_impl(chunk,prepared=pipeline.take(start))
+                    t1=mark()
+                    target_prefill+=duration(t0,t1,"target")
+                    wide=captured[0]
+                    # Target and draft use the same input embedding table.
+                    # Reuse the exact selected target rows for the shifted draft.
                     if last is None:
-                        if len(chunk) > 1:
-                            advance(wide[:, :-1], chunk[1:])
+                        if len(chunk)>1:
+                            if prefill_embedding is not None:
+                                draft(wide[:,:-1],prefill_embedding[:,1:],draft_cache)
+                            else:
+                                advance(wide[:,:-1],chunk[1:])
                     else:
-                        advance(torch.cat((last, wide[:, :-1]), dim=1), chunk)
-                    last = wide[:, -1:].clone()
-                    draft_prefill += clock() - t1
-            logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
-            decode_started = clock()
+                        shifted=torch.cat((last,wide[:,:-1]),dim=1)
+                        if prefill_embedding is not None:
+                            draft(shifted,prefill_embedding,draft_cache)
+                        else:
+                            advance(shifted,chunk)
+                    last=wide[:,-1:].clone()
+                    prefill_embedding=None
+                    draft_prefill+=duration(t1,mark(),"draft")
+            logits=runtime.lm_head(out.last_hidden_state[:,-1,:])[0]
+            decode_started=clock()
+            for kind,a,b in event_pairs:
+                seconds=a.elapsed_time(b)/1000
+                if kind=="target":
+                    target_prefill+=seconds
+                else:
+                    draft_prefill+=seconds
+            LOG.info("Qwen4 MTP prefill policy: optimized=%s gemm=%s row_cache=%s pipeline=%s",
+                     optimized_prefill,runtime.prefill_gemm,runtime.prefill_row_cache,use_pipeline)
+            LOG.info("Qwen4 prefill rows: hits=%d backing_reads=%d exposed_host_wait_ms=%.2f",
+                     prefill_hits,prefill_reads,prefill_wait_ms)
             log_cache_storage("MTP target prefill", cache)
             log_cache_storage("MTP draft prefill", draft_cache)
             LOG.info("Qwen4 MTP prefill breakdown: target %.3fs; draft %.3fs", target_prefill, draft_prefill)
@@ -331,7 +399,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         if graph_variant!="recurrent":
                             compiler.prepare_qsa(cache,capacity,precision="static_upstream" if graph_variant=="static" else "legacy")
                         transaction=graph_stack.enter_context(SpeculativePairCache(cache,runtime.config))
-                        if graph_variant in ("full","fused") and promote_qsa_cache(draft_cache,draft.config,capacity):
+                        if graph_variant in ("full","fused","prefill","pair_kernel","direct","combined") and promote_qsa_cache(draft_cache,draft.config,capacity):
                             originals,_=install_static_attention(draft.layers,mode="legacy")
                             graph_stack.callback(restore_static_attention,originals)
                             draft._qwen4_mtp_compiler=compiler
@@ -425,12 +493,22 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         LOG.info("Qwen4 MTP auto: measured speculative %.2f vs ordinary %.2f tokens/s; %s",
                                  emitted/max(elapsed,1e-9), baseline_tokens/max(baseline_seconds,1e-9),
                                  "switching to ordinary decode" if disabled else "retaining MTP")
+                    if proposed_count>=16 and steady_started is None:
+                        steady_started=clock()
+                        steady_count=len(generated)
                     if proposed_count % 16 == 0:
                         LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
                                  len(generated), accepted_count, proposed_count,
                                  100 * accepted_count / proposed_count,
                                  len(generated) / max(perf_counter() - decode_started, 1e-9))
+            if steady_started is not None:
+                steady_ended=clock()
         elapsed = clock() - decode_started
+        if steady_ended is not None and len(generated)>steady_count:
+            steady_seconds=steady_ended-steady_started
+            LOG.info("Qwen4 MTP steady decode: %d tokens in %.3fs (%.2f tokens/s; excludes first %d tokens)",
+                     len(generated)-steady_count,steady_seconds,
+                     (len(generated)-steady_count)/max(steady_seconds,1e-9),steady_count)
         timing.report()
         from .runtime import report_experts
         report_experts(runtime)
