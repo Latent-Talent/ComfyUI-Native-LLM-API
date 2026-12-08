@@ -35,6 +35,14 @@ def cases(suite):
     graph = ("graph", {})
     basic = [graph, ("allocations", dict(decode_engine="allocations", decode_qsa_graph=False)),
              ("eager", dict(decode_engine="eager", decode_qsa_graph=False))]
+    if suite == "qsa_parity":
+        return [("eager_reference", dict(decode_engine="eager", decode_qsa_graph=False)),
+                ("graph_without_qsa", dict(decode_qsa_graph=False)),
+                ("graph", {}),
+                ("graph_small_groups", dict(decode_graph_group_size=1))]
+    if suite == "graph_sweep":
+        return [("graph" if size == 4 else f"graph_group_{size}",
+                 dict(decode_graph_group_size=size)) for size in (1, 2, 3, 4)]
     if suite == "allocator":
         return basic
     return basic + [
@@ -45,6 +53,62 @@ def cases(suite):
         ("graph_prefill_baseline", dict(prefill_gemm="baseline", prefill_pipeline=False,
                                         prefill_shared_quant=False, prefill_deltanet="reference")),
     ]
+
+
+def schedule(suite, repeats, seed):
+    """Focused timing uses per-case warmups and shuffled measured rounds."""
+    import random
+    matrix = cases(suite)
+    if suite == "graph_sweep":
+        rng = random.Random(seed)
+        order = matrix[:]
+        rng.shuffle(order)
+        for name, changes in order:
+            yield name, changes, 0, "warmup"
+        for repeat in range(1, repeats + 1):
+            order = matrix[:]
+            rng.shuffle(order)
+            for name, changes in order:
+                yield name, changes, repeat, "measured"
+    else:
+        for name, changes in matrix:
+            for repeat in range(1, repeats + 1):
+                yield name, changes, repeat, "diagnostic" if suite == "qsa_parity" else "measured"
+
+
+def compare_logits(reference, candidate, expected_ids, actual_ids):
+    """Only compare distributions conditioned on an identical generated prefix.
+
+    Logit hook runs outside decode graphs. Never use diagnostic timings as
+    throughput measurements. The eager reference still uses native weights.
+    """
+    import torch
+    if not reference or not candidate:
+        return {"status": "missing_logits"}
+    steps = []
+    for i, (a, b) in enumerate(zip(reference, candidate)):
+        if i and (i > min(len(expected_ids), len(actual_ids))
+                  or expected_ids[i-1] != actual_ids[i-1]):
+            break
+        if a.shape != b.shape or not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
+            return {"status": "nonfinite_or_shape_mismatch", "step": i, "steps": steps}
+        av, ai = torch.topk(a, 2)
+        bv, bi = torch.topk(b, 2)
+        diff = (a-b).abs()
+        entry = dict(step=i, max_abs=float(diff.max()), mean_abs=float(diff.mean()),
+                     rmse=float(diff.square().mean().sqrt()),
+                     reference_top_ids=ai.tolist(), candidate_top_ids=bi.tolist(),
+                     reference_top_logits=av.tolist(), candidate_top_logits=bv.tolist(),
+                     reference_margin=float(av[0]-av[1]),
+                     candidate_margin=float(bv[0]-bv[1]),
+                     same_argmax=int(a.argmax())==int(b.argmax()))
+        steps.append(entry)
+        if not entry["same_argmax"]:
+            break
+    return {"status": "ok", "common_prefix_steps": len(steps),
+            "first_argmax_difference": next((x["step"] for x in steps if not x["same_argmax"]), None),
+            "max_abs": max((x["max_abs"] for x in steps), default=None),
+            "steps": steps}
 
 
 def atomic_json(path, value):
@@ -103,7 +167,7 @@ def summarize(workers):
     references = {}
     for entry in workers:
         for row in entry.get("result", {}).get("runs", []):
-            if row.get("status") != "ok":
+            if row.get("status") != "ok" or row.get("phase") in ("warmup", "diagnostic"):
                 continue
             backend = entry["allocator"]
             key = (backend, row["context"], row["case"])
@@ -182,12 +246,21 @@ def worker(request_path, result_path):
         if not clip.patcher.is_dynamic():
             raise RuntimeError("Benchmark requires native dynamic VRAM")
         prompts = {"short": request["prompt"]}
-        if request["suite"] == "extended":
+        if request["suite"] in ("extended", "graph_sweep", "qsa_parity"):
             # Same deterministic context across cases and allocators.
             prompts["long"] = "\n".join(
                 f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling."
                 for i in range(128)) + "\n" + request["prompt"]
         reference = {}
+        reference_logits = {}
+        focused = request["suite"] in ("qsa_parity", "graph_sweep")
+        diagnostic = request["suite"] == "qsa_parity"
+        if focused:
+            # Avoid an automatic profiler trace contaminating measured rounds.
+            os.environ["QWEN4_AUTO_DECODE_TRACE"] = "off"
+        result["diagnostic_only"] = diagnostic
+        result["effective_max_new_tokens"] = min(128, request["max_new_tokens"]) if diagnostic else request["max_new_tokens"]
+        result["planned_runs"] = len(prompts) * len(list(schedule(request["suite"], request["repeats"], request["seed"])))
         logger = logging.getLogger()
         result["status"] = "running"
         atomic_json(result_path, result)
@@ -195,52 +268,77 @@ def worker(request_path, result_path):
             tokens = clip.tokenize(prompt, thinking=False)
             from qwen4.runtime import token_ids
             prompt_ids = token_ids(tokens)
-            for name, changes in cases(request["suite"]):
+            for name, changes, repeat, phase in schedule(request["suite"], request["repeats"], request["seed"]):
                 settings = validate_settings(**{**BASE, **changes})
                 _, execution = split_execution_settings(settings)
                 clip._qwen4_execution_options = execution
-                for repeat in range(request["repeats"]):
-                    row = dict(case=name, context=context, repeat=repeat + 1,
-                               settings=settings, prompt_tokens=len(prompt_ids),
-                               prompt_sha256=hashlib.sha256(json.dumps(prompt_ids).encode()).hexdigest(),
-                               status="running")
-                    result["runs"].append(row)
+                row = dict(case=name, context=context, repeat=repeat, phase=phase,
+                           settings=settings, prompt_tokens=len(prompt_ids),
+                           prompt_sha256=hashlib.sha256(json.dumps(prompt_ids).encode()).hexdigest(),
+                           status="running")
+                result["runs"].append(row)
+                atomic_json(result_path, result)
+                LOG.info("Qwen4 benchmark %s %s %s repeat=%d (%d/%d)", request["allocator"],
+                         context, name, repeat, len(result["runs"]), result["planned_runs"])
+                handler = Capture()
+                logger.addHandler(handler)
+                trace = []
+                hook = None
+                try:
+                    if diagnostic:
+                        def collect(_module, _args, output):
+                            trace.append(output.detach().float().cpu().reshape(-1))
+                        hook = clip.cond_stage_model.lm_head.register_forward_hook(collect)
+                    torch.cuda.synchronize(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                    free_before, total = torch.cuda.mem_get_info(device)
+                    began = time.perf_counter()
+                    ids = clip.generate(tokens, do_sample=False, seed=request["seed"],
+                                        max_length=result["effective_max_new_tokens"], mtp=settings["mtp_override"])
+                    torch.cuda.synchronize(device)
+                    elapsed = time.perf_counter() - began
+                    if hook is not None:
+                        hook.remove()
+                        hook = None
+                    ids = [int(i) for i in ids]
+                    free_after, _ = torch.cuda.mem_get_info(device)
+                    if phase != "warmup" and context not in reference:
+                        reference[context] = ids
+                    expected = reference.get(context, ids)
+                    first_diff = next((i for i, (a,b) in enumerate(zip(ids, expected)) if a != b),
+                                      min(len(ids), len(expected)) if len(ids) != len(expected) else None)
+                    row.update(status="ok", generated_tokens=len(ids), wall_seconds=elapsed,
+                               wall_tokens_per_second=len(ids)/max(elapsed, 1e-9),
+                               token_ids=ids, exact_match_to_first_graph=ids==expected,
+                               first_token_difference=first_diff,
+                               gpu_total_bytes=total, gpu_free_before_bytes=free_before,
+                               gpu_free_after_bytes=free_after,
+                               torch_peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                               torch_peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
+                    if diagnostic:
+                        if context not in reference_logits:
+                            if name != "eager_reference":
+                                raise RuntimeError("Missing eager logit reference")
+                            reference_logits[context] = trace
+                        row["reference_case"] = "eager_reference"
+                        row["exact_match_to_eager_reference"] = ids == expected
+                        row.pop("exact_match_to_first_graph", None)
+                        row["logit_comparison"] = compare_logits(reference_logits[context], trace, expected, ids)
+                    elif request["suite"] == "graph_sweep":
+                        row["exact_match_to_first_measured_case"] = ids == expected
+                        row.pop("exact_match_to_first_graph", None)
+                except Exception:
+                    row.update(status="error", error=traceback.format_exc())
+                    result["status"] = "error"
+                    raise
+                finally:
+                    if hook is not None:
+                        hook.remove()
+                    logger.removeHandler(handler)
+                    row["log"] = "\n".join(handler.lines)
+                    row.update(metrics(row["log"]))
                     atomic_json(result_path, result)
-                    handler = Capture()
-                    logger.addHandler(handler)
-                    try:
-                        torch.cuda.synchronize(device)
-                        torch.cuda.reset_peak_memory_stats(device)
-                        free_before, total = torch.cuda.mem_get_info(device)
-                        began = time.perf_counter()
-                        ids = clip.generate(tokens, do_sample=False, seed=request["seed"],
-                                            max_length=request["max_new_tokens"], mtp=settings["mtp_override"])
-                        torch.cuda.synchronize(device)
-                        elapsed = time.perf_counter() - began
-                        ids = [int(i) for i in ids]
-                        free_after, _ = torch.cuda.mem_get_info(device)
-                        if context not in reference:
-                            reference[context] = ids
-                        expected = reference[context]
-                        first_diff = next((i for i, (a,b) in enumerate(zip(ids, expected)) if a != b),
-                                          min(len(ids), len(expected)) if len(ids) != len(expected) else None)
-                        row.update(status="ok", generated_tokens=len(ids), wall_seconds=elapsed,
-                                   wall_tokens_per_second=len(ids)/max(elapsed, 1e-9),
-                                   token_ids=ids, exact_match_to_first_graph=ids==expected,
-                                   first_token_difference=first_diff,
-                                   gpu_total_bytes=total, gpu_free_before_bytes=free_before,
-                                   gpu_free_after_bytes=free_after,
-                                   torch_peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
-                                   torch_peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
-                    except Exception:
-                        row.update(status="error", error=traceback.format_exc())
-                        result["status"] = "error"
-                        raise
-                    finally:
-                        logger.removeHandler(handler)
-                        row["log"] = "\n".join(handler.lines)
-                        row.update(metrics(row["log"]))
-                        atomic_json(result_path, result)
+            reference_logits.pop(context, None)
         result["status"] = "completed"
         atomic_json(result_path, result)
     except BaseException:
@@ -256,7 +354,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["allocator", "extended"], {"default": "allocator"}),
+            "suite": (["allocator", "extended", "qsa_parity", "graph_sweep"], {"default": "allocator"}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
@@ -331,6 +429,8 @@ class Qwen4Benchmark:
                 atomic_json(report_path, report)
                 timed_out = False
                 started = time.monotonic()
+                seen_mtime = None
+                seen_progress = None
                 proc = None
                 try:
                     with log_path.open("w", encoding="utf-8") as log:
@@ -340,6 +440,21 @@ class Qwen4Benchmark:
                             stdout=log, stderr=subprocess.STDOUT)
                         while proc.poll() is None:
                             mm.throw_exception_if_processing_interrupted()
+                            if result_path.exists():
+                                stamp = result_path.stat().st_mtime_ns
+                                if stamp != seen_mtime:
+                                    seen_mtime = stamp
+                                    current = json.loads(result_path.read_text(encoding="utf-8"))
+                                    entry["result"] = current
+                                    runs = current.get("runs", [])
+                                    complete = sum(r["status"] in ("ok", "error") for r in runs)
+                                    planned = current.get("planned_runs")
+                                    state = (complete, planned, current.get("status"))
+                                    if state != seen_progress:
+                                        seen_progress = state
+                                        LOG.info("Qwen4 benchmark allocator=%s completed=%d/%s stage=%s",
+                                                 backend, complete, planned or "?", state[2])
+                                    atomic_json(report_path, report)
                             if time.monotonic() - started > timeout_minutes_per_allocator * 60:
                                 timed_out = True
                                 break
