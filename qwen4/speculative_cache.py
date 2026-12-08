@@ -58,14 +58,16 @@ class SpeculativePairCache:
                 if not torch.is_tensor(state) or not torch.is_tensor(layer.cumulative_length_linear):
                     raise RuntimeError("Speculative linear state not initialized")
                 conv={}
-                for j,initialized in enumerate(layer.is_conv_states_initialized):
-                    if initialized:
+                for j in range(layer.number_of_states):
+                    if layer.is_conv_states_initialized[j]:
                         value=self.cache.get_conv_state(i,state_idx=j)
                         if not torch.is_tensor(value) or value.shape[-1]!=layer.conv_kernel_size[j]:
                             raise RuntimeError("Speculative convolution state not fixed-size")
                         conv[j]=torch.empty_like(value)
                 if 0 not in conv:
                     raise RuntimeError("Missing speculative convolution state")
+                if any(layer.is_recurrent_states_initialized[j] for j in range(1,layer.number_of_states)):
+                    raise RuntimeError("Unsupported additional speculative recurrent state")
                 self.linear.append((layer,state,torch.empty_like(state),conv))
             elif kind=="indexed_attention":
                 if getattr(layer,"_qwen4_static_qsa",False):
@@ -81,7 +83,10 @@ class SpeculativePairCache:
         try:
             for layer,state,mid,conv in self.linear:
                 self.patch(layer,"_qwen4_pair_recurrent",mid)
-                self.patch(layer,"_qwen4_pair_buffers",(mid,*conv.values()))
+                # Include extra convolution states in the graph parity check.
+                # State zero and its counter are already checked by the compiler.
+                self.patch(layer,"_qwen4_pair_buffers",(mid,*conv.values(),
+                           *(layer.conv_states[j] for j in conv if j!=0)))
                 original=layer.update_conv_state
                 def update(mod,values,state_idx=0,conv_kernel_size=None,_original=original,_conv=conv,**kwargs):
                     if values.shape[-1]!=2 or state_idx not in _conv:

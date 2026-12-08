@@ -61,6 +61,17 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(cold[:3],warm[:3])
             self.assertEqual((cold[3],warm[3]),("cold","measured"))
 
+    def test_speculative_graph_metrics(self):
+        log=("Qwen4 MTP graph admitted: variant=full static_target=True draft_graph=True\n"
+             "Qwen4 compiler complete: mode=graph steps=30 "
+             "{\'mixed_group\': {\'replays\': 20, \'verified\': 3}, \'mtp_draft\': {\'replays\': 15, \'verified\': 1}} skipped={}\n"
+             "Qwen4 fixed speculative cache complete: pairs=12 rejected=2")
+        result=metrics(log)
+        self.assertEqual(result["mtp_graph_replays"],20)
+        self.assertEqual(result["mtp_draft_replays"],15)
+        self.assertEqual(result["mtp_target_qsa_replays"],20)
+        self.assertEqual(result["mtp_fixed_transactions"],{"pairs":12,"rejected":2})
+
     def test_mtp_metrics(self):
         log=("Qwen4 MTP complete: 128 tokens in 16.000s (8.00 tokens/s), accepted=40/50\n"
              "Qwen4 MTP phase target_pair: calls=50 gpu_ms=3200.000 host_ms=200.000")

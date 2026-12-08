@@ -312,7 +312,7 @@ class DecodeCompiler:
                  self.mode,self.group_size,list(self.groups.values()))
         return self
 
-    def prepare_qsa(self,cache,capacity):
+    def prepare_qsa(self,cache,capacity,precision=None):
         if (not self.enabled or self.mode!="graph"
                 or not getattr(self.runtime,"decode_qsa_graph",False)
                 or self.runtime.qsa_attention!="sdpa"):
@@ -322,7 +322,7 @@ class DecodeCompiler:
             return
         from .static_qsa import promote_qsa_cache
         promoted=bool(promote_qsa_cache(cache,self.runtime.config,capacity))
-        mode=getattr(self.runtime,"decode_qsa_precision","legacy")
+        mode=precision if precision is not None else getattr(self.runtime,"decode_qsa_precision","legacy")
         self.qsa_enabled=promoted and mode!="static_uncompiled"
         if promoted and mode=="static_uncompiled":
             # Keep upstream static cache and attention, but no QSA graph or

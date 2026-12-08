@@ -322,6 +322,12 @@ def metrics(log):
             result["mtp_graph_segments"]=stats
             result["mtp_graph_replays"]=sum(v.get("replays",0) for k,v in stats.items() if k!="mtp_draft")
             result["mtp_draft_replays"]=stats.get("mtp_draft",{}).get("replays",0)
+            result["mtp_target_verified_segments"]=sum(v.get("verified",0) for k,v in stats.items() if k!="mtp_draft")
+            result["mtp_target_qsa_replays"]=sum(stats.get(k,{}).get("replays",0) for k in ("qsa","mixed_group"))
+            result["mtp_draft_verified_segments"]=stats.get("mtp_draft",{}).get("verified",0)
+    transactions=re.findall(r"Qwen4 fixed speculative cache complete: pairs=(\d+) rejected=(\d+)",log)
+    if transactions:
+        result["mtp_fixed_transactions"]=dict(pairs=int(transactions[-1][0]),rejected=int(transactions[-1][1]))
     result["compiler_messages"] = [line for line in log.splitlines()
                                   if "compiler complete:" in line or "graph breaks:" in line
                                   or "kernel autotuning:" in line]
@@ -364,6 +370,10 @@ def summarize(workers):
             item["graph_replay_runs"]=sum(r.get("mtp_graph_replays",0)>0 for r in rows)
             item["mtp_graph_replays"]=[r.get("mtp_graph_replays",0) for r in rows]
             item["mtp_draft_replays"]=[r.get("mtp_draft_replays",0) for r in rows]
+            item["mtp_target_qsa_replays"]=[r.get("mtp_target_qsa_replays",0) for r in rows]
+            item["mtp_target_verified_segments"]=[r.get("mtp_target_verified_segments",0) for r in rows]
+            item["mtp_draft_verified_segments"]=[r.get("mtp_draft_verified_segments",0) for r in rows]
+            item["mtp_fixed_transactions"]=[r.get("mtp_fixed_transactions") for r in rows]
         baseline=groups.get((suite,backend,context,"graph",cache_condition))
         eager=groups.get((suite,backend,context,"eager_reference",cache_condition))
         if eager:

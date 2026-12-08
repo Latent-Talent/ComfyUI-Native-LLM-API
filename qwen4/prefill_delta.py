@@ -96,7 +96,7 @@ def pair_recurrence(module,fast,ref,q,k,v,g,beta,state,stats):
         return torch.cat(outputs,dim=1),states
     def reference():
         return run(ref.torch_chunk_gated_delta_rule,ref.torch_recurrent_gated_delta_rule)
-    if key in failed:
+    if key in failed or (q.is_cuda and torch.cuda.is_current_stream_capturing() and key not in checked):
         stats["pair_reference"]+=1
         return reference()
     expected=None

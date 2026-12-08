@@ -329,7 +329,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     else:
                         compiler=graph_stack.enter_context(candidate)
                         if graph_variant!="recurrent":
-                            compiler.prepare_qsa(cache,capacity)
+                            compiler.prepare_qsa(cache,capacity,precision="static_upstream" if graph_variant=="static" else "legacy")
                         transaction=graph_stack.enter_context(SpeculativePairCache(cache,runtime.config))
                         if graph_variant=="full" and promote_qsa_cache(draft_cache,draft.config,capacity):
                             originals,_=install_static_attention(draft.layers,mode="legacy")
