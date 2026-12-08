@@ -191,6 +191,29 @@ def summarize(workers):
     return summary
 
 
+def summarize_parity(workers):
+    rows = []
+    for entry in workers:
+        for row in entry.get("result", {}).get("runs", []):
+            if row.get("phase") != "diagnostic" or row.get("status") != "ok":
+                continue
+            comparison = row.get("logit_comparison", {})
+            difference = comparison.get("first_argmax_difference")
+            steps = comparison.get("steps", [])
+            rows.append(dict(allocator=entry["allocator"], context=row["context"],
+                             case=row["case"], repeat=row["repeat"],
+                             generated_tokens=row["generated_tokens"],
+                             reference_case=row["reference_case"],
+                             exact_match=row["exact_match_to_eager_reference"],
+                             first_token_difference=row["first_token_difference"],
+                             logit_status=comparison.get("status"),
+                             common_prefix_steps=comparison.get("common_prefix_steps"),
+                             max_abs_logit_difference=comparison.get("max_abs"),
+                             first_argmax_difference=difference,
+                             divergence=next((x for x in steps if x["step"]==difference),None)))
+    return rows
+
+
 class Capture(logging.Handler):
     def __init__(self):
         super().__init__(logging.INFO)
@@ -478,6 +501,8 @@ class Qwen4Benchmark:
                             f.seek(max(0, log_path.stat().st_size - 65536))
                             entry["log_tail"] = f.read().decode("utf-8", errors="replace")
                     report["summary"] = summarize(report["workers"])
+                    if suite == "qsa_parity":
+                        report["parity_summary"] = summarize_parity(report["workers"])
                     atomic_json(report_path, report)
                 LOG.info("Qwen4 benchmark allocator=%s status=%s", backend, entry["status"])
                 progress.update_absolute(index + 1)
