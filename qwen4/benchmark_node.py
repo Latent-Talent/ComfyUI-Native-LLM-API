@@ -141,6 +141,19 @@ def compare_logits(reference, candidate, expected_ids, actual_ids, teacher_force
             "steps": steps}
 
 
+def reference_sampling_ids(ids, trace, limit, stop_ids):
+    """Preserve the same cache capacity and terminal EOS in forced runs."""
+    ids=list(ids)
+    if len(ids)<limit:
+        if len(trace)!=len(ids)+1:
+            raise RuntimeError("Missing reference EOS logit for teacher forcing")
+        eos=int(trace[-1].argmax())
+        if eos not in stop_ids:
+            raise RuntimeError("Reference ended without a known stop token")
+        ids.append(eos)
+    return ids
+
+
 def clear_decoded_rows(runtime):
     """Cold decoded row-cache only: leave native RAM/VRAM weights resident."""
     from qwen4.memory import ShardedCPUEmbedding
@@ -399,8 +412,8 @@ def worker(request_path, result_path):
                         # Actual predicted IDs are read from the saved logits.
                         from unittest.mock import patch
                         from qwen4.decode_sampling import DecodeSampler
-                        forced_ids=iter(reference[context])
-                        limit=min(limit,len(reference[context]))
+                        forced_ids=iter(reference_sampling_ids(reference[context],reference_logits[context],
+                                                               limit,clip.cond_stage_model.stop_ids))
                         def force_next(_sampler,_logits):
                             return next(forced_ids)
                         sample_context=patch.object(DecodeSampler,"sample",force_next)
@@ -441,9 +454,10 @@ def worker(request_path, result_path):
                             predicted=[int(t.argmax()) for t in trace]
                             row["predicted_token_ids"]=predicted
                             row["forced_reference_prefix"]=True
-                            row["exact_match_to_eager_reference"]=predicted==expected
-                            row["first_token_difference"]=next((i for i,(a,b) in enumerate(zip(expected,predicted)) if a!=b),
-                                  min(len(expected),len(predicted)) if len(expected)!=len(predicted) else None)
+                            expected_predictions=[int(t.argmax()) for t in reference_logits[context]]
+                            row["exact_match_to_eager_reference"]=predicted==expected_predictions
+                            row["first_token_difference"]=next((i for i,(a,b) in enumerate(zip(expected_predictions,predicted)) if a!=b),
+                                  min(len(expected_predictions),len(predicted)) if len(expected_predictions)!=len(predicted) else None)
                     elif request["suite"] in PERFORMANCE_SUITES:
                         row["exact_match_to_first_measured_case"] = ids == expected
                         row.pop("exact_match_to_first_graph", None)

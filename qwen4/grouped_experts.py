@@ -969,7 +969,8 @@ def _try_fused_down(down, middle, ids, scores, dtype):
     k, n = geometry[:2]
     key = (str(middle.device), k, n, ids.shape[-1], str(dtype),
            str(scores.dtype), str(geometry[5].dtype), bank.num_experts,tuning_policy())
-    decision = getattr(down, "_qwen4_fused_down_decision", None)
+    decision_attr="_qwen4_fused_down_decision"+("_robust" if tuning_policy()=="robust" else "")
+    decision = getattr(down, decision_attr, None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error
     if decision is not None and decision[0] == key:
@@ -980,7 +981,7 @@ def _try_fused_down(down, middle, ids, scores, dtype):
         except Exception as exc:
             if fatal_cuda_error(exc) or capture:
                 raise
-            down._qwen4_fused_down_decision = (key, None)
+            setattr(down,decision_attr,(key, None))
             LOG.warning("Qwen4 fused down unavailable; using separate projection/reduction: %s", exc)
             return None
     if capture:
@@ -990,7 +991,7 @@ def _try_fused_down(down, middle, ids, scores, dtype):
     reference = _project_reduce(down, middle, ids, scores, dtype, None)
     tile = _FUSED_DOWN_TILES.get(key)
     if key in _FUSED_DOWN_TILES and tile is None:
-        down._qwen4_fused_down_decision = (key, None)
+        setattr(down,decision_attr,(key, None))
         return reference
     try:
         if tile is None:
@@ -1009,12 +1010,12 @@ def _try_fused_down(down, middle, ids, scores, dtype):
             # Every individual bank must independently pass exact parity.
             actual = _down_reduce_launch(down, middle, ids, scores, tile)
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-        down._qwen4_fused_down_decision = (key, tile)
+        setattr(down,decision_attr,(key, tile))
         return reference
     except Exception as exc:
         if fatal_cuda_error(exc):
             raise
-        down._qwen4_fused_down_decision = (key, None)
+        setattr(down,decision_attr,(key, None))
         LOG.warning("Qwen4 fused down validation failed; retaining baseline: %s", exc)
         return reference
 
@@ -1078,7 +1079,8 @@ def _try_fused_gate(gate, x, ids, activation):
         return None
     key = (str(x.device),geometry[0],geometry[1],ids.shape[-1],
            str(x.dtype),str(geometry[5].dtype),bank.num_experts,tuning_policy())
-    decision = getattr(gate,"_qwen4_fused_gate_decision",None)
+    decision_attr="_qwen4_fused_gate_decision"+("_robust" if tuning_policy()=="robust" else "")
+    decision = getattr(gate,decision_attr,None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error
     if decision is not None and decision[0] == key:
@@ -1091,7 +1093,7 @@ def _try_fused_gate(gate, x, ids, activation):
             except Exception as exc:
                 if fatal_cuda_error(exc) or capture:
                     raise
-                gate._qwen4_fused_gate_decision=(key,None,0)
+                setattr(gate,decision_attr,(key,None,0))
                 LOG.warning("Qwen4 fused gate unavailable; using native projection: %s",exc)
                 return None
         if capture:
@@ -1100,18 +1102,18 @@ def _try_fused_gate(gate, x, ids, activation):
         try:
             torch.testing.assert_close(_gate_swiglu_launch(gate,x,ids,tile),
                                        reference,rtol=0,atol=0)
-            gate._qwen4_fused_gate_decision=(key,tile,checks+1)
+            setattr(gate,decision_attr,(key,tile,checks+1))
         except Exception as exc:
             if fatal_cuda_error(exc):
                 raise
-            gate._qwen4_fused_gate_decision=(key,None,0)
+            setattr(gate,decision_attr,(key,None,0))
             LOG.warning("Qwen4 fused gate second-token parity failed: %s",exc)
         return reference
     if capture:
         return None
     reference = _gate_swiglu_reference(gate,x,ids,activation)
     if key in _FUSED_GATE_TILES and _FUSED_GATE_TILES[key] is None:
-        gate._qwen4_fused_gate_decision=(key,None,0)
+        setattr(gate,decision_attr,(key,None,0))
         return reference
     tile = _FUSED_GATE_TILES.get(key)
     try:
@@ -1130,11 +1132,11 @@ def _try_fused_gate(gate, x, ids, activation):
         if tile is not None:
             torch.testing.assert_close(_gate_swiglu_launch(gate,x,ids,tile),
                                        reference,rtol=0,atol=0)
-        gate._qwen4_fused_gate_decision=(key,tile,1 if tile is not None else 0)
+        setattr(gate,decision_attr,(key,tile,1 if tile is not None else 0))
     except Exception as exc:
         if fatal_cuda_error(exc):
             raise
-        gate._qwen4_fused_gate_decision=(key,None,0)
+        setattr(gate,decision_attr,(key,None,0))
         LOG.warning("Qwen4 fused gate validation failed: %s",exc)
     return reference
 

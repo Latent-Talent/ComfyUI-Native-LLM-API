@@ -145,6 +145,8 @@ class PackedBank(nn.Module):
 
 
 def report_experts(model):
+    from .optimization_policy import tuning_policy
+    suffix="_robust" if tuning_policy()=="robust" else ""
     counts = Counter()
     for module in model.modules():
         if isinstance(module, RoutedExperts):
@@ -168,10 +170,10 @@ def report_experts(model):
                     banks["scale_lut"] += 1
             if getattr(module, "_qwen4_reduce_checked", False):
                 banks["fused_reduce"] += 1
-            decision = getattr(module, "_qwen4_fused_down_decision", None)
+            decision = getattr(module, "_qwen4_fused_down_decision"+suffix, None)
             if decision is not None and decision[1] is not None:
                 banks["fused_w3a8_down"] += 1
-            gate = getattr(module, "_qwen4_fused_gate_decision", None)
+            gate = getattr(module, "_qwen4_fused_gate_decision"+suffix, None)
             if gate is not None and gate[1] is not None and gate[2]>=2:
                 banks["fused_w3a8_gate"] += 1
             if getattr(module, "_qwen4_reduce_failed", False):
@@ -1056,8 +1058,10 @@ class Qwen4TextEncoder(nn.Module):
                     ple_decode_reads += stats["backing_reads"]
             finished = clock()
             timing.report()
+            from .optimization_policy import tuning_policy
             shared_groups = sum(
-                sum(v is True for v in getattr(mod,"_qwen4_shared_decode_checks",{}).values())
+                sum(v is True and key[-1]==tuning_policy()
+                    for key,v in getattr(mod,"_qwen4_shared_decode_checks",{}).items())
                 for mod in self.transformer.modules())
             LOG.info("Qwen4 shared decode INT8: verified_groups=%d",shared_groups)
             report_experts(self)

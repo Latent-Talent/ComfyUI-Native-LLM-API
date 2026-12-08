@@ -1,6 +1,6 @@
 """CPU-only checks for the benchmark report and test matrix."""
 import unittest
-from qwen4.benchmark_node import cases, metrics, summarize, schedule, compare_logits, BASE
+from qwen4.benchmark_node import cases, metrics, summarize, schedule, compare_logits, reference_sampling_ids, BASE
 from qwen4.loader_settings import validate_settings
 
 
@@ -36,6 +36,14 @@ class BenchmarkTests(unittest.TestCase):
         for cold,warm in zip(rows[7::2],rows[8::2]):
             self.assertEqual(cold[:3],warm[:3])
             self.assertEqual((cold[3],warm[3]),("cold","measured"))
+
+    def test_teacher_forcing_preserves_eos(self):
+        import torch
+        trace=[torch.tensor([2.,1.]),torch.tensor([1.,2.])]
+        self.assertEqual(reference_sampling_ids([0],trace,128,{1}),[0,1])
+        self.assertEqual(reference_sampling_ids([0],trace[:1],1,{1}),[0])
+        with self.assertRaises(RuntimeError):
+            reference_sampling_ids([0],trace,128,{2})
 
     def test_teacher_forced_logits(self):
         import torch
