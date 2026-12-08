@@ -23,6 +23,20 @@ except ImportError:
     triton = None
 
 _PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
+_PAIR_GEMM = ContextVar("qwen4_mtp_pair_gemm",default=False)
+
+
+def use_grouped_gemm(rows):
+    return rows>8 or (rows==2 and _PAIR_GEMM.get())
+
+
+@contextmanager
+def mtp_pair_gemm(enabled):
+    token=_PAIR_GEMM.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _PAIR_GEMM.reset(token)
 _GEMM_TILES = {}
 _BASE_TILE = (32,64)
 _TILE_CANDIDATES = ((32,64),(64,64),(64,128),(128,64),(32,128))
@@ -1143,7 +1157,7 @@ def _try_fused_gate(gate, x, ids, activation):
 
 def grouped_decode(gate, down, x, ids, scores, activation):
     # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
-    plan = make_plan(ids, len(gate.route)) if x.shape[0] > 8 else None
+    plan = make_plan(ids, len(gate.route)) if use_grouped_gemm(x.shape[0]) else None
     middle = _try_fused_gate(gate,x,ids,activation) if x.shape[0] == 1 else None
     if middle is None:
         middle = _gate_swiglu_reference(gate,x,ids,activation,plan)

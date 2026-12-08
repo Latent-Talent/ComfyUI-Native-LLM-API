@@ -318,7 +318,8 @@ class RoutedExperts(nn.Module):
         return result
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
-        kind = "gemv" if hidden_states.shape[0] <= 8 else "gemm"
+        from .grouped_experts import use_grouped_gemm
+        kind = "gemm" if use_grouped_gemm(hidden_states.shape[0]) else "gemv"
         # Small page layouts would otherwise fault every page during decode,
         # even when only a few routed experts are needed.
         page_ok = kind == "gemm" or max(len(self.gate_up_proj.banks), len(self.down_proj.banks)) <= 4
@@ -827,8 +828,13 @@ class Qwen4TextEncoder(nn.Module):
                 LOG.info("Qwen4 MTP: disabled for single-token decode profiling")
             elif max_length < 2 or self.mtp_source is None:
                 LOG.info("Qwen4 MTP: head unavailable or request too short; ordinary decoding")
-            elif mode not in ("auto", "2"):
-                LOG.info("Qwen4 MTP: mode %s is not yet supported; use auto or 2", mode)
+            elif mode=="auto" and self.decode_engine=="graph":
+                # Existing auto calibration measures eager, not compiled decode.
+                # Until graph-aware speculation beats that baseline, do not
+                # silently replace a faster ordinary graph with eager MTP.
+                LOG.info("Qwen4 MTP auto: retaining ordinary graph decode; speculative graph speedup not validated")
+            elif mode not in ("auto", "2", "2_fla", "2_gemm", "2_fla_gemm"):
+                LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
                 from .mtp import run_mtp
                 with ExitStack() as auxiliary:
@@ -856,7 +862,9 @@ class Qwen4TextEncoder(nn.Module):
                                                 top_p, min_p, repetition_penalty, presence_penalty)
                         generated = run_mtp(self, draft, history, max_length, device, sample,
                                             report_generated_tokens, mm.throw_exception_if_processing_interrupted,
-                                            adaptive=mode == "auto")
+                                            adaptive=mode == "auto",
+                                            pair_fla=mode in ("2_fla","2_fla_gemm"),
+                                            pair_gemm=mode in ("2_gemm","2_fla_gemm"))
                         if state is not None:
                             state.metadata["qwen4_checkpoint"] = self.identity
                             state.metadata["qwen4_ids"] = history + generated

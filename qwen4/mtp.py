@@ -187,7 +187,8 @@ class MTPPhaseTiming:
 
 
 @torch.no_grad()
-def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt, adaptive=False):
+def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt, adaptive=False,
+            pair_fla=False,pair_gemm=False):
     """One-token deterministic proposal; target sampling remains authoritative.
 
     At the start of each iteration the target has processed every emitted
@@ -200,6 +201,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     from .runtime import CPUEmbedding
     from .prefill_delta import prefill_delta_context
     from .prefill_quant import shared_quant_context
+    from .grouped_experts import mtp_pair_gemm
+    LOG.info("Qwen4 MTP pair options: fla=%s gemm=%s",pair_fla,pair_gemm)
     capacity = len(history) + max_length
     with runtime.cache_context(runtime.config, capacity, device, runtime.transformer.layers) as cache, \
          runtime.cache_context(draft.config, capacity, device, draft.layers) as draft_cache:
@@ -240,7 +243,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             target_prefix.extend(values)
             return out
         def target(values):
-            return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
+            with mtp_pair_gemm(pair_gemm and timing.active and len(values)==2):
+                return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False):
             return timing.call("draft_proposal" if readout else "draft_advance",
                                lambda: draft(wide,embeddings(values),draft_cache,readout=readout))
@@ -293,7 +297,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             disabled = False
             # FLA's own guards decline rollback-recording pair forwards.
             # Non-speculative warmup/fallback retains the optimized recurrent path.
-            with prefill_delta_context(model,runtime.decode_deltanet,device,recurrent_step=True):
+            with prefill_delta_context(model,runtime.decode_deltanet,device,recurrent_step=True,
+                                       recording_pair=pair_fla):
                 while len(generated) < max_length:
                     interrupt()
                     if pending in runtime.stop_ids:

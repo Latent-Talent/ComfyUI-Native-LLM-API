@@ -32,8 +32,8 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
 
 
 PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation","qsa_cache_validation")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling")
-AUTO_SUITES=("qsa_cache_validation","mtp_baseline","context_scaling")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization")
+AUTO_SUITES=("mtp_pair_optimization",)
 COLD_SUITES=("decode_optimization","projection_ablation")
 
 
@@ -46,9 +46,7 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     if suite=="auto":
         return [dict(suite=name,allocator="cudaMallocAsync",max_new_tokens=tokens,
                      repeats=count,timeout_minutes=60)
-                for name,tokens,count in (("qsa_cache_validation",128,1),
-                                          ("mtp_baseline",128,1),
-                                          ("context_scaling",128,1))]
+                for name,tokens,count in (("mtp_pair_optimization",256,2),)]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
@@ -68,6 +66,15 @@ def cases(suite):
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
                 ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
                 ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite=="mtp_pair_optimization":
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
+        return [("graph",fast),
+                ("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**fast)),
+                ("mtp_legacy",dict(mtp_override="2",**fast)),
+                ("mtp_pair_fla",dict(mtp_override="2_fla",**fast)),
+                ("mtp_pair_gemm",dict(mtp_override="2_gemm",**fast)),
+                ("mtp_pair_combined",dict(mtp_override="2_fla_gemm",**fast)),
+                ("mtp_auto",dict(mtp_override="auto",**fast))]
     if suite=="mtp_baseline":
         fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
         return [("graph",fast),
@@ -294,6 +301,10 @@ def metrics(log):
     if shared:
         result["shared_decode_verified_groups"]=int(shared[-1])
     result["static_qsa_promoted"]=bool(re.search(r"Qwen4 static QSA: \d+ indexed layers",log))
+    pair_stats=re.findall(r"Qwen4 decode DeltaNet: (\{[^\n]+\})",log)
+    if pair_stats:
+        import ast
+        result["decode_delta_counts"]=ast.literal_eval(pair_stats[-1])
     result["compiler_messages"] = [line for line in log.splitlines()
                                   if "compiler complete:" in line or "graph breaks:" in line
                                   or "kernel autotuning:" in line]
@@ -330,10 +341,15 @@ def summarize(workers):
                 item["median_" + metric] = median(values)
         if (suite,context) in references:
             item["matches_native_graph"] = [r["token_ids"] == references[suite,context] for r in rows]
-        if suite=="mtp_baseline":
+        if suite in ("mtp_baseline","mtp_pair_optimization"):
             item["mtp_active_runs"]=sum(bool(r.get("mtp_active")) for r in rows)
             item["instrumented"]=case=="mtp_profile"
         baseline=groups.get((suite,backend,context,"graph",cache_condition))
+        eager=groups.get((suite,backend,context,"eager_reference",cache_condition))
+        if eager:
+            item["matches_eager_reference"]=[r["token_ids"]==eager[0]["token_ids"] for r in rows]
+            item["first_difference_to_eager"]=[next((i for i,(a,b) in enumerate(zip(r["token_ids"],eager[0]["token_ids"])) if a!=b),
+                min(len(r["token_ids"]),len(eager[0]["token_ids"])) if len(r["token_ids"])!=len(eager[0]["token_ids"]) else None) for r in rows]
         if baseline:
             item["matches_same_allocator_graph"]=[r["token_ids"]==baseline[0]["token_ids"] for r in rows]
             for metric in ("steady_tokens_per_second","decode_tokens_per_second","wall_tokens_per_second","prefill_tokens_per_second"):
@@ -478,7 +494,7 @@ def worker(request_path, result_path):
                         from qwen4.cache_validation import CacheProbe
                         cache_probe=CacheProbe(clip.cond_stage_model.transformer,len(prompt_ids),cache_reference,name=="eager_reference")
                         cache_probe.install()
-                    os.environ["QWEN4_MTP_PHASE_TIMING"]="1" if name=="mtp_profile" else "0"
+                    os.environ["QWEN4_MTP_PHASE_TIMING"]="1" if name=="mtp_profile" or (request["suite"]=="mtp_pair_optimization" and phase=="warmup" and settings["mtp_override"] in ("2","2_fla","2_gemm","2_fla_gemm")) else "0"
                     if phase=="cold":
                         row["cleared_row_tables"]=clear_decoded_rows(clip.cond_stage_model)
                     if diagnostic:
@@ -579,7 +595,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling"], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization"], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
