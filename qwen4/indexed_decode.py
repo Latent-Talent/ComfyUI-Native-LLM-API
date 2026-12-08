@@ -212,11 +212,14 @@ def install_static_attention(layers, mode="legacy", pair_mode=False):
             # upstream. A fallback must reuse these states, not append again.
             shape=hidden_states.shape[:-1]
             hs=(*shape,-1,self.head_dim)
-            q,gate=self.q_proj(hidden_states).view(*shape,-1,self.head_dim*2).chunk(2,dim=-1)
+            from .decode_quant import shared_pair_projections
+            qp,kp,vp=shared_pair_projections(self,"qsa_pair",hidden_states,
+                                            (self.q_proj,self.k_proj,self.v_proj))
+            q,gate=qp.view(*shape,-1,self.head_dim*2).chunk(2,dim=-1)
             gate=gate.reshape(*shape,-1)
             q=self.q_norm(q.view(hs)).transpose(1,2)
-            k=self.k_norm(self.k_proj(hidden_states).view(hs)).transpose(1,2)
-            v=self.v_proj(hidden_states).view(hs).transpose(1,2)
+            k=self.k_norm(kp.view(hs)).transpose(1,2)
+            v=vp.view(hs).transpose(1,2)
             q,k=apply_rotary_pos_emb(q,k,*position_embeddings)
             k,v=cache.update(k,v,self.layer_idx,kwargs=kwargs)
             indices=self.indexer(hidden_states=hidden_states,position_embeddings=position_embeddings,

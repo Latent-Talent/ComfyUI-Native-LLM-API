@@ -8,6 +8,8 @@ activation references. Ordinary forwards remain the exact-parity fallback.
 """
 import logging
 import os
+from contextvars import ContextVar
+from contextlib import contextmanager
 import torch
 from .prefill_quant import supported_linear, canonical_weight
 from .kernel_errors import fatal_cuda_error
@@ -21,6 +23,21 @@ except ImportError:
 
 _DENSE_TIMINGS={}
 _QUANT_TIMINGS={}
+_PAIR_DENSE=ContextVar("qwen4_pair_dense",default=False)
+
+
+@contextmanager
+def pair_dense_mode(enabled):
+    token=_PAIR_DENSE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _PAIR_DENSE.reset(token)
+
+
+def pair_dense_enabled():
+    return _PAIR_DENSE.get()
+
 
 if triton is not None:
     @triton.jit
@@ -42,6 +59,109 @@ if triton is not None:
         ws=tl.load(WS+rows,rows<N,0.).to(tl.float32)
         xs=tl.load(XS).to(tl.float32)
         tl.store(Y+rows,total*xs*ws,rows<N)
+
+    @triton.jit
+    def _dense_pair_dp4a(X,W,XS,WS,Y,K4:tl.constexpr,N:tl.constexpr,
+                         BN:tl.constexpr,BK:tl.constexpr):
+        rows=tl.program_id(0)*BN+tl.arange(0,BN)
+        cols=tl.arange(0,BK)
+        a0=tl.full((BN,BK),0,tl.int32)
+        a1=tl.full((BN,BK),0,tl.int32)
+        for step in range(tl.cdiv(K4,BK)):
+            c=step*BK+cols
+            w=tl.load(W+rows[:,None]*K4+c[None,:],(rows[:,None]<N)&(c[None,:]<K4),0)
+            x0=tl.load(X+c,c<K4,0)
+            x1=tl.load(X+K4+c,c<K4,0)
+            a0=tl.inline_asm_elementwise("dp4a.s32.s32 $0, $1, $2, $3;",
+                constraints="=r,r,r,r",args=[w,x0[None,:],a0],dtype=tl.int32,is_pure=True,pack=1)
+            a1=tl.inline_asm_elementwise("dp4a.s32.s32 $0, $1, $2, $3;",
+                constraints="=r,r,r,r",args=[w,x1[None,:],a1],dtype=tl.int32,is_pure=True,pack=1)
+        ws=tl.load(WS+rows,rows<N,0.).to(tl.float32)
+        for t in tl.static_range(2):
+            total=tl.sum(a0 if t==0 else a1,1).to(tl.float32)
+            xs=tl.load(XS+t).to(tl.float32)
+            tl.store(Y+t*N+rows,total*xs*ws,rows<N)
+
+
+def dense_pair_dp4a(q,w,xscale,scale,dtype,tile=(8,64)):
+    if (triton is None or q.ndim!=2 or q.shape[0]!=2 or w.ndim!=2
+            or q.shape[1]!=w.shape[1] or w.shape[1]%4
+            or q.dtype!=torch.int8 or w.dtype!=torch.int8
+            or not q.is_contiguous() or not w.is_contiguous()
+            or xscale.numel()!=2 or not xscale.is_contiguous()
+            or scale.numel()!=w.shape[0] or not scale.is_contiguous()):
+        raise ValueError("Incompatible packed pair INT8 geometry")
+    n,k=w.shape
+    bn,bk=tile
+    out=torch.empty((2,n),device=q.device,dtype=dtype)
+    _dense_pair_dp4a[(triton.cdiv(n,bn),)](
+        q.view(torch.int32),w.view(torch.int32),xscale,scale,out,
+        K4=k//4,N=n,BN=bn,BK=bk,num_warps=4,enable_fp_fusion=False)
+    return out
+
+
+def shared_pair_projections(owner,name,x,modules):
+    """Quantize two rows once; load each dense INT8 weight tile once.
+    
+    Exact native output comparison on two distinct warmup pairs. No
+    graph-crossing derived weights, and no approximation of the quantizer.
+    """
+    def reference():
+        return tuple(mod(x) for mod in modules)
+    if (not pair_dense_enabled() or triton is None or not x.is_cuda
+            or x.ndim!=3 or x.shape[:2]!=(1,2)
+            or x.dtype not in (torch.float16,torch.bfloat16) or x.shape[-1]%256):
+        return reference()
+    key=(name,str(x.device),str(x.dtype),tuple(x.shape))
+    checks=getattr(owner,"_qwen4_pair_dense_checks",None)
+    if checks is None:
+        checks=owner._qwen4_pair_dense_checks={}
+    count=checks.get(key,0)
+    capturing=torch.cuda.is_current_stream_capturing()
+    if count<0 or (capturing and count<2):
+        return reference()
+    try:
+        import comfy.ops as ops
+        import comfy_kitchen.backends.cuda as b
+        from .grouped_experts import quantize_decode_activation
+        eligible=tuple(eligible_linear(m) and m.in_features==x.shape[-1] for m in modules)
+        if sum(eligible)<2:
+            checks[key]=-1
+            return reference()
+        q,xscale=quantize_decode_activation(x.reshape(2,-1).contiguous())
+        actual=[]
+        for mod,enabled in zip(modules,eligible):
+            if not enabled:
+                actual.append(mod(x))
+                continue
+            ops.run_every_op()
+            with ops.CastBiasWeightContext(mod,input=None,dtype=mod.weight.dtype,
+                    device=x.device,bias_dtype=x.dtype,offloadable=True,
+                    compute_dtype=x.dtype,want_requant=True) as (weight,bias):
+                canonical=canonical_weight(weight,mod.in_features,mod.out_features)
+                if canonical is None or bias is not None:
+                    raise ValueError("Native resident pair INT8 layout changed")
+                w,scale=canonical
+                scale=b._int8_weight_scale_arg(scale,x.device).reshape(-1)
+                y=dense_pair_dp4a(q,w,xscale,scale,x.dtype)
+                actual.append(y.reshape(*x.shape[:-1],mod.out_features))
+        actual=tuple(actual)
+        if count>=2:
+            owner._qwen4_pair_dense_dispatches=getattr(owner,"_qwen4_pair_dense_dispatches",0)+1
+            return actual
+        expected=reference()
+        for a,e in zip(actual,expected):
+            torch.testing.assert_close(a,e,rtol=0,atol=0)
+        checks[key]=count+1
+        if count+1==2:
+            LOG.info("Qwen4 shared pair dense verified: %s projections=%d",name,sum(eligible))
+        return expected
+    except Exception as exc:
+        if fatal_cuda_error(exc) or capturing:
+            raise
+        checks[key]=-1
+        LOG.info("Qwen4 shared pair dense rejected: %s: %s",name,str(exc).splitlines()[0])
+        return reference()
 
 
 def dense_dp4a(q,w,xscale,scale,dtype,tile):

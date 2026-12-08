@@ -25,6 +25,21 @@ except ImportError:
 _PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
 _PAIR_GEMM = ContextVar("qwen4_mtp_pair_gemm",default=False)
 _PAIR_FUSED = ContextVar("qwen4_mtp_pair_fused",default=False)
+_PAIR_REUSE = ContextVar("qwen4_mtp_pair_reuse",default=False)
+
+
+@contextmanager
+def mtp_pair_reuse(enabled):
+    token=_PAIR_REUSE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _PAIR_REUSE.reset(token)
+
+
+def reuse_pair_gate(ids):
+    return ids.shape[0]==2 and _PAIR_REUSE.get()
+
 
 
 @contextmanager
@@ -488,6 +503,78 @@ if triton is not None:
         # Match PyTorch SiLU's output cast before the subsequent multiplication.
         silu = (g / (1. + libdevice.exp(-g))).to(OUT.dtype.element_ty).to(tl.float32)
         tl.store(OUT + a * H + rows, silu * u, rows < H)
+
+    @triton.jit
+    def _w3a8_gate_swiglu_reuse(X4, XS, W, SR, SC, LUT, ROUTE, IDS, OUT,
+                           K: tl.constexpr, H: tl.constexpr,
+                           BN: tl.constexpr, BK4: tl.constexpr, TOPK: tl.constexpr):
+        # A token-zero route owns any matching token-one route.
+        # Router top-k has unique expert IDs within each token. The second
+        # CTA is skipped only for a match; both outputs retain original slots.
+        a=tl.program_id(0)
+        token=a//TOPK
+        expert=tl.load(IDS+a).to(tl.int32)
+        rids=tl.arange(0,triton.next_power_of_2(TOPK))
+        opposite=tl.load(IDS+(1-token)*TOPK+rids,rids<TOPK,other=-1)
+        match=tl.min(tl.where((rids<TOPK)&(opposite==expert),rids,TOPK),0)
+        paired=(token==0)&(match<TOPK)
+        if (token==0)|(match==TOPK):
+            rows = tl.program_id(1) * BN + tl.arange(0, BN)
+            branch = tl.arange(0, 2)
+            local = tl.load(ROUTE + 2 * expert + 1).to(tl.int32)
+            r = local * (2 * H) + branch[:, None] * H + rows[None, :]
+            kr = tl.arange(0, BK4)
+            acc = tl.full((2, BN, BK4), 0, tl.int32)
+            acc_other = tl.full((2, BN, BK4), 0, tl.int32)
+            for step in range(tl.cdiv(K // 4, BK4)):
+                c = step * BK4 + kr
+                mask = ((rows[None, :, None] < H) & (c[None, None, :] < K // 4))
+                base = r[:, :, None] * (K * 3 // 8)
+                lo = tl.load(W + base + c[None, None, :], mask, 0).to(tl.int32)
+                hi = tl.load(W + base + K // 4 + c[None, None, :] // 2,
+                             mask, 0).to(tl.int32)
+                hi = (hi >> ((c[None, None, :] % 2) * 4)) & 15
+                c0 = (lo & 3) | ((hi & 1) << 2)
+                c1 = ((lo >> 2) & 3) | ((hi & 2) << 1)
+                c2 = ((lo >> 4) & 3) | (hi & 4)
+                c3 = ((lo >> 6) & 3) | ((hi & 8) >> 1)
+                scale = tl.load(SR + r[:, :, None] * (K // 16)
+                                + c[None, None, :] // 4, mask, 0).to(tl.int32) * 8
+                w0 = tl.load(LUT + scale + c0, mask, 0).to(tl.int32) & 255
+                w1 = tl.load(LUT + scale + c1, mask, 0).to(tl.int32) & 255
+                w2 = tl.load(LUT + scale + c2, mask, 0).to(tl.int32) & 255
+                w3 = tl.load(LUT + scale + c3, mask, 0).to(tl.int32) & 255
+                wp = w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
+                xp = tl.load(X4 + token * (K // 4) + c, c < K // 4, 0)
+                acc = tl.inline_asm_elementwise(
+                    "dp4a.s32.s32 $0, $1, $2, $3;",
+                    constraints="=r,r,r,r", args=[wp, xp[None, None, :], acc],
+                    dtype=tl.int32, is_pure=True, pack=1)
+                if paired:
+                    xp_other=tl.load(X4 + (K // 4) + c,c<K//4,0)
+                    acc_other=tl.inline_asm_elementwise(
+                        "dp4a.s32.s32 $0, $1, $2, $3;",
+                        constraints="=r,r,r,r",args=[wp,xp_other[None,None,:],acc_other],
+                        dtype=tl.int32,is_pure=True,pack=1)
+            total = tl.sum(acc, 2).to(tl.float32)
+            channel = tl.load(SC + r, rows[None, :] < H, 0.).to(tl.float32)
+            scale_x = tl.load(XS + token).to(tl.float32)
+            projected = (total * scale_x * channel).to(OUT.dtype.element_ty).to(tl.float32)
+            # Pick gate and up separately, matching the native projection layout.
+            g = tl.sum(tl.where(branch[:, None] == 0, projected, 0.), 0)
+            u = tl.sum(tl.where(branch[:, None] == 1, projected, 0.), 0)
+            # Match PyTorch SiLU's output cast before the subsequent multiplication.
+            silu = (g / (1. + libdevice.exp(-g))).to(OUT.dtype.element_ty).to(tl.float32)
+            tl.store(OUT + a * H + rows, silu * u, rows < H)
+            if paired:
+                total_other=tl.sum(acc_other,2).to(tl.float32)
+                xs_other=tl.load(XS+1).to(tl.float32)
+                projected_other=(total_other*xs_other*channel).to(OUT.dtype.element_ty).to(tl.float32)
+                g_other=tl.sum(tl.where(branch[:,None]==0,projected_other,0.),0)
+                u_other=tl.sum(tl.where(branch[:,None]==1,projected_other,0.),0)
+                silu_other=(g_other/(1.+libdevice.exp(-g_other))).to(OUT.dtype.element_ty).to(tl.float32)
+                tl.store(OUT+(TOPK+match)*H+rows,silu_other*u_other,rows<H)
+
 
     @triton.jit
     def _grouped_gemv(X, XS, W, SR, SC, CB, ROUTE, IDS, OUT,
@@ -954,7 +1041,8 @@ def _fused_stage_graph_tuning(packed,x,ids,*,scores=None,activation=None):
         def fused(tile):
             bn,bk4,warps=tile
             if first:
-                _w3a8_gate_swiglu[(ids.numel(),triton.cdiv(h,bn))](
+                gate_kernel=_w3a8_gate_swiglu_reuse if reuse_pair_gate(ids) else _w3a8_gate_swiglu
+                gate_kernel[(ids.numel(),triton.cdiv(h,bn))](
                     q.view(torch.int32),xs,weight._qdata,rel,channel,lut,
                     route,ids,out,K=k,H=h,BN=bn,BK4=bk4,TOPK=topk,num_warps=warps,
                     enable_fp_fusion=False)
@@ -1075,7 +1163,8 @@ def _gate_swiglu_launch(gate, x, ids, tile):
         lut = decode_lut(bank, cb, x.device)
         h = n // 2
         out = torch.empty((ids.numel(), h), device=x.device, dtype=x.dtype)
-        _w3a8_gate_swiglu[(ids.numel(), triton.cdiv(h,bn))](
+        gate_kernel=_w3a8_gate_swiglu_reuse if reuse_pair_gate(ids) else _w3a8_gate_swiglu
+        gate_kernel[(ids.numel(), triton.cdiv(h,bn))](
             xq.view(torch.int32), xs, weight._qdata, rel, channel, lut,
             route, ids, out, K=k, H=h, BN=bn, BK4=bk4, TOPK=ids.shape[-1], num_warps=warps,
             enable_fp_fusion=False)
@@ -1108,8 +1197,8 @@ def _try_fused_gate(gate, x, ids, activation):
             or bank.num_experts != len(gate.route)):
         return None
     key = (str(x.device),geometry[0],geometry[1],ids.shape[-1],
-           str(x.dtype),str(geometry[5].dtype),bank.num_experts,tuning_policy(),ids.shape[0])
-    decision_attr="_qwen4_fused_gate_decision"+("_robust" if tuning_policy()=="robust" else "")+("_pair" if ids.shape[0]==2 else "")
+           str(x.dtype),str(geometry[5].dtype),bank.num_experts,tuning_policy(),ids.shape[0],reuse_pair_gate(ids))
+    decision_attr="_qwen4_fused_gate_decision"+("_robust" if tuning_policy()=="robust" else "")+("_reuse" if reuse_pair_gate(ids) else "_pair" if ids.shape[0]==2 else "")
     decision = getattr(gate,decision_attr,None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error
@@ -1119,7 +1208,12 @@ def _try_fused_gate(gate, x, ids, activation):
             return None
         if checks >= 2:
             try:
-                return _gate_swiglu_launch(gate,x,ids,tile)
+                result=_gate_swiglu_launch(gate,x,ids,tile)
+                if reuse_pair_gate(ids):
+                    gate._qwen4_reuse_gate_dispatches=getattr(gate,"_qwen4_reuse_gate_dispatches",0)+1
+                elif ids.shape[0]==2:
+                    gate._qwen4_pair_gate_dispatches=getattr(gate,"_qwen4_pair_gate_dispatches",0)+1
+                return result
             except Exception as exc:
                 if fatal_cuda_error(exc) or capture:
                     raise

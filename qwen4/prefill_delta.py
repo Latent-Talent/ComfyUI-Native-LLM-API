@@ -185,10 +185,12 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
         z=z.reshape(b,t,-1,module.head_v_dim)
         beta=beta.sigmoid()
     else:
-        mixed=module.in_proj_qkv(hidden_states).transpose(1,2)
-        z=module.in_proj_z(hidden_states).reshape(b,t,-1,module.head_v_dim)
-        beta=module.in_proj_b(hidden_states).sigmoid()
-        a=module.in_proj_a(hidden_states)
+        from .decode_quant import shared_pair_projections
+        mixed,z,beta,a=shared_pair_projections(module,"deltanet_pair",hidden_states,
+                    (module.in_proj_qkv,module.in_proj_z,module.in_proj_b,module.in_proj_a))
+        mixed=mixed.transpose(1,2)
+        z=z.reshape(b,t,-1,module.head_v_dim)
+        beta=beta.sigmoid()
     mixed=ref.causal_conv1d_forward(module.conv1d,mixed,cache,module.layer_idx,
                                     activation=module.activation,**kwargs).transpose(1,2)
     q,k,v=mixed.split((module.key_dim,module.key_dim,module.value_dim),dim=-1)
