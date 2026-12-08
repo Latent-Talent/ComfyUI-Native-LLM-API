@@ -96,6 +96,37 @@ def metrics(log):
     return result
 
 
+def summarize(workers):
+    """Compare like-for-like settings and retain per-repeat data in the report."""
+    from statistics import median
+    groups = {}
+    references = {}
+    for entry in workers:
+        for row in entry.get("result", {}).get("runs", []):
+            if row.get("status") != "ok":
+                continue
+            backend = entry["allocator"]
+            key = (backend, row["context"], row["case"])
+            groups.setdefault(key, []).append(row)
+            if backend == "native" and row["case"] == "graph":
+                references.setdefault(row["context"], row["token_ids"])
+    summary = []
+    for (backend, context, case), rows in groups.items():
+        item = dict(allocator=backend, context=context, case=case,
+                    completed_repeats=len(rows),
+                    generated_tokens=[r["generated_tokens"] for r in rows])
+        for metric in ("steady_tokens_per_second", "decode_tokens_per_second",
+                       "prefill_tokens_per_second", "wall_tokens_per_second",
+                       "wall_seconds", "ple_host_ms", "ple_hit_rate"):
+            values = [r[metric] for r in rows if metric in r]
+            if values:
+                item["median_" + metric] = median(values)
+        if context in references:
+            item["matches_native_graph"] = [r["token_ids"] == references[context] for r in rows]
+        summary.append(item)
+    return summary
+
+
 class Capture(logging.Handler):
     def __init__(self):
         super().__init__(logging.INFO)
@@ -119,6 +150,12 @@ def worker(request_path, result_path):
     try:
         # ComfyUI's import initializes model management and AIMDO without starting
         # the web server. Use its real loader and generation interfaces below.
+        # Avoid multi-gigabyte core dumps on a fatal CUDA abort.
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (ImportError, OSError, ValueError):
+            pass
         import main  # noqa: F401
         import torch
         from qwen4.runtime import build_clip
@@ -325,6 +362,7 @@ class Qwen4Benchmark:
                         with log_path.open("rb") as f:
                             f.seek(max(0, log_path.stat().st_size - 65536))
                             entry["log_tail"] = f.read().decode("utf-8", errors="replace")
+                    report["summary"] = summarize(report["workers"])
                     atomic_json(report_path, report)
                 LOG.info("Qwen4 benchmark allocator=%s status=%s", backend, entry["status"])
                 progress.update_absolute(index + 1)
