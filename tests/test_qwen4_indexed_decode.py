@@ -43,6 +43,22 @@ class IndexedDecodeTests(unittest.TestCase):
             torch.testing.assert_close(self.fast(q,k,v,ids,256**-.5),
                                        torch.zeros_like(q.transpose(1,2)),rtol=0,atol=0)
 
+    def test_precision_modes_against_fp32_reference(self):
+        torch.manual_seed(218)
+        q=torch.randn(1,16,1,128,device=self.device,dtype=torch.bfloat16)
+        k=torch.randn(1,2,257,128,device=self.device,dtype=q.dtype)
+        v=torch.randn_like(k)
+        ids=torch.full((1,1,131),-1,device=self.device,dtype=torch.int32)
+        ids[0,0,:113]=torch.randperm(257,device=self.device)[:113].int()
+        ref=self.reference(q.float(),k.float(),v.float(),ids,128**-.5).to(q.dtype)
+        for mode in ("legacy","compensated","fp32"):
+            actual=self.fast(q,k,v,ids,128**-.5,precision=mode)
+            torch.testing.assert_close(actual,ref,rtol=.015,atol=.003)
+        ids.fill_(-1)
+        for mode in ("compensated","fp32"):
+            torch.testing.assert_close(self.fast(q,k,v,ids,128**-.5,precision=mode),
+                                       torch.zeros_like(q.transpose(1,2)),rtol=0,atol=0)
+
     def test_graph_replays_new_indices_and_values(self):
         q=torch.randn(1,16,1,256,device=self.device,dtype=torch.bfloat16)
         k=torch.randn(1,2,256,256,device=self.device,dtype=q.dtype)

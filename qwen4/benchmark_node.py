@@ -31,8 +31,36 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
             decode_graph_group_size=4, decode_qsa_graph=True, decode_deltanet="fla")
 
 
+PRECISION_SUITES=("qsa_parity","qsa_precision")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed")
+
+
 def cases(suite):
     graph = ("graph", {})
+    # The focused graph sweep provisionally favored group size 3.
+    group=dict(decode_graph_group_size=3)
+    if suite=="qsa_precision":
+        return [("eager_reference", dict(decode_engine="eager",decode_qsa_graph=False,**group)),
+                ("graph_without_qsa", dict(decode_qsa_graph=False,**group)),
+                ("graph", dict(group)),
+                ("qsa_compensated", dict(decode_qsa_precision="compensated",**group)),
+                ("qsa_fp32", dict(decode_qsa_precision="fp32",**group)),
+                ("qsa_static_sdpa", dict(decode_qsa_precision="static_sdpa",**group)),
+                ("qsa_static_upstream", dict(decode_qsa_precision="static_upstream",**group))]
+    if suite=="qsa_speed":
+        return [("graph",dict(group)),
+                ("qsa_compensated",dict(decode_qsa_precision="compensated",**group)),
+                ("qsa_fp32",dict(decode_qsa_precision="fp32",**group)),
+                ("qsa_static_sdpa",dict(decode_qsa_precision="static_sdpa",**group))]
+    if suite=="decode_optimization":
+        combined=dict(kernel_tuning="robust",decode_fast_sampling=True,decode_fast_ple=True,**group)
+        return [("graph",dict(group)),
+                ("robust_tuning",dict(kernel_tuning="robust",**group)),
+                ("fast_sampling",dict(decode_fast_sampling=True,**group)),
+                ("fast_ple",dict(decode_fast_ple=True,**group)),
+                ("combined",combined),
+                ("qsa_compensated",dict(decode_qsa_precision="compensated",**group)),
+                ("combined_compensated",dict(decode_qsa_precision="compensated",**combined))]
     basic = [graph, ("allocations", dict(decode_engine="allocations", decode_qsa_graph=False)),
              ("eager", dict(decode_engine="eager", decode_qsa_graph=False))]
     if suite == "qsa_parity":
@@ -59,7 +87,7 @@ def schedule(suite, repeats, seed):
     """Focused timing uses per-case warmups and shuffled measured rounds."""
     import random
     matrix = cases(suite)
-    if suite == "graph_sweep":
+    if suite in PERFORMANCE_SUITES:
         rng = random.Random(seed)
         order = matrix[:]
         rng.shuffle(order)
@@ -69,14 +97,16 @@ def schedule(suite, repeats, seed):
             order = matrix[:]
             rng.shuffle(order)
             for name, changes in order:
+                if suite=="decode_optimization":
+                    yield name, changes, repeat, "cold"
                 yield name, changes, repeat, "measured"
     else:
         for name, changes in matrix:
             for repeat in range(1, repeats + 1):
-                yield name, changes, repeat, "diagnostic" if suite == "qsa_parity" else "measured"
+                yield name, changes, repeat, "diagnostic" if suite in PRECISION_SUITES else "measured"
 
 
-def compare_logits(reference, candidate, expected_ids, actual_ids):
+def compare_logits(reference, candidate, expected_ids, actual_ids, teacher_forced=False):
     """Only compare distributions conditioned on an identical generated prefix.
 
     Logit hook runs outside decode graphs. Never use diagnostic timings as
@@ -103,12 +133,26 @@ def compare_logits(reference, candidate, expected_ids, actual_ids):
                      candidate_margin=float(bv[0]-bv[1]),
                      same_argmax=int(a.argmax())==int(b.argmax()))
         steps.append(entry)
-        if not entry["same_argmax"]:
+        if not entry["same_argmax"] and not teacher_forced:
             break
-    return {"status": "ok", "common_prefix_steps": len(steps),
+    return {"status": "ok", "teacher_forced":teacher_forced, "common_prefix_steps": len(steps),
             "first_argmax_difference": next((x["step"] for x in steps if not x["same_argmax"]), None),
             "max_abs": max((x["max_abs"] for x in steps), default=None),
             "steps": steps}
+
+
+def clear_decoded_rows(runtime):
+    """Cold decoded row-cache only: leave native RAM/VRAM weights resident."""
+    from qwen4.memory import ShardedCPUEmbedding
+    tables={}
+    for module in runtime.transformer.modules():
+        table=getattr(module,"table",None)
+        if isinstance(table,ShardedCPUEmbedding):
+            tables[id(table)]=table
+    for table in tables.values():
+        with table._lookup_lock:
+            table._cache=None
+    return len(tables)
 
 
 def atomic_json(path, value):
@@ -154,6 +198,19 @@ def metrics(log):
         hits, reads = int(hits), int(reads)
         result.update(ple_host_ms=float(latency), ple_hits=hits, ple_backing_reads=reads,
                       ple_hit_rate=hits / max(1, hits + reads))
+    qsa=[]
+    for line in log.splitlines():
+        match=re.search(r"Qwen4 indexed QSA layer=(\d+) fast=([\d.]+)ms sdpa=([\d.]+)ms selected=(\w+)(?: precision=(\w+) max_abs=([\deE.+-]+) rmse=([\deE.+-]+))?",line)
+        if match:
+            layer,fast,sdpa,selected,precision,error,rmse=match.groups()
+            qsa.append(dict(layer=int(layer),fast_ms=float(fast),sdpa_ms=float(sdpa),
+                            selected=selected,precision=precision or "legacy",
+                            max_abs=float(error) if error else None,
+                            rmse=float(rmse) if rmse else None))
+    if qsa:
+        result["qsa_calibration"]=qsa
+        result["qsa_indexed_layers"]=sum(x["selected"]=="indexed" for x in qsa)
+    result["qsa_warnings"]=[line for line in log.splitlines() if "Qwen4 indexed QSA unavailable" in line]
     result["compiler_messages"] = [line for line in log.splitlines()
                                   if "compiler complete:" in line or "graph breaks:" in line
                                   or "kernel autotuning:" in line]
@@ -170,13 +227,13 @@ def summarize(workers):
             if row.get("status") != "ok" or row.get("phase") in ("warmup", "diagnostic"):
                 continue
             backend = entry["allocator"]
-            key = (backend, row["context"], row["case"])
+            key = (backend, row["context"], row["case"], row.get("cache_condition","default"))
             groups.setdefault(key, []).append(row)
             if backend == "native" and row["case"] == "graph":
                 references.setdefault(row["context"], row["token_ids"])
     summary = []
-    for (backend, context, case), rows in groups.items():
-        item = dict(allocator=backend, context=context, case=case,
+    for (backend, context, case, cache_condition), rows in groups.items():
+        item = dict(allocator=backend, context=context, case=case,cache_condition=cache_condition,
                     completed_repeats=len(rows),
                     generated_tokens=[r["generated_tokens"] for r in rows])
         for metric in ("steady_tokens_per_second", "decode_tokens_per_second",
@@ -187,6 +244,14 @@ def summarize(workers):
                 item["median_" + metric] = median(values)
         if context in references:
             item["matches_native_graph"] = [r["token_ids"] == references[context] for r in rows]
+        baseline=groups.get((backend,context,"graph",cache_condition))
+        if baseline:
+            item["matches_same_allocator_graph"]=[r["token_ids"]==baseline[0]["token_ids"] for r in rows]
+            for metric in ("steady_tokens_per_second","wall_tokens_per_second","prefill_tokens_per_second"):
+                values=[r[metric] for r in baseline if metric in r]
+                key="median_"+metric
+                if values and median(values)>0 and key in item:
+                    item["speedup_"+metric]=item[key]/median(values)
         summary.append(item)
     return summary
 
@@ -210,6 +275,9 @@ def summarize_parity(workers):
                              common_prefix_steps=comparison.get("common_prefix_steps"),
                              max_abs_logit_difference=comparison.get("max_abs"),
                              first_argmax_difference=difference,
+                             teacher_forced=comparison.get("teacher_forced",False),
+                             indexed_layers=row.get("qsa_indexed_layers",0),
+                             qsa_warnings=row.get("qsa_warnings",[]),
                              divergence=next((x for x in steps if x["step"]==difference),None)))
     return rows
 
@@ -269,15 +337,16 @@ def worker(request_path, result_path):
         if not clip.patcher.is_dynamic():
             raise RuntimeError("Benchmark requires native dynamic VRAM")
         prompts = {"short": request["prompt"]}
-        if request["suite"] in ("extended", "graph_sweep", "qsa_parity"):
+        if request["suite"] == "extended" or request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES):
             # Same deterministic context across cases and allocators.
             prompts["long"] = "\n".join(
                 f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling."
                 for i in range(128)) + "\n" + request["prompt"]
         reference = {}
         reference_logits = {}
-        focused = request["suite"] in ("qsa_parity", "graph_sweep")
-        diagnostic = request["suite"] == "qsa_parity"
+        focused = request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES)
+        diagnostic = request["suite"] in PRECISION_SUITES
+        teacher_force = request["suite"] == "qsa_precision"
         if focused:
             # Avoid an automatic profiler trace contaminating measured rounds.
             os.environ["QWEN4_AUTO_DECODE_TRACE"] = "off"
@@ -299,6 +368,8 @@ def worker(request_path, result_path):
                            settings=settings, prompt_tokens=len(prompt_ids),
                            prompt_sha256=hashlib.sha256(json.dumps(prompt_ids).encode()).hexdigest(),
                            status="running")
+                if request["suite"]=="decode_optimization":
+                    row["cache_condition"]="cold_rows" if phase=="cold" else "warm_rows"
                 result["runs"].append(row)
                 atomic_json(result_path, result)
                 LOG.info("Qwen4 benchmark %s %s %s repeat=%d (%d/%d)", request["allocator"],
@@ -308,6 +379,8 @@ def worker(request_path, result_path):
                 trace = []
                 hook = None
                 try:
+                    if phase=="cold":
+                        row["cleared_row_tables"]=clear_decoded_rows(clip.cond_stage_model)
                     if diagnostic:
                         def collect(_module, _args, output):
                             trace.append(output.detach().float().cpu().reshape(-1))
@@ -316,8 +389,24 @@ def worker(request_path, result_path):
                     torch.cuda.reset_peak_memory_stats(device)
                     free_before, total = torch.cuda.mem_get_info(device)
                     began = time.perf_counter()
-                    ids = clip.generate(tokens, do_sample=False, seed=request["seed"],
-                                        max_length=result["effective_max_new_tokens"], mtp=settings["mtp_override"])
+                    from contextlib import nullcontext
+                    force = teacher_force and name!="eager_reference"
+                    limit=result["effective_max_new_tokens"]
+                    sample_context=nullcontext()
+                    if force:
+                        # In this isolated worker, drive every candidate with
+                        # the exact reference prefix, even after argmax flips.
+                        # Actual predicted IDs are read from the saved logits.
+                        from unittest.mock import patch
+                        from qwen4.decode_sampling import DecodeSampler
+                        forced_ids=iter(reference[context])
+                        limit=min(limit,len(reference[context]))
+                        def force_next(_sampler,_logits):
+                            return next(forced_ids)
+                        sample_context=patch.object(DecodeSampler,"sample",force_next)
+                    with sample_context:
+                        ids = clip.generate(tokens, do_sample=False, seed=request["seed"],
+                                            max_length=limit, mtp=settings["mtp_override"])
                     torch.cuda.synchronize(device)
                     elapsed = time.perf_counter() - began
                     if hook is not None:
@@ -346,8 +435,16 @@ def worker(request_path, result_path):
                         row["reference_case"] = "eager_reference"
                         row["exact_match_to_eager_reference"] = ids == expected
                         row.pop("exact_match_to_first_graph", None)
-                        row["logit_comparison"] = compare_logits(reference_logits[context], trace, expected, ids)
-                    elif request["suite"] == "graph_sweep":
+                        row["logit_comparison"] = compare_logits(reference_logits[context], trace, expected, ids,
+                                                                  teacher_forced=force)
+                        if force:
+                            predicted=[int(t.argmax()) for t in trace]
+                            row["predicted_token_ids"]=predicted
+                            row["forced_reference_prefix"]=True
+                            row["exact_match_to_eager_reference"]=predicted==expected
+                            row["first_token_difference"]=next((i for i,(a,b) in enumerate(zip(expected,predicted)) if a!=b),
+                                  min(len(expected),len(predicted)) if len(expected)!=len(predicted) else None)
+                    elif request["suite"] in PERFORMANCE_SUITES:
                         row["exact_match_to_first_measured_case"] = ids == expected
                         row.pop("exact_match_to_first_graph", None)
                 except Exception:
@@ -377,7 +474,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["allocator", "extended", "qsa_parity", "graph_sweep"], {"default": "allocator"}),
+            "suite": (["allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization"], {"default": "allocator"}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
@@ -501,7 +598,7 @@ class Qwen4Benchmark:
                             f.seek(max(0, log_path.stat().st_size - 65536))
                             entry["log_tail"] = f.read().decode("utf-8", errors="replace")
                     report["summary"] = summarize(report["workers"])
-                    if suite == "qsa_parity":
+                    if suite in PRECISION_SUITES:
                         report["parity_summary"] = summarize_parity(report["workers"])
                     atomic_json(report_path, report)
                 LOG.info("Qwen4 benchmark allocator=%s status=%s", backend, entry["status"])

@@ -24,6 +24,28 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(len(set(x[0] for x in order[offset:offset+4])),4)
         self.assertEqual(list(schedule("qsa_parity",1,42))[0][0],"eager_reference")
 
+    def test_new_suites(self):
+        for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7)):
+            matrix=cases(suite)
+            self.assertEqual(len(matrix),count)
+            for _, changes in matrix:
+                validate_settings(**{**BASE,**changes})
+        rows=list(schedule("decode_optimization",2,42))
+        self.assertEqual(len(rows),35)
+        self.assertEqual([r[3] for r in rows[:7]],["warmup"]*7)
+        for cold,warm in zip(rows[7::2],rows[8::2]):
+            self.assertEqual(cold[:3],warm[:3])
+            self.assertEqual((cold[3],warm[3]),("cold","measured"))
+
+    def test_teacher_forced_logits(self):
+        import torch
+        ref=[torch.tensor([2.,1.])]*3
+        cand=[torch.tensor([2.,1.]),torch.tensor([1.,2.]),torch.tensor([2.,1.])]
+        result=compare_logits(ref,cand,[0,0,0],[0,0,0],teacher_forced=True)
+        self.assertEqual(result["first_argmax_difference"],1)
+        self.assertEqual(result["common_prefix_steps"],3)
+        self.assertTrue(result["teacher_forced"])
+
     def test_logit_comparison_stops_at_divergence(self):
         try:
             import torch
