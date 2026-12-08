@@ -9,6 +9,26 @@ except ImportError:
 
 @unittest.skipIf(torch is None or not torch.cuda.is_available(),"CUDA required")
 class DecodeKernelTests(unittest.TestCase):
+    def test_allocator_aware_timing_with_temporary_outputs(self):
+        from qwen4.grouped_experts import _graph_kernel_ms, _kernel_timing_backend
+        backend=torch.cuda.get_allocator_backend()
+        self.assertEqual(_kernel_timing_backend(),backend)
+        x=torch.randn((256,256),device="cuda")
+        for _ in range(4):
+            ms=_graph_kernel_ms(lambda: (x.square()+1).sum(dim=-1),
+                                x.device,repeats=4)
+            self.assertGreater(ms,0)
+        torch.cuda.synchronize()
+
+    def test_async_timing_never_constructs_graph(self):
+        from unittest.mock import patch
+        from qwen4.grouped_experts import _graph_kernel_ms
+        x=torch.ones(256,device="cuda")
+        with patch("qwen4.grouped_experts._kernel_timing_backend",
+                   return_value="cudaMallocAsync"), patch.object(
+                       torch.cuda,"CUDAGraph",side_effect=AssertionError("unexpected graph")):
+            self.assertGreater(_graph_kernel_ms(lambda: x+1,x.device,repeats=4),0)
+
     def test_dense_dp4a_matches_integer_reference(self):
         from qwen4.decode_quant import dense_dp4a,triton
         if triton is None or torch.version.hip is not None:
