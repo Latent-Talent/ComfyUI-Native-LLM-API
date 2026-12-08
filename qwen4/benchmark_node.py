@@ -31,9 +31,9 @@ BASE = dict(vram_mode="dynamic", cache_mode="preallocated", expert_page_size=256
             decode_graph_group_size=4, decode_qsa_graph=True, decode_deltanet="fla")
 
 
-PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation")
-AUTO_SUITES=("qsa_isolation","projection_ablation")
+PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation","qsa_cache_validation")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling")
+AUTO_SUITES=("qsa_cache_validation","mtp_baseline","context_scaling")
 COLD_SUITES=("decode_optimization","projection_ablation")
 
 
@@ -46,15 +46,16 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     if suite=="auto":
         return [dict(suite=name,allocator="cudaMallocAsync",max_new_tokens=tokens,
                      repeats=count,timeout_minutes=60)
-                for name,tokens,count in (("qsa_isolation",128,1),
-                                          ("projection_ablation",512,2))]
+                for name,tokens,count in (("qsa_cache_validation",128,1),
+                                          ("mtp_baseline",128,1),
+                                          ("context_scaling",128,1))]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
 
 
 def planned_runs(job,seed):
-    contexts=2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
+    contexts=3 if job["suite"]=="context_scaling" else 2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
     return contexts*len(list(schedule(job["suite"],job["repeats"],seed)))
 
 
@@ -62,6 +63,21 @@ def cases(suite):
     graph = ("graph", {})
     # The focused graph sweep provisionally favored group size 3.
     group=dict(decode_graph_group_size=3)
+    if suite=="qsa_cache_validation":
+        common=dict(decode_shared_quant="native",decode_direct=False,**group)
+        return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
+                ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
+                ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite=="mtp_baseline":
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
+        return [("graph",fast),
+                ("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**fast)),
+                ("mtp_forced",dict(mtp_override="2",**fast)),
+                ("mtp_auto",dict(mtp_override="auto",**fast)),
+                ("mtp_profile",dict(mtp_override="2",**fast))]
+    if suite=="context_scaling":
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
+        return [("graph",fast),("graph_without_qsa",dict(decode_qsa_graph=False,**fast))]
     if suite=="qsa_isolation":
         common=dict(decode_shared_quant="native",**group)
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
@@ -239,11 +255,22 @@ def metrics(log):
         "steady_tokens_per_second": r"Qwen4 steady decode: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s;",
         "decode_tokens_per_second": r"Qwen4 decode complete: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s\)",
         "inference_seconds": r"inference total ([\d.]+)s",
+        "mtp_prefill_tokens_per_second": r"Qwen4 MTP prefill: \d+ tokens in [\d.]+s \(([\d.]+) tokens/s\)",
     }
     for name, pattern in patterns.items():
         found = re.findall(pattern, log)
         if found:
             result[name] = float(found[-1])
+    mtp=re.findall(r"Qwen4 MTP complete: (\d+) tokens in ([\d.]+)s \(([\d.]+) tokens/s\), accepted=(\d+)/(\d+)",log)
+    if mtp:
+        count,seconds,rate,accepted,proposed=mtp[-1]
+        result.update(mtp_active=True,mtp_generated_tokens=int(count),mtp_decode_seconds=float(seconds),
+                      decode_tokens_per_second=float(rate),mtp_accepted=int(accepted),mtp_proposed=int(proposed),
+                      mtp_acceptance_rate=int(accepted)/max(1,int(proposed)),
+                      mtp_auto_disabled="switching to ordinary decode" in log)
+    profile=re.findall(r"Qwen4 MTP phase (\w+): calls=(\d+) gpu_ms=([\d.]+) host_ms=([\d.]+)",log)
+    if profile:
+        result["mtp_phase_timing"]={name:dict(calls=int(n),gpu_ms=float(gpu),host_ms=float(host)) for name,n,gpu,host in profile}
     found = re.findall(r"PLE host ([\d.]+)ms/forward hits=(\d+) backing_reads=(\d+)", log)
     if found:
         latency, hits, reads = found[-1]
@@ -295,16 +322,20 @@ def summarize(workers):
                     generated_tokens=[r["generated_tokens"] for r in rows])
         for metric in ("steady_tokens_per_second", "decode_tokens_per_second",
                        "prefill_tokens_per_second", "wall_tokens_per_second",
-                       "wall_seconds", "ple_host_ms", "ple_hit_rate"):
+                       "wall_seconds", "ple_host_ms", "ple_hit_rate", "mtp_acceptance_rate",
+                       "mtp_prefill_tokens_per_second", "mtp_decode_seconds"):
             values = [r[metric] for r in rows if metric in r]
             if values:
                 item["median_" + metric] = median(values)
         if (suite,context) in references:
             item["matches_native_graph"] = [r["token_ids"] == references[suite,context] for r in rows]
+        if suite=="mtp_baseline":
+            item["mtp_active_runs"]=sum(bool(r.get("mtp_active")) for r in rows)
+            item["instrumented"]=case=="mtp_profile"
         baseline=groups.get((suite,backend,context,"graph",cache_condition))
         if baseline:
             item["matches_same_allocator_graph"]=[r["token_ids"]==baseline[0]["token_ids"] for r in rows]
-            for metric in ("steady_tokens_per_second","wall_tokens_per_second","prefill_tokens_per_second"):
+            for metric in ("steady_tokens_per_second","decode_tokens_per_second","wall_tokens_per_second","prefill_tokens_per_second"):
                 values=[r[metric] for r in baseline if metric in r]
                 key="median_"+metric
                 if values and median(values)>0 and key in item:
@@ -394,7 +425,9 @@ def worker(request_path, result_path):
         if not clip.patcher.is_dynamic():
             raise RuntimeError("Benchmark requires native dynamic VRAM")
         prompts = {"short": request["prompt"]}
-        if request["suite"] == "extended" or request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES):
+        if request["suite"]=="context_scaling":
+            prompts={label:"\n".join(f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling." for i in range(n))+"\n"+request["prompt"] for label,n in (("approx_2k",128),("approx_8k",512),("approx_16k",1024))}
+        elif request["suite"] == "extended" or request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES):
             # Same deterministic context across cases and allocators.
             prompts["long"] = "\n".join(
                 f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling."
@@ -403,7 +436,8 @@ def worker(request_path, result_path):
         reference_logits = {}
         focused = request["suite"] in (*PRECISION_SUITES,*PERFORMANCE_SUITES)
         diagnostic = request["suite"] in PRECISION_SUITES
-        teacher_force = request["suite"] in ("qsa_precision","qsa_isolation")
+        teacher_force = request["suite"] in ("qsa_precision","qsa_isolation","qsa_cache_validation")
+        cache_validation=request["suite"]=="qsa_cache_validation"
         if focused:
             # Avoid an automatic profiler trace contaminating measured rounds.
             os.environ["QWEN4_AUTO_DECODE_TRACE"] = "off"
@@ -417,6 +451,7 @@ def worker(request_path, result_path):
             tokens = clip.tokenize(prompt, thinking=False)
             from qwen4.runtime import token_ids
             prompt_ids = token_ids(tokens)
+            cache_reference={}
             for name, changes, repeat, phase in schedule(request["suite"], request["repeats"], request["seed"]):
                 settings = validate_settings(**{**BASE, **changes})
                 _, execution = split_execution_settings(settings)
@@ -435,7 +470,13 @@ def worker(request_path, result_path):
                 logger.addHandler(handler)
                 trace = []
                 hook = None
+                cache_probe=None
                 try:
+                    if cache_validation:
+                        from qwen4.cache_validation import CacheProbe
+                        cache_probe=CacheProbe(clip.cond_stage_model.transformer,len(prompt_ids),cache_reference,name=="eager_reference")
+                        cache_probe.install()
+                    os.environ["QWEN4_MTP_PHASE_TIMING"]="1" if name=="mtp_profile" else "0"
                     if phase=="cold":
                         row["cleared_row_tables"]=clear_decoded_rows(clip.cond_stage_model)
                     if diagnostic:
@@ -484,6 +525,8 @@ def worker(request_path, result_path):
                                gpu_free_after_bytes=free_after,
                                torch_peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
                                torch_peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
+                    if cache_probe is not None:
+                        row["cache_validation"]=cache_probe.report()
                     if diagnostic:
                         if context not in reference_logits:
                             if name != "eager_reference":
@@ -510,6 +553,8 @@ def worker(request_path, result_path):
                     result["status"] = "error"
                     raise
                 finally:
+                    if cache_probe is not None:
+                        cache_probe.close()
                     if hook is not None:
                         hook.remove()
                     logger.removeHandler(handler)
@@ -532,7 +577,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation"], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling"], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),

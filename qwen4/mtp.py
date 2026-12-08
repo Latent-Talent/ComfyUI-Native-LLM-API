@@ -8,6 +8,7 @@ the target's QSA, DeltaNet and PLE cache using the upstream negative-crop API.
 import copy
 import logging
 import math
+import os
 from contextlib import contextmanager
 from time import perf_counter
 
@@ -134,13 +135,13 @@ def capture_wide(model):
         result.clear()
 
 
-def verify_pair(cache, forward, first, proposed, sample_next):
+def verify_pair(cache, forward, first, proposed, sample_next, crop=None):
     """Return the verified next token and output; crop only the rejected suffix."""
     cache.activate_past_recording(recurrent_states_to_keep=1)
     out = forward([first, proposed])
     actual = sample_next(out, 0)
     accepted = actual == proposed
-    cache.crop(0 if accepted else -1)
+    (cache.crop if crop is None else crop)(0 if accepted else -1)
     return actual, accepted, out
 
 
@@ -150,6 +151,39 @@ def should_disable_mtp(baseline_seconds, baseline_tokens, spec_seconds, spec_tok
     baseline = baseline_seconds / baseline_tokens
     speculative = spec_seconds / spec_tokens
     return speculative > baseline * 1.10 or accepted / proposed < 0.20
+
+
+class MTPPhaseTiming:
+    """Opt-in benchmark instrumentation. CUDA events remain on the caller stream.
+
+    Synchronize once at the end, not once per operation. GPU event elapsed time
+    includes stream gaps; host time is inclusive enqueue wall time.
+    """
+    def __init__(self,device):
+        self.enabled=os.environ.get("QWEN4_MTP_PHASE_TIMING","0")=="1" and device.type=="cuda"
+        self.active=False
+        self.events=[]
+
+    def call(self,name,fn,*args,**kwargs):
+        if not self.enabled or not self.active:
+            return fn(*args,**kwargs)
+        a,b=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+        start=perf_counter()
+        a.record()
+        result=fn(*args,**kwargs)
+        b.record()
+        self.events.append((name,a,b,(perf_counter()-start)*1000))
+        return result
+
+    def report(self):
+        totals={}
+        for name,a,b,host in self.events:
+            item=totals.setdefault(name,[0,0.,0.])
+            item[0]+=1
+            item[1]+=a.elapsed_time(b)
+            item[2]+=host
+        for name,(n,gpu,host) in totals.items():
+            LOG.info("Qwen4 MTP phase %s: calls=%d gpu_ms=%.3f host_ms=%.3f",name,n,gpu,host)
 
 
 @torch.no_grad()
@@ -173,6 +207,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             raise RuntimeError("Qwen4 MTP requires rollback-capable Transformers DynamicCache")
         model = runtime.transformer
         generated = []
+        timing=MTPPhaseTiming(device)
         proposed_count = accepted_count = 0
         def clock():
             if device.type == "cuda":
@@ -190,7 +225,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                 return embedding.table.lookup(
                     torch.tensor([values],dtype=torch.long,device="cpu"),device,embedding.dtype)
             return embedding(ids(values))
-        def target(values):
+        def target_impl(values):
             token_ids=ids(values)
             context_len=runtime.host_ple.context_len if runtime.host_ple is not None else 0
             previous=target_prefix[-context_len:] if context_len else []
@@ -204,8 +239,15 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                 raise RuntimeError("Qwen4 MTP requires in-place target cache updates")
             target_prefix.extend(values)
             return out
+        def target(values):
+            return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False):
-            return draft(wide, embeddings(values), draft_cache, readout=readout)
+            return timing.call("draft_proposal" if readout else "draft_advance",
+                               lambda: draft(wide,embeddings(values),draft_cache,readout=readout))
+        def head(hidden):
+            return timing.call("output_head",runtime.lm_head,hidden)[0]
+        def crop(n):
+            return timing.call("rollback" if n else "commit_pair",cache.crop,n)
 
         started = clock()
         target_prefill = draft_prefill = 0.0
@@ -237,6 +279,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), decode_started - started,
                      len(history) / max(decode_started - started, 1e-9))
+            timing.active=True
             pending = sample(logits, history)
             # Auto mode measures ordinary target decode before trying MTP.
             # Prime the draft cache with the real shifted target residuals
@@ -262,7 +305,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     if disabled or (tune and len(generated) <= 8):
                         t0 = clock() if not disabled else None
                         out = target([pending])
-                        logits = runtime.lm_head(out.last_hidden_state[:, -1, :])[0]
+                        logits = head(out.last_hidden_state[:, -1, :])
                         next_token = sample(logits, history + generated)
                         if not disabled:
                             elapsed = clock() - t0
@@ -280,11 +323,11 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         pending = next_token
                         continue
                     draft_hidden = advance(last, [pending], readout=True)
-                    proposal = int(runtime.lm_head(draft_hidden[:, -1, :])[0].argmax().item())
+                    proposal = int(head(draft_hidden[:, -1, :]).argmax().item())
                     actual, accepted, out = verify_pair(
                         cache, target, pending, proposal,
-                        lambda result, i: sample(runtime.lm_head(result.last_hidden_state[:, i, :])[0],
-                                                 history + generated))
+                        lambda result, i: sample(head(result.last_hidden_state[:, i, :]),
+                                                 history + generated),crop=crop)
                     if not accepted:
                         if not target_prefix or target_prefix.pop()!=proposal:
                             raise RuntimeError("Qwen4 MTP host history diverged from rollback")
@@ -300,7 +343,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                             break
                         advance(wide[:, :1], [actual])
                         last = wide[:, 1:2].clone()
-                        pending = sample(runtime.lm_head(out.last_hidden_state[:, 1, :])[0],
+                        pending = sample(head(out.last_hidden_state[:, 1, :]),
                                          history + generated)
                     else:
                         last = wide[:, :1].clone()
@@ -324,6 +367,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                  100 * accepted_count / proposed_count,
                                  len(generated) / max(perf_counter() - decode_started, 1e-9))
         elapsed = clock() - decode_started
+        timing.report()
         from .runtime import report_experts
         report_experts(runtime)
         report_experts(draft)

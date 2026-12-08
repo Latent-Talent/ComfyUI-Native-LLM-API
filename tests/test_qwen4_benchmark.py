@@ -26,11 +26,11 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["qsa_isolation","projection_ablation"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[128,512])
-        self.assertEqual([p["repeats"] for p in plan],[1,2])
+        self.assertEqual([p["suite"] for p in plan],["qsa_cache_validation","mtp_baseline","context_scaling"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[128,128,128])
+        self.assertEqual([p["repeats"] for p in plan],[1,1,1])
         self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
-        self.assertEqual([planned_runs(p,42) for p in plan],[12,60])
+        self.assertEqual([planned_runs(p,42) for p in plan],[6,20,12])
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
@@ -46,7 +46,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([r["median_steady_tokens_per_second"] for r in result],[50,70])
 
     def test_new_suites(self):
-        for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7),("qsa_isolation",6),("projection_ablation",6)):
+        for suite, count in (("qsa_precision",7),("qsa_speed",4),("decode_optimization",7),("qsa_isolation",6),("projection_ablation",6),("qsa_cache_validation",3),("mtp_baseline",5),("context_scaling",2)):
             matrix=cases(suite)
             self.assertEqual(len(matrix),count)
             for _, changes in matrix:
@@ -57,6 +57,14 @@ class BenchmarkTests(unittest.TestCase):
         for cold,warm in zip(rows[7::2],rows[8::2]):
             self.assertEqual(cold[:3],warm[:3])
             self.assertEqual((cold[3],warm[3]),("cold","measured"))
+
+    def test_mtp_metrics(self):
+        log=("Qwen4 MTP complete: 128 tokens in 16.000s (8.00 tokens/s), accepted=40/50\n"
+             "Qwen4 MTP phase target_pair: calls=50 gpu_ms=3200.000 host_ms=200.000")
+        m=metrics(log)
+        self.assertEqual(m["decode_tokens_per_second"],8.)
+        self.assertEqual(m["mtp_acceptance_rate"],.8)
+        self.assertEqual(m["mtp_phase_timing"]["target_pair"]["calls"],50)
 
     def test_teacher_forcing_preserves_eos(self):
         import torch
