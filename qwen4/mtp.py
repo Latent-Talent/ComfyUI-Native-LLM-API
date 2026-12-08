@@ -201,7 +201,6 @@ class MTPPhaseTiming:
             LOG.info("Qwen4 MTP phase %s: calls=%d gpu_ms=%.3f host_ms=%.3f",name,n,gpu,host)
 
 
-@torch.no_grad()
 NEXT_VARIANTS=("fused_direct","reuse","dense","head","next")
 
 
@@ -264,6 +263,7 @@ class BatchedPairHead:
         return actual.argmax(dim=-1).tolist()
 
 
+@torch.no_grad()
 def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt, adaptive=False,
             pair_fla=False,pair_gemm=False,graph_variant=None,dynamic=False,greedy_plain=False):
     """One-token deterministic proposal; target sampling remains authoritative.
