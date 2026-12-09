@@ -37,7 +37,7 @@ class Qwen4MTPTextEncoder(nn.Module):
     def get_dynamic_vram__units(self):
         return [self.fc_embedding, self.fc_hidden, *self.layers, self.hyper_connection_mixer], []
 
-    def compiled_steps(self,wide,embeddings,cache,readout=True):
+    def compiled_steps(self,wide,embeddings,cache,readout=True,position_ids=None):
         """One or two sequential draft updates, one native graph lease.
 
         Keep the two one-token attention calls (not two-row attention).
@@ -52,7 +52,8 @@ class Qwen4MTPTextEncoder(nn.Module):
             result=None
             for i in range(width):
                 result=self.forward(wide[:,i:i+1],embeddings[:,i:i+1],cache,
-                                    readout=readout and i==width-1)
+                                    readout=readout and i==width-1,
+                                    position_ids=None if position_ids is None else position_ids[:,:,i:i+1])
             return result
         if compiler is None or not compiler.active:
             return fallback()
@@ -66,14 +67,17 @@ class Qwen4MTPTextEncoder(nn.Module):
             return fallback()
         from transformers.masking_utils import create_compression_mask
         h=self.config.hidden_size
-        start=cache.get_seq_length()
-        position=torch.arange(1,device=wide.device,dtype=torch.long)+start
-        position=position.view(1,1,1).expand(3,wide.shape[0],1)
+        if position_ids is None:
+            start=cache.get_seq_length()
+            position=torch.arange(width,device=wide.device,dtype=torch.long)+start
+            position=position.view(1,1,width).expand(3,wide.shape[0],width)
+        else:
+            position=position_ids
         first_mask=create_compression_mask(config=self.config,
                   inputs_embeds=wide[:,:1],attention_mask=None,cache=cache)
         dynamic=[]
         for i in range(width):
-            dynamic.extend((*self.rotary_emb(wide[:,i:i+1],position+i),first_mask+i))
+            dynamic.extend((*self.rotary_emb(wide[:,i:i+1],position[:,:,i:i+1]),first_mask+i))
         def core(value,emb,*args):
             for i in range(width):
                 e=self.fc_embedding(self.pre_fc_norm_embedding(emb[:,i:i+1]))
@@ -106,7 +110,8 @@ class Qwen4MTPTextEncoder(nn.Module):
                 expected=None
                 for i in range(width):
                     expected=self.forward(wide[:,i:i+1],embeddings[:,i:i+1],cache,
-                                          readout=i==width-1)
+                                          readout=i==width-1,
+                                          position_ids=None if position_ids is None else position_ids[:,:,i:i+1])
             finally:
                 compiler.active=previous_active
             try:
@@ -125,7 +130,7 @@ class Qwen4MTPTextEncoder(nn.Module):
                     inputs=(embeddings,*dynamic),output_like=wide[:,-1:,:h])
         return result if readout else None
 
-    def forward(self, wide, embeddings, cache, readout=False):
+    def forward(self, wide, embeddings, cache, readout=False, position_ids=None):
         from transformers.masking_utils import create_compression_mask
         if wide.shape[:-1] != embeddings.shape[:-1]:
             raise ValueError("Qwen4 MTP input alignment mismatch")
@@ -134,9 +139,14 @@ class Qwen4MTPTextEncoder(nn.Module):
         r = self.fc_hidden(self.pre_fc_norm_hidden(wide).unflatten(-1, (self.config.hc_count, h)))
         x = (r + e.unsqueeze(-2)).flatten(-2)
         # The shifted token stream uses the positions of its target hidden states.
-        start = cache.get_seq_length()
-        pos = torch.arange(x.shape[1], device=x.device, dtype=torch.long) + start
-        pos = pos.view(1, 1, -1).expand(3, x.shape[0], -1)
+        if position_ids is None:
+            start = cache.get_seq_length()
+            pos = torch.arange(x.shape[1], device=x.device, dtype=torch.long) + start
+            pos = pos.view(1, 1, -1).expand(3, x.shape[0], -1)
+        else:
+            if position_ids.shape!=(3,x.shape[0],x.shape[1]):
+                raise ValueError("Qwen4 MTP rotary position alignment mismatch")
+            pos=position_ids
         rope = self.rotary_emb(x, pos)
         mask = create_compression_mask(config=self.config, inputs_embeds=x,
                                        attention_mask=None, cache=cache)
@@ -357,7 +367,8 @@ class BatchedPairHead:
 
 @torch.no_grad()
 def run_mtp(runtime, draft, history, max_length, device, sample, report, interrupt, adaptive=False,
-            pair_fla=False,pair_gemm=False,graph_variant=None,dynamic=False,greedy_plain=False):
+            pair_fla=False,pair_gemm=False,graph_variant=None,dynamic=False,greedy_plain=False,
+            media_prefill=None):
     """One-token deterministic proposal; target sampling remains authoritative.
 
     At the start of each iteration the target has processed every emitted
@@ -387,6 +398,12 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         draft_compiled=False
         from .block_speculation import BLOCK_MODES,run_block_decode
         block_mode=graph_variant in BLOCK_MODES
+        if media_prefill is not None and block_mode:
+            raise ValueError("Qwen4 multimodal MTP currently supports pair verification only")
+        if media_prefill is not None:
+            if media_prefill.prompt_length!=len(history):
+                raise ValueError("Qwen4 multimodal MTP token/embedding length mismatch")
+            LOG.info("Qwen4 multimodal MTP: prompt_tokens=%d shifted vision-conditioned draft prefill and M-RoPE continuation",len(history))
         optimized_prefill=block_mode or graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
         direct_pair=graph_variant in ("direct","combined",*NEXT_VARIANTS)
         combined=graph_variant=="cycle_combined"
@@ -408,6 +425,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         embedding_reuses=0
         dispatch_before=pair_dispatch_snapshot(model)
         prefill_embedding=None
+        draft_cursor=0
         prefill_wait_ms=prefill_reads=prefill_hits=0
         from .benchmark_clocks import begin_window,end_window
         steady_started=None
@@ -440,10 +458,14 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         def target_impl(values,prepared=None):
             nonlocal prefill_embedding,prefill_wait_ms,prefill_reads,prefill_hits,pair_embedding,embedding_reuses
             token_ids=ids(values)
+            start=len(target_prefix)
+            media_positions=media_prefill.positions(start,len(values),device) if media_prefill is not None else None
             context_len=runtime.host_ple.context_len if runtime.host_ple is not None else 0
             previous=target_prefix[-context_len:] if context_len else []
             with runtime.prepare_ple(values,previous,cache,device,prepared=prepared) as stats:
-                if reuse_embedding and timing.active and len(values)==2 and pending_embedding is not None:
+                if media_prefill is not None and not timing.active:
+                    selected=media_prefill.embedding_slice(start,len(values),device)
+                elif reuse_embedding and timing.active and len(values)==2 and pending_embedding is not None:
                     # The first target token is the exact draft proposal input.
                     # Retain only this request's pair, outside captured segments.
                     selected=torch.cat((pending_embedding,embeddings(values[1:])),dim=1)
@@ -451,20 +473,21 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     embedding_reuses+=1
                 else:
                     selected=embeddings(values) if isinstance(model.embed_tokens,CPUEmbedding) else None
-                if optimized_prefill and not timing.active:
+                if (optimized_prefill or media_prefill is not None) and not timing.active:
                     prefill_embedding=selected
                 if not timing.active:
                     prefill_wait_ms+=stats["host_wait_ms"]
                     prefill_reads+=stats["backing_reads"]
                     prefill_hits+=stats["cache_hits"]
                 def reference():
+                    position_options={} if media_positions is None else {"position_ids":media_positions}
                     if selected is not None:
                         return model(inputs_embeds=selected,ple_input_ids=token_ids,
-                                     cache=cache,use_cache=True)
-                    return model(input_ids=token_ids,cache=cache,use_cache=True)
+                                     cache=cache,use_cache=True,**position_options)
+                    return model(input_ids=token_ids,cache=cache,use_cache=True,**position_options)
                 if direct_pair and compiler is not None and timing.active and len(values)==2:
                     from types import SimpleNamespace
-                    pos=(torch.arange(2,device=device,dtype=torch.long)+len(target_prefix)).view(1,1,2).expand(3,1,2)
+                    pos=media_positions if media_positions is not None else (torch.arange(2,device=device,dtype=torch.long)+len(target_prefix)).view(1,1,2).expand(3,1,2)
                     with compiler.probe_direct(token_ids,pos,cache,selected):
                         hidden=compiler.direct_forward(token_ids,pos,cache,selected)
                         out=reference() if hidden is None else SimpleNamespace(last_hidden_state=hidden,cache=cache)
@@ -486,13 +509,24 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     pair_expert_mode(expert_mode if paired else "baseline"), pair_ple_mode(fast_pair_ple and paired), \
                     pair_bundle_mode(graph_variant=="ple_deferred_bundle" and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
+        def draft_at(wide,selected,readout=False,compiled=False):
+            nonlocal draft_cursor
+            width=wide.shape[1]
+            if not width:
+                return None
+            options={} if media_prefill is None else {"position_ids":media_prefill.positions(draft_cursor,width,device)}
+            if compiled:
+                result=draft.compiled_steps(wide,selected,draft_cache,readout=readout,**options)
+            else:
+                result=draft(wide,selected,draft_cache,readout=readout,**options)
+            draft_cursor+=width
+            return result
+
         def advance(wide, values, readout=False, prepared_embeddings=None):
             nonlocal draft_steps
             def draft_forward():
                 selected=embeddings(values) if prepared_embeddings is None else prepared_embeddings
-                if full_draft and timing.active:
-                    return draft.compiled_steps(wide,selected,draft_cache,readout=readout)
-                return draft(wide,selected,draft_cache,readout=readout)
+                return draft_at(wide,selected,readout=readout,compiled=full_draft and timing.active)
             if draft_compiled and (len(values)==1 or (full_draft and len(values)==2)):
                 draft_steps+=len(values)
                 with compiler.step(draft_steps):
@@ -548,21 +582,29 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     wide=captured[0]
                     # Target and draft use the same input embedding table.
                     # Reuse the exact selected target rows for the shifted draft.
-                    if last is None:
+                    if media_prefill is not None:
+                        from .media import shifted_media_draft_chunk
+                        shifted,selected=shifted_media_draft_chunk(last,wide,prefill_embedding)
+                        draft_at(shifted,selected)
+                    elif last is None:
                         if len(chunk)>1:
                             if prefill_embedding is not None:
-                                draft(wide[:,:-1],prefill_embedding[:,1:],draft_cache)
+                                draft_at(wide[:,:-1],prefill_embedding[:,1:])
                             else:
                                 advance(wide[:,:-1],chunk[1:])
                     else:
                         shifted=torch.cat((last,wide[:,:-1]),dim=1)
                         if prefill_embedding is not None:
-                            draft(shifted,prefill_embedding,draft_cache)
+                            draft_at(shifted,prefill_embedding)
                         else:
                             advance(shifted,chunk)
                     last=wide[:,-1:].clone()
                     prefill_embedding=None
                     draft_prefill+=duration(t1,mark(),"draft")
+            if media_prefill is not None:
+                if draft_cursor!=len(history)-1 or len(target_prefix)!=len(history):
+                    raise RuntimeError("Qwen4 multimodal MTP prefill cache alignment mismatch")
+                LOG.info("Qwen4 multimodal MTP prefill aligned: target=%d draft=%d",len(target_prefix),draft_cursor)
             logits=runtime.lm_head(out.last_hidden_state[:,-1,:])[0]
             decode_started=clock()
             for kind,a,b in event_pairs:

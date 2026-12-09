@@ -821,17 +821,37 @@ class Qwen4TextEncoder(nn.Module):
         started = clock()
         scratch = self.memory_estimation_function(tokens, device, max_length,
                                                    speculative=mtp not in (False, None, "off")
-                                                   and media is None and self.mtp_source is not None)
+                                                   and self.mtp_source is not None)
         LOG.info("Qwen4 generation: prompt_tokens=%d max_new_tokens=%d media=%s device=%s residency=%s scratch=%.2f GiB cache=%s expert_page=%s prefill_chunk=%d mtp=%s profile=%s",
                  len(history), max_length, media is not None, device,
                  "dynamic" if dynamic else "full", scratch / (1 << 30),
                  self.cache_mode, self.expert_page_size or "whole", self.prefill_chunk_size,
                  mtp, self.profile_decode)
+        # Encode media before admitting the draft. The vision patcher is no
+        # longer active during speculative decoding and can be reclaimed by
+        # native joint text/draft admission. On draft-admission failure reuse
+        # these exact embeddings in ordinary prefill, never re-encode media.
+        media_prefill=None
+        if media is not None:
+            if self.vision_source is None:
+                raise ValueError("Qwen4 vision source unavailable")
+            all_ids = torch.tensor([history], dtype=torch.long, device=device)
+            embeds, pos, delta = self.vision_source.encode(
+                self.transformer, all_ids, media, device, patcher, scratch)
+            # Dynamic vision was jointly admitted with the text patcher.
+            # Do not detach/restage the already managed model a second time.
+            # Full mode retains the sequential vision offload policy.
+            if not dynamic:
+                load_managed([patcher], scratch)
+            from .media import MediaMTPPrefill
+            media_prefill=MediaMTPPrefill(embeds,pos,delta,len(history))
         if mtp not in (False, None, "off"):
             mode = "auto" if mtp is True else str(mtp)
-            if media is not None:
-                LOG.info("Qwen4 MTP: multimodal requests currently use ordinary decoding")
-            elif self.profile_decode:
+            from .block_speculation import BLOCK_MODES
+            if media_prefill is not None and mode in BLOCK_MODES:
+                LOG.info("Qwen4 MTP: multimodal block verification unsupported; using pair PLE staging")
+                mode="2_graph_ple_stage"
+            if self.profile_decode or self.profile_prefill:
                 LOG.info("Qwen4 MTP: disabled for single-token decode profiling")
             elif max_length < 2 or self.mtp_source is None:
                 LOG.info("Qwen4 MTP: head unavailable or request too short; ordinary decoding")
@@ -906,22 +926,11 @@ class Qwen4TextEncoder(nn.Module):
                                             dynamic=dynamic,
                                             greedy_plain=(not do_sample and
                                                 (repetition_penalty<=0 or repetition_penalty==1)
-                                                and presence_penalty==0))
+                                                and presence_penalty==0),media_prefill=media_prefill)
                         if state is not None:
                             state.metadata["qwen4_checkpoint"] = self.identity
                             state.metadata["qwen4_ids"] = history + generated
                         return generated
-        if media is not None:
-            if self.vision_source is None:
-                raise ValueError("Qwen4 vision source unavailable")
-            all_ids = torch.tensor([history], dtype=torch.long, device=device)
-            embeds, pos, delta = self.vision_source.encode(
-                self.transformer, all_ids, media, device, patcher, scratch)
-            # Dynamic vision was jointly admitted with the text patcher.
-            # Do not detach/restage the already managed model a second time.
-            # Full mode retains the sequential vision offload policy.
-            if not dynamic:
-                load_managed([patcher], scratch)
         from .decode_compiler import DecodeCompiler
         with self.cache_context(self.config, len(history) + max_length, device,
                                 self.transformer.layers, cache=cache) as cache, \
@@ -992,7 +1001,7 @@ class Qwen4TextEncoder(nn.Module):
                     prefill_hits+=stats["cache_hits"]
             LOG.info("Qwen4 prefill rows: hits=%d backing_reads=%d exposed_host_wait_ms=%.2f",
                      prefill_hits,prefill_reads,prefill_wait_ms)
-            del embeds, pos
+            del embeds, pos, media_prefill
             logits = self.lm_head(out.last_hidden_state[:, -1, :])[0]
             decode_started = clock()
             prefill_seconds = decode_started - prefill_started

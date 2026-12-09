@@ -149,6 +149,52 @@ def positions(config, ids, payload):
         video_grid_thw=payload.get("video_grid_thw"))
 
 
+class MediaMTPPrefill:
+    """Request-local vision embeddings and target M-RoPE position mapping.
+
+    Cache lengths are physical token counts, never rotary coordinates.
+    The draft consumes the next token's embedding at the position of its
+    corresponding target hidden state (one token earlier). Both streams
+    use the original prompt positions and the same continuation delta.
+    """
+    def __init__(self, embeddings, position_ids, delta, prompt_length):
+        if (embeddings.ndim!=3 or embeddings.shape[:2]!=(1,prompt_length)
+                or position_ids.shape!=(3,1,prompt_length)
+                or position_ids.dtype!=torch.long
+                or delta is None or delta.numel()!=1 or delta.dtype!=torch.long):
+            raise ValueError("Qwen4 multimodal MTP prompt geometry mismatch")
+        self.embeddings=embeddings
+        self.position_ids=position_ids
+        self.delta=delta.reshape(1,1,1)
+        self.prompt_length=prompt_length
+
+    def embedding_slice(self,start,width,device):
+        if start<0 or width<1 or start+width>self.prompt_length:
+            raise ValueError("Qwen4 multimodal MTP embedding slice outside prompt")
+        return self.embeddings[:,start:start+width].to(device)
+
+    def positions(self,start,width,device):
+        if start<0 or width<1:
+            raise ValueError("Invalid Qwen4 multimodal MTP position span")
+        stop=start+width
+        pieces=[]
+        if start<self.prompt_length:
+            pieces.append(self.position_ids[:,:,start:min(stop,self.prompt_length)].to(device))
+        if stop>self.prompt_length:
+            continuation=torch.arange(max(start,self.prompt_length),stop,device=device,dtype=torch.long)
+            pieces.append(continuation.view(1,1,-1).expand(3,1,-1)+self.delta.to(device))
+        return pieces[0] if len(pieces)==1 else torch.cat(pieces,dim=-1)
+
+
+def shifted_media_draft_chunk(last,wide,selected):
+    """Align the previous target residual with each next-token embedding."""
+    if wide.shape[:2]!=selected.shape[:2] or wide.shape[1]==0:
+        raise ValueError("Qwen4 multimodal MTP draft chunk mismatch")
+    if last is None:
+        return wide[:,:-1],selected[:,1:]
+    return torch.cat((last,wide[:,:-1]),dim=1),selected
+
+
 class Qwen4CLIPVisionEncoder(torch.nn.Module):
     """Independently managed vision model; name matches the viewer's slot type."""
     def __init__(self, tower):

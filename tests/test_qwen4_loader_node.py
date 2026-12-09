@@ -72,12 +72,17 @@ class LoaderSettingsTests(unittest.TestCase):
             self.assertEqual(stock_auto_mtp(request,**async_opts)[0],STOCK_MTP_MODE)
             for sampled in (False,True):
                 self.assertEqual(stock_auto_mtp(request,**{**async_opts,"do_sample":sampled})[0],STOCK_MTP_MODE)
-            for change in (dict(media=True),dict(profiling=True),dict(has_mtp=False),dict(max_length=127),dict(dynamic=False)):
+            for opts in (common,async_opts):
+                for sampled in (False,True):
+                    selected,reason=stock_auto_mtp(request,**{**opts,"media":True,"do_sample":sampled})
+                    self.assertEqual(selected,STOCK_MTP_MODE)
+                    self.assertIn("multimodal",reason)
+            for change in (dict(profiling=True),dict(has_mtp=False),dict(max_length=127),dict(dynamic=False)):
                 self.assertEqual(stock_auto_mtp(request,**{**async_opts,**change})[0],"off",change)
             for change in (dict(dynamic=False),dict(device_type="cpu"),
                            dict(allocator="unknown"),
                            dict(max_length=127),dict(has_mtp=False),
-                           dict(media=True),dict(profiling=True)):
+                           dict(profiling=True)):
                 self.assertEqual(stock_auto_mtp(request,**{**common,**change})[0],"off",change)
             for change in (dict(do_sample=True),dict(repetition_penalty=1.1),
                            dict(presence_penalty=.1),

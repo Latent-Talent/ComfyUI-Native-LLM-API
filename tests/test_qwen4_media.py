@@ -29,6 +29,53 @@ class MediaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace_embeddings(embeds, ids, 9, features[:1])
 
+    def test_mtp_media_positions_preserve_axes_and_decode_offset(self):
+        from qwen4.media import MediaMTPPrefill
+        pos=torch.tensor([[[0,1,1,2,3]],[[0,1,2,2,3]],[[0,1,1,2,3]]])
+        embeds=torch.arange(15,dtype=torch.float32).reshape(1,5,3)
+        prompt=MediaMTPPrefill(embeds,pos,torch.tensor([[-1]]),5)
+        device=torch.device("cpu")
+        torch.testing.assert_close(prompt.embedding_slice(1,3,device),embeds[:,1:4])
+        torch.testing.assert_close(prompt.positions(1,2,device),pos[:,:,1:3])
+        torch.testing.assert_close(prompt.positions(4,2,device),
+                                   torch.cat((pos[:,:,4:],torch.full((3,1,1),4)),dim=-1))
+        torch.testing.assert_close(prompt.positions(5,2,device),
+                                   torch.tensor([4,5]).view(1,1,2).expand(3,1,2))
+        # Target rejection rolls back a physical token, not a rotary position.
+        torch.testing.assert_close(prompt.positions(6,2,device),
+                                   torch.tensor([5,6]).view(1,1,2).expand(3,1,2))
+        with self.assertRaises(ValueError):
+            MediaMTPPrefill(embeds,pos[:,:,:-1],torch.tensor([[-1]]),5)
+        with self.assertRaises(ValueError):
+            prompt.embedding_slice(4,2,device)
+
+    def test_mtp_shifted_vision_prefill_across_chunks(self):
+        from qwen4.media import MediaMTPPrefill,shifted_media_draft_chunk
+        wide=torch.arange(24,dtype=torch.float32).reshape(1,6,4)
+        embeds=torch.arange(12,dtype=torch.float32).reshape(1,6,2)
+        pos=torch.tensor([[[0,1,1,2,3,4]],[[0,1,2,2,3,4]],[[0,1,1,2,3,4]]])
+        prompt=MediaMTPPrefill(embeds,pos,torch.tensor([[-1]]),6)
+        for chunk_size in (1,2,4,6):
+            cursor=0
+            last=None
+            all_wide,all_embeddings,all_positions=[],[],[]
+            for start in range(0,6,chunk_size):
+                chunk=wide[:,start:start+chunk_size]
+                shifted,selected=shifted_media_draft_chunk(last,chunk,
+                    prompt.embedding_slice(start,chunk.shape[1],"cpu"))
+                if shifted.shape[1]:
+                    all_wide.append(shifted)
+                    all_embeddings.append(selected)
+                    all_positions.append(prompt.positions(cursor,shifted.shape[1],"cpu"))
+                    cursor+=shifted.shape[1]
+                last=chunk[:,-1:]
+            self.assertEqual(cursor,5)
+            torch.testing.assert_close(torch.cat(all_wide,dim=1),wide[:,:-1])
+            torch.testing.assert_close(torch.cat(all_embeddings,dim=1),embeds[:,1:])
+            torch.testing.assert_close(torch.cat(all_positions,dim=-1),pos[:,:,:-1])
+            # First proposed text token pairs with the last prompt residual.
+            torch.testing.assert_close(prompt.positions(cursor,1,"cpu"),pos[:,:,-1:])
+
     def test_empty_and_bad_inputs(self):
         from qwen4.media import collect_media
         self.assertEqual(collect_media({"image": None, "videos": []}), ([], []))

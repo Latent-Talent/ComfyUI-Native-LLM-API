@@ -335,7 +335,7 @@ steady tokens/s on the RTX 4090: automatic host PLE admission, preallocated KV,
 whole expert banks, 1024-token pipelined prefill, shared INT8 projections,
 FLA, robust kernel tuning and graph decode.
 
-Automatic MTP selects 2_graph_ple_stage for text-only requests with dynamic
+Automatic MTP selects 2_graph_ple_stage for text and image/video requests with dynamic
 CUDA (native or cudaMallocAsync allocator), an MTP head, FLA and at least
 128 requested output tokens. No allocator launch flag is required. The
 OpenAI-compatible API uses this same stock CLIPLoader and generation
@@ -343,8 +343,15 @@ policy; set MTP to auto in the API or Generate Text. Sampled and penalized
 requests use the same pair verification path with their requested target
 sampler, not the greedy-only batched head shortcut. Their throughput and
 exact sequence parity have not been measured by the 109.54 t/s test.
-Media, profiling, short requests and missing dependencies retain ordinary
-decoding. Async allocation uses the existing allocator-aware eager-event
+Profiling, short requests and missing dependencies retain ordinary
+decoding. Image/video requests encode vision once before admitting the MTP
+head. Target prefill uses the same vision embeddings and M-RoPE positions
+as ordinary generation; the draft uses shifted vision-conditioned embeddings
+and target residual positions, including across prefill chunks. Generated
+positions use the same continuation delta while rollback uses physical token
+counts. Multi-token block modes fall back to pair staging for media. No audio
+support is added. Multimodal MTP is experimental pending real-checkpoint GPU
+parity, acceptance and throughput tests. Async allocation uses the existing allocator-aware eager-event
 kernel tuning and guarded graph capture, without switching the global
 allocator. The exact PLE-staging speed and parity on cudaMallocAsync
 still need GPU validation; the speed record used the native allocator.
