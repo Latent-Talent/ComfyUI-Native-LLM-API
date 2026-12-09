@@ -845,6 +845,7 @@ class Qwen4TextEncoder(nn.Module):
                               "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined",
                               "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next",
                               "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next",
+                              "2_graph_draft_full","2_graph_draft_deferred",
                               "block4","block8","block16","block32","lookup16","lookup32"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:

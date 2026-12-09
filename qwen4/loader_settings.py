@@ -22,6 +22,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                               "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined",
                               "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next",
                               "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next",
+                              "2_graph_draft_full","2_graph_draft_deferred",
                               "block4","block8","block16","block32","lookup16","lookup32"):
         raise ValueError("Invalid MTP override")
     if type(prefill_chunk_size) is not int or not 1 <= prefill_chunk_size <= 1024:
@@ -48,8 +49,8 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("Prefill pipeline must be boolean")
     if type(prefill_shared_quant) is not bool or prefill_deltanet not in ("reference","fla"):
         raise ValueError("Invalid Qwen4 shared projection or DeltaNet prefill mode")
-    if type(decode_graph_group_size) is not int or not 1<=decode_graph_group_size<=4:
-        raise ValueError("Qwen4 decode graph group size must be 1–4")
+    if type(decode_graph_group_size) is not int or not 1<=decode_graph_group_size<=16:
+        raise ValueError("Qwen4 decode graph group size must be 1–16")
     if decode_deltanet not in ("reference","fla"):
         raise ValueError("Invalid Qwen4 DeltaNet decode mode")
     if type(decode_qsa_graph) is not bool:

@@ -37,6 +37,56 @@ class Qwen4MTPTextEncoder(nn.Module):
     def get_dynamic_vram__units(self):
         return [self.fc_embedding, self.fc_hidden, *self.layers, self.hyper_connection_mixer], []
 
+    def compiled_steps(self,wide,embeddings,cache,readout=True):
+        """One or two sequential draft updates, one native graph lease.
+
+        Keep the two one-token attention calls (not two-row attention).
+        Compute changing positions and masks outside capture. The cache
+        addresses and complete auxiliary weight lease must be validated.
+        """
+        compiler=getattr(self,"_qwen4_mtp_compiler",None)
+        width=wide.shape[1]
+        if width not in (1,2) or embeddings.shape[:2]!=wide.shape[:2]:
+            raise ValueError("Invalid compiled MTP draft geometry")
+        def fallback():
+            result=None
+            for i in range(width):
+                result=self.forward(wide[:,i:i+1],embeddings[:,i:i+1],cache,
+                                    readout=readout and i==width-1)
+            return result
+        if compiler is None or not compiler.active:
+            return fallback()
+        layer=self.layers[0]
+        roots=(self.fc_embedding,self.fc_hidden,layer,self.hyper_connection_mixer)
+        from .static_qsa import static_qsa_tensors
+        states=static_qsa_tensors(cache.layers[0])
+        if (not states or not compiler._eligible(layer,wide)
+                or not compiler.auxiliary_roots_eligible(roots,self)):
+            compiler.skips["draft_full_ineligible"]+=1
+            return fallback()
+        from transformers.masking_utils import create_compression_mask
+        h=self.config.hidden_size
+        start=cache.get_seq_length()
+        position=torch.arange(1,device=wide.device,dtype=torch.long)+start
+        position=position.view(1,1,1).expand(3,wide.shape[0],1)
+        first_mask=create_compression_mask(config=self.config,
+                  inputs_embeds=wide[:,:1],attention_mask=None,cache=cache)
+        dynamic=[]
+        for i in range(width):
+            dynamic.extend((*self.rotary_emb(wide[:,i:i+1],position+i),first_mask+i))
+        def core(value,emb,*args):
+            for i in range(width):
+                e=self.fc_embedding(self.pre_fc_norm_embedding(emb[:,i:i+1]))
+                r=self.fc_hidden(self.pre_fc_norm_hidden(value[:,i:i+1]).unflatten(-1,(self.config.hc_count,h)))
+                x=(r+e.unsqueeze(-2)).flatten(-2)
+                cos,sin,mask=args[3*i:3*i+3]
+                x=layer(x,position_embeddings=(cos,sin),attention_mask=mask,cache=cache)
+            return self.hyper_connection_mixer(x[:,-1:,:])
+        result=compiler.run(layer,wide,"mtp_draft_full" if width==1 else "mtp_draft_double",
+                    core,states,roots=roots,already_eligible=True,
+                    inputs=(embeddings,*dynamic),output_like=wide[:,-1:,:h])
+        return result if readout else None
+
     def forward(self, wide, embeddings, cache, readout=False):
         from transformers.masking_utils import create_compression_mask
         if wide.shape[:-1] != embeddings.shape[:-1]:
@@ -204,7 +254,7 @@ class MTPPhaseTiming:
             LOG.info("Qwen4 MTP phase %s: calls=%d gpu_ms=%.3f host_ms=%.3f",name,n,gpu,host)
 
 
-NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next")
+NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred")
 
 
 def pair_dispatch_snapshot(model):
@@ -299,9 +349,13 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         block_mode=graph_variant in BLOCK_MODES
         optimized_prefill=block_mode or graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
         direct_pair=graph_variant in ("direct","combined",*NEXT_VARIANTS)
-        reuse_gate=graph_variant in ("reuse","next","guarded_next","hotpath_next")
-        dense_pair=graph_variant in ("dense","next","guarded_next","hotpath_next")
-        guarded=graph_variant in ("guarded","guarded_next","hotpath","hotpath_next")
+        full_draft=graph_variant in ("draft_full","draft_deferred")
+        defer_draft=graph_variant=="draft_deferred"
+        deferred_wide=deferred_embedding=None
+        deferred_steps=0
+        reuse_gate=graph_variant in ("reuse","next","guarded_next","hotpath_next","draft_full","draft_deferred")
+        dense_pair=graph_variant in ("dense","next","guarded_next","hotpath_next","draft_full","draft_deferred")
+        guarded=graph_variant in ("guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred")
         hotpath=graph_variant in ("hotpath","hotpath_next")
         reuse_embedding=hotpath and isinstance(model.embed_tokens,CPUEmbedding)
         pending_embedding=pair_embedding=None
@@ -315,7 +369,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         steady_ended=None
         timing=MTPPhaseTiming(device)
         pair_head=BatchedPairHead(runtime.lm_head,timing,
-                                 greedy_plain and graph_variant in ("head","next","guarded_next","hotpath_next"))
+                                 greedy_plain and graph_variant in ("head","next","guarded_next","hotpath_next","draft_full","draft_deferred"))
         LOG.info("Qwen4 MTP next policies: reuse_gate=%s dense_pair=%s batched_head=%s",
                  reuse_gate,dense_pair,pair_head.enabled)
         LOG.info("Qwen4 MTP capture/embedding policy: guarded=%s reuse_embedding=%s",
@@ -388,9 +442,11 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             nonlocal draft_steps
             def draft_forward():
                 selected=embeddings(values) if prepared_embeddings is None else prepared_embeddings
+                if full_draft and timing.active:
+                    return draft.compiled_steps(wide,selected,draft_cache,readout=readout)
                 return draft(wide,selected,draft_cache,readout=readout)
-            if draft_compiled and len(values)==1:
-                draft_steps+=1
+            if draft_compiled and (len(values)==1 or (full_draft and len(values)==2)):
+                draft_steps+=len(values)
                 with compiler.step(draft_steps):
                     return timing.call("draft_proposal" if readout else "draft_advance",
                                        draft_forward)
@@ -559,7 +615,15 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         continue
                     pending_embedding=embeddings([pending]) if reuse_embedding else None
                     pair_embedding=None
-                    draft_hidden = advance(last,[pending],readout=True,prepared_embeddings=pending_embedding)
+                    if deferred_wide is not None:
+                        selected=pending_embedding if pending_embedding is not None else embeddings([pending])
+                        draft_hidden=advance(torch.cat((deferred_wide,last),dim=1),
+                              [0,pending],readout=True,
+                              prepared_embeddings=torch.cat((deferred_embedding,selected),dim=1))
+                        deferred_wide=deferred_embedding=None
+                        deferred_steps+=1
+                    else:
+                        draft_hidden = advance(last,[pending],readout=True,prepared_embeddings=pending_embedding)
                     proposal = int(head(draft_hidden[:, -1, :]).argmax().item())
                     predictions=None
                     def verify_first(result,i):
@@ -583,7 +647,11 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         report(generated)
                         if len(generated) >= max_length:
                             break
-                        advance(wide[:,:1],[actual],prepared_embeddings=pair_embedding)
+                        if defer_draft and draft_compiled:
+                            deferred_wide=wide[:,:1].clone()
+                            deferred_embedding=pair_embedding if pair_embedding is not None else embeddings([actual])
+                        else:
+                            advance(wide[:,:1],[actual],prepared_embeddings=pair_embedding)
                         if pair_embedding is not None:
                             embedding_reuses+=1
                         last = wide[:, 1:2].clone()
@@ -627,6 +695,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                      len(generated)-steady_count,steady_seconds,
                      (len(generated)-steady_count)/max(steady_seconds,1e-9),steady_count)
         timing.report()
+        LOG.info("Qwen4 MTP deferred draft: enabled=%s joined_steps=%d",defer_draft,deferred_steps)
         LOG.info("Qwen4 MTP embedding reuse: %d lookups avoided",embedding_reuses)
         LOG.info("Qwen4 MTP request dispatch: %s",
                  pair_dispatch_delta(dispatch_before,pair_dispatch_snapshot(model)))

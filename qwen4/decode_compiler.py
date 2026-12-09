@@ -160,7 +160,7 @@ def admitted_group_size(requested, available_bytes):
 
 
 class Segment:
-    def __init__(self, layer, x, kind, tensors, roots=None, inputs=()):
+    def __init__(self, layer, x, kind, tensors, roots=None, inputs=(),output_like=None):
         # The proxy owns only compiler metadata. Use the real decoder unit as
         # the queue root; its _v_block describes all managed weight addresses.
         self.proxy = torch.nn.Module()
@@ -170,7 +170,7 @@ class Segment:
         self.block_ids = tuple(root._v_block for root in self.roots)
         self.kind = kind
         self.x = torch.empty_like(x)
-        self.y = torch.empty_like(x)
+        self.y = torch.empty_like(x if output_like is None else output_like)
         self.state_id = tensor_identity(tensors)
         self.inputs = tuple(torch.empty_like(t) for t in inputs)
         self.input_specs = tuple((tuple(t.shape),t.dtype,t.device) for t in inputs)
@@ -636,6 +636,32 @@ class DecodeCompiler:
                 return skip("partial_combined_linear")
         return True
 
+    def auxiliary_roots_eligible(self,roots,owner):
+        """Verify the complete auxiliary graph lease, including direct reads.
+
+        Do not capture a module with managed weights outside these native
+        roots, or partially capture a combined linear group.
+        """
+        if not roots or any(getattr(r,"_v_block",None) is None for r in roots):
+            return False
+        members={m for root in roots for m in root.modules()}
+        for m in owner.modules():
+            if getattr(m,"_v",None) is not None:
+                if (m not in members or getattr(m,"_v_signature",None) is None
+                        or hasattr(m,"_prefetch") or getattr(m,"weight_function",())
+                        or getattr(m,"bias_function",())
+                        or getattr(m,"weight_lowvram_function",None) is not None
+                        or getattr(m,"bias_lowvram_function",None) is not None):
+                    return False
+                group=getattr(m,"_combined_linear",None)
+                if group is not None and not set(group.linears).issubset(members):
+                    return False
+            else:
+                for tensor in (*m.parameters(recurse=False),*m.buffers(recurse=False)):
+                    if tensor.device!=self.device:
+                        return False
+        return True
+
     def _drain(self, seg):
         # Native queue shape is [consumed, next, ...]. A failed native pin
         # keeps the partially populated module list in its head.
@@ -666,7 +692,7 @@ class DecodeCompiler:
         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
         seg.disabled=True
 
-    def run(self, layer, x, kind, fn, states=(), roots=None, already_eligible=False, inputs=()):
+    def run(self, layer, x, kind, fn, states=(), roots=None, already_eligible=False, inputs=(),output_like=None):
         if not already_eligible and not self._eligible(layer,x):
             return fn(x,*inputs)
         key=(id(layer),kind)
@@ -674,10 +700,12 @@ class DecodeCompiler:
         if seg is None:
             # Recorder is paused between segments; these buffers must outlive
             # every recorded allocation scope and every replay.
-            seg=self.segments[key]=Segment(layer,x,kind,states,roots,inputs)
+            seg=self.segments[key]=Segment(layer,x,kind,states,roots,inputs,output_like)
         roots=tuple(roots) if roots is not None else (layer,)
         if (seg.disabled or seg.state_id!=tensor_identity(states)
                 or seg.x.shape!=x.shape or seg.x.dtype!=x.dtype
+                or seg.y.shape!=(x if output_like is None else output_like).shape
+                or seg.y.dtype!=(x if output_like is None else output_like).dtype
                 or seg.roots!=roots
                 or seg.block_ids!=tuple(root._v_block for root in roots)
                 or seg.input_specs!=tuple((tuple(t.shape),t.dtype,t.device) for t in inputs)):
@@ -835,7 +863,7 @@ class DecodeCompiler:
                     finally:
                         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
                 counts={}
-                for kind in ("recurrent","recurrent_group","qsa","mixed_group","mlp_tail","mtp_draft"):
+                for kind in ("recurrent","recurrent_group","qsa","mixed_group","mlp_tail","mtp_draft","mtp_draft_full","mtp_draft_double"):
                     items=[s for s in self.segments.values() if s.kind==kind]
                     counts[kind]={"segments":len(items),"verified":sum(s.verified for s in items),
                                   "captures":sum(s.captures for s in items),

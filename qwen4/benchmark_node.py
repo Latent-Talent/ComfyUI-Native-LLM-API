@@ -39,8 +39,9 @@ MTP_DIAGNOSTIC_SUITES=("mtp_repro","mtp_tuning","mtp_capture_control","mtp_captu
 CLOCK_SUITES=("clock_graph","clock_mtp","clock_guarded")
 BLOCK_SUITES=("speed_block4","speed_block8","speed_block16","speed_block32","speed_lookup16","speed_lookup32")
 SPEED_SUITES=("speed_pair","speed_pair_async",*BLOCK_SUITES)
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES,*CLOCK_SUITES,*SPEED_SUITES)
-AUTO_SUITES=SPEED_SUITES
+PAIR_FAST_SUITES=("fast_pair_control","fast_pair_span","fast_pair_draft","fast_pair_deferred","fast_pair_combined")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES,*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES)
+AUTO_SUITES=PAIR_FAST_SUITES
 LOADED_BENCHMARK_SHA256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 COLD_SUITES=("decode_optimization","projection_ablation","mtp_prefill")
 
@@ -66,10 +67,9 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     processes for each suite isolate failures and keep timing caches local.
     """
     if suite=="auto":
-        return [dict(suite=name,allocator=backend,max_new_tokens=512,
-                     repeats=2,timeout_minutes=60)
-                for name in AUTO_SUITES
-                for backend in (("native",) if name=="speed_pair" else ("cudaMallocAsync",))]
+        return [dict(suite=name,allocator="native",max_new_tokens=128,
+                     repeats=1,timeout_minutes=8)
+                for name in AUTO_SUITES]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
@@ -89,6 +89,17 @@ def cases(suite):
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
                 ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
                 ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite in PAIR_FAST_SUITES:
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,
+                  decode_graph_group_size=4,kernel_tuning="robust",
+                  mtp_override="2_graph_guarded_next")
+        settings={
+            "fast_pair_control":{},
+            "fast_pair_span":{"decode_graph_group_size":16},
+            "fast_pair_draft":{"mtp_override":"2_graph_draft_full"},
+            "fast_pair_deferred":{"mtp_override":"2_graph_draft_deferred"},
+            "fast_pair_combined":{"mtp_override":"2_graph_draft_deferred","decode_graph_group_size":16}}
+        return [("pair" if suite=="fast_pair_control" else suite,{**fast,**settings[suite]})]
     if suite in SPEED_SUITES:
         fast=dict(decode_fast_sampling=True,decode_fast_ple=True,decode_graph_group_size=4)
         pair={**fast,"mtp_override":"2_graph_guarded_next"}
@@ -499,7 +510,9 @@ def metrics(log):
             stats=ast.literal_eval(match.group(1))
             result["mtp_graph_segments"]=stats
             result["mtp_graph_replays"]=sum(v.get("replays",0) for k,v in stats.items() if k!="mtp_draft")
-            result["mtp_draft_replays"]=stats.get("mtp_draft",{}).get("replays",0)
+            result["mtp_draft_replays"]=sum(stats.get(k,{}).get("replays",0) for k in ("mtp_draft","mtp_draft_full","mtp_draft_double"))
+            result["mtp_full_draft_replays"]=stats.get("mtp_draft_full",{}).get("replays",0)
+            result["mtp_double_draft_replays"]=stats.get("mtp_draft_double",{}).get("replays",0)
             result["mtp_target_verified_segments"]=sum(v.get("verified",0) for k,v in stats.items() if k!="mtp_draft")
             result["mtp_target_qsa_replays"]=sum(stats.get(k,{}).get("replays",0) for k in ("qsa","mixed_group"))
             result["mtp_draft_verified_segments"]=stats.get("mtp_draft",{}).get("verified",0)
@@ -577,7 +590,7 @@ def summarize(workers):
     summary = []
     speed_controls={}
     for (suite,backend,context,case,condition),rows in groups.items():
-        if suite in ("speed_pair","speed_pair_async") and case=="pair":
+        if suite in ("speed_pair","speed_pair_async","fast_pair_control") and case=="pair":
             speed_controls[(backend,context,rows[0].get("prompt_sha256"))]=rows
     for (suite,backend, context, case, cache_condition), rows in groups.items():
         item = dict(suite=suite,allocator=backend, context=context, case=case,cache_condition=cache_condition,
@@ -648,7 +661,7 @@ def summarize(workers):
                     item["speedup_"+metric]=item[key]/median(values)
         item["gpu_telemetry"]=[r.get("gpu_telemetry",{}) for r in rows]
         item["steady_gpu_telemetry"]=[r.get("steady_gpu_telemetry",{}) for r in rows]
-        if suite in SPEED_SUITES:
+        if suite in (*SPEED_SUITES,*PAIR_FAST_SUITES):
             item["block_speculation"]=[r.get("block_speculation") for r in rows]
             item["reference_clock_status"]=[r.get("reference_clock_status") for r in rows]
             item["verified_steady_rates"]=[r.get("verified_steady_tps") for r in rows]
@@ -659,7 +672,7 @@ def summarize(workers):
                 baseline=[r["verified_steady_tps"] for r in control if r.get("verified_steady_tps") is not None]
                 if baseline and "median_verified_steady_tps" in item:
                     item["verified_speedup_vs_pair"]=item["median_verified_steady_tps"]/median(baseline)
-        if suite in (*CLOCK_SUITES,*SPEED_SUITES):
+        if suite in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES):
             audits=[r.get("clock_audit",{}).get("windows",{}).get("steady_decode") for r in rows]
             valid=[a for a in audits if a is not None]
             agreeing=[a for a in valid if not a["disagreement"]]
@@ -726,7 +739,7 @@ def worker(request_path, result_path):
     result = {"requested_allocator": request["allocator"], "runs": [], "status": "starting"}
     atomic_json(result_path, result)
     windows=None
-    audit_enabled=request["suite"] in (*CLOCK_SUITES,*SPEED_SUITES)
+    audit_enabled=request["suite"] in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES)
     calibrate=request["suite"] in CLOCK_SUITES
     try:
         # ComfyUI's import initializes model management and AIMDO without starting
@@ -960,7 +973,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES, *CLOCK_SUITES, *SPEED_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES, *CLOCK_SUITES, *SPEED_SUITES, *PAIR_FAST_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
