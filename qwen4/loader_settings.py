@@ -99,6 +99,14 @@ def stock_performance_settings():
         decode_shared_quant="auto",decode_direct=True)
 
 
+def stock_mtp_requested(requested):
+    """Stock Generate Text's two-token option is a policy, not a legacy engine.
+
+    Explicit experimental modes on the separate Qwen4 loader are untouched.
+    """
+    return requested is True or requested in ("auto", "2", 2)
+
+
 def stock_auto_mtp(requested, *, dynamic, device_type, allocator, max_length,
                    has_mtp, do_sample, repetition_penalty, presence_penalty,
                    media=False, profiling=False):
@@ -108,7 +116,7 @@ def stock_auto_mtp(requested, *, dynamic, device_type, allocator, max_length,
     the greedy-only batched output-head shortcut stays disabled for them.
     Their acceptance and throughput are not established by the greedy test.
     """
-    if requested is not True and requested!="auto":
+    if not stock_mtp_requested(requested):
         return requested,"explicit request"
     if not dynamic or device_type!="cuda" or allocator not in ("native","cudaMallocAsync"):
         return "off","dynamic CUDA with supported allocator required"

@@ -20,7 +20,7 @@ import torch
 from torch import nn
 
 from .bundle import CONFIG_META, read_manifest, read_asset, expert_group_state_dict
-from .streaming_compat import get_token_reporter
+from .streaming_compat import get_generation_reporter
 from .memory import CPUEmbeddingTable, ShardedCPUEmbedding
 from .residency import (select_mode, expert_chunk_size, slice_expert_state,
                         embedding_backing_bytes, attach_host_accounting,
@@ -782,7 +782,7 @@ class Qwen4TextEncoder(nn.Module):
                  top_p=.95, min_p=0., repetition_penalty=1., seed=None,
                  presence_penalty=0., mtp=True):
         import comfy.model_management as mm
-        report_generated_tokens = get_token_reporter()
+        report_generated_tokens = get_generation_reporter()
         device = torch.device(self.options["execution_device"])
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
@@ -1281,7 +1281,7 @@ def build_clip(path, arguments, force_full=False):
         def generate(self, tokens, *args, **kwargs):
             runtime = self.cond_stage_model
             # CLIP clones may share the same runtime/options; serialize generation.
-            from .loader_settings import override_mtp, scoped_execution_options, stock_auto_mtp
+            from .loader_settings import override_mtp, scoped_execution_options, stock_auto_mtp, stock_mtp_requested
             store=getattr(runtime.transformer,"_qwen4_native_store",None)
             with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
                     runtime, getattr(self, "_qwen4_execution_options", {}),
@@ -1289,7 +1289,7 @@ def build_clip(path, arguments, force_full=False):
                 args, kwargs = override_mtp(args, kwargs, runtime.mtp_override)
                 self._qwen4_max_length = kwargs.get("max_length", args[1] if len(args) > 1 else 256)
                 requested=kwargs.get("mtp",args[9] if len(args)>9 else True)
-                if getattr(runtime,"_qwen4_stock_profile",False) and (requested is True or requested=="auto"):
+                if getattr(runtime,"_qwen4_stock_profile",False) and stock_mtp_requested(requested):
                     from .media import MEDIA_KEY
                     dynamic=self.patcher.is_dynamic()
                     device_type=torch.device(self.patcher.load_device).type

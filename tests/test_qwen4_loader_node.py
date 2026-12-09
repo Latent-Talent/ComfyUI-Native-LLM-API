@@ -66,7 +66,7 @@ class LoaderSettingsTests(unittest.TestCase):
         common=dict(dynamic=True,device_type="cuda",allocator="native",
                     max_length=256,has_mtp=True,do_sample=False,
                     repetition_penalty=1.,presence_penalty=0.)
-        for request in (True,"auto"):
+        for request in (True,"auto","2",2):
             self.assertEqual(stock_auto_mtp(request,**common)[0],STOCK_MTP_MODE)
             async_opts={**common,"allocator":"cudaMallocAsync"}
             self.assertEqual(stock_auto_mtp(request,**async_opts)[0],STOCK_MTP_MODE)
@@ -90,8 +90,15 @@ class LoaderSettingsTests(unittest.TestCase):
                 selected,reason=stock_auto_mtp(request,**{**common,**change})
                 self.assertEqual(selected,STOCK_MTP_MODE,change)
                 self.assertIn("unvalidated",reason)
-        for request in (False,None,"off","2","2_graph_ple_stage","2_graph_ple_deferred_bundle"):
+        for request in (False,None,"off","2_fla","2_graph_ple_stage","2_graph_ple_deferred_bundle"):
             self.assertEqual(stock_auto_mtp(request,**common)[0],request)
+        # The ordinary Generate Text node sends "2"; the API sends "auto".
+        # Both must select the same guarded fast path on stock CLIP.
+        from qwen4.loader_settings import stock_mtp_requested
+        for request in ("2", 2, "auto", True):
+            self.assertTrue(stock_mtp_requested(request))
+        for request in ("off", False, None, "2_fla", "2_graph_ple_stage"):
+            self.assertFalse(stock_mtp_requested(request))
         a,k=override_mtp((False,256,1.,50,.95,0.,1.,42,0.,"auto"),{},STOCK_MTP_MODE)
         self.assertEqual(a[9],STOCK_MTP_MODE)
         self.assertEqual(a[:9],(False,256,1.,50,.95,0.,1.,42,0.))

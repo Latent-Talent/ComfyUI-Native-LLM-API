@@ -249,6 +249,24 @@ def install_progress_tap():
     comfy.utils.ProgressBar.update = update
     _INSTALLED = True
 
+def current_token_sink():
+    """Return the accepted-token sink for this worker's current API request.
+
+    Resolve once per generation. The native Qwen4 runtime calls it directly
+    with committed CPU token IDs, independent of ComfyUI progress callbacks.
+    Ordinary workflow generation has no API session and pays no decode cost.
+    """
+    active = getattr(_THREAD, "capture", None)
+    if active is None:
+        return None
+    session, decoder = active
+
+    def report(token_ids):
+        session.feed(token_ids, decoder)
+
+    return report
+
+
 class native_capture:
     """Bind one session to the ComfyUI worker thread for a single native generation."""
     def __init__(self, request_id, clip):

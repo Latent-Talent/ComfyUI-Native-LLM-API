@@ -4,7 +4,7 @@ Recent ComfyUI exposes comfy.text_encoders.token_stream.report_generated_tokens.
 Older builds may have no token callback API at all. Missing OPTIONAL progress
 hooks must never break generation. When unavailable, text is still returned by
 clip.generate() to the calling Generate Text node, but live token previews are
-not emitted.
+not emitted by ComfyUI. API requests have a separate direct token sink.
 
 Do not install or monkeypatch a substitute module into comfy: that would
 masquerade as an upstream API and could affect unrelated nodes.
@@ -48,3 +48,27 @@ def get_token_reporter():
         "Update ComfyUI for native token streaming."
     )
     return _no_progress_callback
+
+
+def get_generation_reporter():
+    """Compose native previews with the request-local API token sink.
+
+    Resolve the sink per generation, never cache a request callback. Both
+    ordinary decoding and speculative verification call this on accepted
+    CPU token IDs outside CUDA graph capture.
+    """
+    native = get_token_reporter()
+    # Standalone qwen4 imports are used by reference tests and conversion tools.
+    # In ComfyUI, use the same package instance as the API worker.
+    if "." not in __package__:
+        return native
+    from ..streaming import current_token_sink
+    sink = current_token_sink()
+    if sink is None:
+        return native
+
+    def report(token_ids):
+        sink(token_ids)
+        native(token_ids)
+
+    return report
