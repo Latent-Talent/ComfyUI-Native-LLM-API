@@ -50,6 +50,16 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
 
+    def test_compact_draft_metrics(self):
+        log=("Qwen4 MTP graph admitted: variant=draft_deferred static_target=True draft_graph=True\n"
+             "Qwen4 compiler complete: mode=graph steps=10 {'mixed_group': {'replays': 20, 'verified': 2}, 'mtp_draft': {'replays': 3, 'verified': 1}, 'mtp_draft_full': {'replays': 4, 'verified': 1}, 'mtp_draft_double': {'replays': 5, 'verified': 1}} skipped={}\n"
+             "Qwen4 MTP deferred draft: enabled=True joined_steps=8")
+        row=metrics(log)
+        self.assertEqual(row["mtp_graph_replays"],20)
+        self.assertEqual(row["mtp_draft_replays"],12)
+        self.assertEqual(row["mtp_double_draft_replays"],5)
+        self.assertEqual(row["mtp_deferred_joined_steps"],8)
+
     def test_reference_clock_rate_ignores_adjusted_clock(self):
         from qwen4.benchmark_node import reference_clock_rate
         audit=dict(tokens=200,seconds=dict(monotonic_raw=2.,cuda_event=2.001,perf_counter=2.124),

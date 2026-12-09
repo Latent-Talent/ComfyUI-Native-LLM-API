@@ -509,13 +509,13 @@ def metrics(log):
         if match:
             stats=ast.literal_eval(match.group(1))
             result["mtp_graph_segments"]=stats
-            result["mtp_graph_replays"]=sum(v.get("replays",0) for k,v in stats.items() if k!="mtp_draft")
+            result["mtp_graph_replays"]=sum(v.get("replays",0) for k,v in stats.items() if not k.startswith("mtp_draft"))
             result["mtp_draft_replays"]=sum(stats.get(k,{}).get("replays",0) for k in ("mtp_draft","mtp_draft_full","mtp_draft_double"))
             result["mtp_full_draft_replays"]=stats.get("mtp_draft_full",{}).get("replays",0)
             result["mtp_double_draft_replays"]=stats.get("mtp_draft_double",{}).get("replays",0)
-            result["mtp_target_verified_segments"]=sum(v.get("verified",0) for k,v in stats.items() if k!="mtp_draft")
+            result["mtp_target_verified_segments"]=sum(v.get("verified",0) for k,v in stats.items() if not k.startswith("mtp_draft"))
             result["mtp_target_qsa_replays"]=sum(stats.get(k,{}).get("replays",0) for k in ("qsa","mixed_group"))
-            result["mtp_draft_verified_segments"]=stats.get("mtp_draft",{}).get("verified",0)
+            result["mtp_draft_verified_segments"]=sum(v.get("verified",0) for k,v in stats.items() if k.startswith("mtp_draft"))
         direct=re.findall(r"direct_verified=(True|False) direct_tokens=(\d+) bypassed_wrappers=(\d+)",log)
         if direct:
             verified,tokens,bypassed=direct[-1]
@@ -530,6 +530,10 @@ def metrics(log):
         result.update(mtp_batch_head_enabled=enabled=="True",
                       mtp_batch_head_checks=int(checks),mtp_batch_head_calls=int(calls),
                       mtp_batch_head_rejected=rejected=="True")
+    deferred=re.findall(r"Qwen4 MTP deferred draft: enabled=(True|False) joined_steps=(\d+)",log)
+    if deferred:
+        result["mtp_deferred_draft_enabled"]=deferred[-1][0]=="True"
+        result["mtp_deferred_joined_steps"]=int(deferred[-1][1])
     reuse=re.findall(r"Qwen4 MTP embedding reuse: (\d+) lookups avoided",log)
     if reuse:
         result["mtp_embedding_reuses"]=int(reuse[-1])
@@ -662,6 +666,9 @@ def summarize(workers):
         item["gpu_telemetry"]=[r.get("gpu_telemetry",{}) for r in rows]
         item["steady_gpu_telemetry"]=[r.get("steady_gpu_telemetry",{}) for r in rows]
         if suite in (*SPEED_SUITES,*PAIR_FAST_SUITES):
+            item["mtp_full_draft_replays"]=[r.get("mtp_full_draft_replays",0) for r in rows]
+            item["mtp_double_draft_replays"]=[r.get("mtp_double_draft_replays",0) for r in rows]
+            item["mtp_deferred_joined_steps"]=[r.get("mtp_deferred_joined_steps",0) for r in rows]
             item["block_speculation"]=[r.get("block_speculation") for r in rows]
             item["reference_clock_status"]=[r.get("reference_clock_status") for r in rows]
             item["verified_steady_rates"]=[r.get("verified_steady_tps") for r in rows]

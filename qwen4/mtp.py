@@ -57,7 +57,7 @@ class Qwen4MTPTextEncoder(nn.Module):
         if compiler is None or not compiler.active:
             return fallback()
         layer=self.layers[0]
-        roots=(self.fc_embedding,self.fc_hidden,layer,self.hyper_connection_mixer)
+        roots=(layer,self.fc_embedding,self.fc_hidden,self.hyper_connection_mixer)
         from .static_qsa import static_qsa_tensors
         states=static_qsa_tensors(cache.layers[0])
         if (not states or not compiler._eligible(layer,wide)
@@ -82,6 +82,44 @@ class Qwen4MTPTextEncoder(nn.Module):
                 cos,sin,mask=args[3*i:3*i+3]
                 x=layer(x,position_embeddings=(cos,sin),attention_mask=mask,cache=cache)
             return self.hyper_connection_mixer(x[:,-1:,:])
+        # Independent reference: compare against the existing sequential
+        # draft forward, including freshly computed positions and masks.
+        # The native compiler's own capture checks compare core vs core.
+        from .decode_compiler import state_copies,restore_state,tensor_identity
+        checks=getattr(compiler,"draft_core_checks",None)
+        if checks is None:
+            checks=compiler.draft_core_checks={}
+        key=(id(self),width,tensor_identity(states))
+        status=checks.get(key,0)
+        if status<0:
+            return fallback()
+        if status<2:
+            before=state_copies(states)
+            actual=core(wide,embeddings,*dynamic)
+            after=state_copies(states)
+            restore_state(states,before)
+            previous_active=compiler.active
+            compiler.active=False
+            try:
+                # Always compute the final readout for the comparison, even
+                # when this caller only wants to update the draft cache.
+                expected=None
+                for i in range(width):
+                    expected=self.forward(wide[:,i:i+1],embeddings[:,i:i+1],cache,
+                                          readout=i==width-1)
+            finally:
+                compiler.active=previous_active
+            try:
+                torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+                for a,b in zip(after,states):
+                    torch.testing.assert_close(a,b,rtol=0,atol=0)
+                checks[key]=status+1
+                if status+1==2:
+                    LOG.info("Qwen4 draft core exact sequential parity: width=%d",width)
+            except AssertionError as exc:
+                checks[key]=-1
+                LOG.warning("Qwen4 draft core rejected width=%d: %s",width,str(exc).splitlines()[0])
+            return expected if readout else None
         result=compiler.run(layer,wide,"mtp_draft_full" if width==1 else "mtp_draft_double",
                     core,states,roots=roots,already_eligible=True,
                     inputs=(embeddings,*dynamic),output_like=wide[:,-1:,:h])
