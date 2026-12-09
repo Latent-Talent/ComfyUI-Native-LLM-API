@@ -38,17 +38,29 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["fast_pair_control","fast_pair_span","fast_pair_draft","fast_pair_deferred","fast_pair_combined"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[128]*5)
-        self.assertEqual([p["repeats"] for p in plan],[1]*5)
-        self.assertEqual([p["allocator"] for p in plan],["native"]*5)
-        self.assertEqual([planned_runs(p,42) for p in plan],[4]*5)
+        self.assertEqual([p["suite"] for p in plan],["fast_pair_control","fast_pair_span","fast_pair_draft","fast_pair_deferred","fast_pair_combined","fast_pair_reuse_down","fast_pair_tensorcore","fast_pair_rollback","fast_pair_ple","fast_pair_cycle"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[128]*10)
+        self.assertEqual([p["repeats"] for p in plan],[1]*10)
+        self.assertEqual([p["allocator"] for p in plan],["native"]*10)
+        self.assertEqual([planned_runs(p,42) for p in plan],[4]*10)
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_cycle_metrics(self):
+        log=("Qwen4 batched rollback: enabled=True rejections=7 groups=3\n"
+             "Qwen4 MTP pair PLE staging: uploads=42\n"
+             "Qwen4 MTP request dispatch: {'reuse_down_dispatches': 40, 'tensorcore_dispatches': 0}\n"
+             "Qwen4 pair expert rejected: mode=tensorcore first=True test")
+        row=metrics(log)
+        self.assertEqual(row["mtp_batched_rollback_count"],7)
+        self.assertEqual(row["mtp_batched_rollback_groups"],3)
+        self.assertEqual(row["mtp_pair_ple_uploads"],42)
+        self.assertEqual(row["mtp_request_dispatch"]["reuse_down_dispatches"],40)
+        self.assertEqual(len(row["pair_expert_rejections"]),1)
 
     def test_compact_draft_metrics(self):
         log=("Qwen4 MTP graph admitted: variant=draft_deferred static_target=True draft_graph=True\n"

@@ -46,6 +46,28 @@ class FusedExpertTests(unittest.TestCase):
             FIRST=first,BN=8,BK4=64,num_warps=4)
         return y
 
+    def test_pair_projection_reuse_and_mma(self):
+        triton=self.k.triton
+        k,n=256,128
+        w,rel,channel=self.weights(n,k)
+        for rows in ([[0,1,2],[3,4,5]],[[0,1,2],[2,3,0]],[[0,1,2],[2,1,0]]):
+            ids=torch.tensor(rows,dtype=torch.long,device=self.device)
+            for dtype in (torch.float16,torch.bfloat16):
+                for first in (True,False):
+                    x,xs=self.activations(2 if first else ids.numel(),k)
+                    expected=self.baseline_projection(x,xs,w,rel,channel,ids,n,k,first,dtype)
+                    actual=torch.empty_like(expected)
+                    self.k._pair_expert_mma[(ids.numel(),triton.cdiv(n,32))](
+                        x,xs,w,rel,channel,self.lut,self.route,ids,actual,
+                        K=k,N=n,TOPK=ids.shape[-1],FIRST=first,BN=32,BK=64,
+                        num_warps=4,enable_fp_fusion=False)
+                    torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+                    if not first:
+                        self.k._pair_down_reuse[(ids.numel(),triton.cdiv(n,8))](
+                            x.view(torch.int32),xs,w,rel,channel,self.lut,self.route,ids,actual,
+                            K=k,N=n,TOPK=ids.shape[-1],BN=8,BK4=64,num_warps=4,enable_fp_fusion=False)
+                        torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+
     def test_gate_up_swiglu(self):
         triton=self.k.triton
         ids=torch.tensor([[6,1,4,0,7]],dtype=torch.long,device=self.device)
