@@ -36,8 +36,9 @@ GRAPH_MTP_SUITES=("mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","
 MTP_NEXT_SUITES=("mtp_prefill","mtp_pair_kernel","mtp_direct","mtp_combined")
 MTP_WEIGHT_SUITES=("mtp_weight_reuse","mtp_dense_pair","mtp_batch_head","mtp_next_combined")
 MTP_DIAGNOSTIC_SUITES=("mtp_repro","mtp_tuning","mtp_capture_control","mtp_capture_guard","mtp_hotpath")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES)
-AUTO_SUITES=MTP_DIAGNOSTIC_SUITES
+CLOCK_SUITES=("clock_graph","clock_mtp","clock_guarded")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES,*CLOCK_SUITES)
+AUTO_SUITES=CLOCK_SUITES
 LOADED_BENCHMARK_SHA256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 COLD_SUITES=("decode_optimization","projection_ablation","mtp_prefill")
 
@@ -66,14 +67,14 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
         return [dict(suite=name,allocator=backend,max_new_tokens=512,
                      repeats=2,timeout_minutes=60)
                 for name in AUTO_SUITES
-                for backend in (("cudaMallocAsync","native") if name in ("mtp_capture_control","mtp_capture_guard") else ("cudaMallocAsync",))]
+                for backend in ("cudaMallocAsync","native")]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
 
 
 def planned_runs(job,seed):
-    contexts=3 if job["suite"] in ("context_scaling","mtp_next_combined","mtp_repro") else 2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
+    contexts=3 if job["suite"] in ("context_scaling","mtp_next_combined","mtp_repro",*CLOCK_SUITES) else 2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
     return contexts*len(list(schedule(job["suite"],job["repeats"],seed)))
 
 
@@ -86,6 +87,13 @@ def cases(suite):
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
                 ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
                 ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite in CLOCK_SUITES:
+        fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
+        if suite=="clock_graph":
+            return [("graph",fast)]
+        if suite=="clock_mtp":
+            return [("mtp_next_large_graphs",{**fast,"mtp_override":"2_graph_next","decode_graph_group_size":4})]
+        return [("mtp_guarded_next",{**fast,"mtp_override":"2_graph_guarded_next","decode_graph_group_size":4})]
     if suite in MTP_DIAGNOSTIC_SUITES:
         fast=dict(decode_fast_sampling=True,decode_fast_ple=True,**group)
         def mtp(mode,**extra):
@@ -589,6 +597,21 @@ def summarize(workers):
                     item["speedup_"+metric]=item[key]/median(values)
         item["gpu_telemetry"]=[r.get("gpu_telemetry",{}) for r in rows]
         item["steady_gpu_telemetry"]=[r.get("steady_gpu_telemetry",{}) for r in rows]
+        if suite in CLOCK_SUITES:
+            audits=[r.get("clock_audit",{}).get("windows",{}).get("steady_decode") for r in rows]
+            valid=[a for a in audits if a is not None]
+            agreeing=[a for a in valid if not a["disagreement"]]
+            item["clock_audit_runs"]=len(valid)
+            item["clock_missing_runs"]=len(rows)-len(valid)
+            item["clock_disagreement_runs"]=sum(a["disagreement"] for a in valid)
+            item["clock_agreeing_runs"]=len(agreeing)
+            item["clock_audits"]=audits
+            item["clock_agreeing_median_tps"]={}
+            item["all_clock_median_tps"]={}
+            for candidates,key in ((valid,"all_clock_median_tps"),(agreeing,"clock_agreeing_median_tps")):
+                for source in sorted({k for a in candidates for k in a.get("tokens_per_second",{})}):
+                    item[key][source]=median(a["tokens_per_second"][source] for a in candidates
+                                              if source in a.get("tokens_per_second",{}))
         summary.append(item)
     return summary
 
@@ -640,6 +663,8 @@ def worker(request_path, result_path):
                 else "--disable-cuda-malloc"]
     result = {"requested_allocator": request["allocator"], "runs": [], "status": "starting"}
     atomic_json(result_path, result)
+    windows=None
+    audit_enabled=request["suite"] in CLOCK_SUITES
     try:
         # ComfyUI's import initializes model management and AIMDO without starting
         # the web server. Use its real loader and generation interfaces below.
@@ -665,6 +690,13 @@ def worker(request_path, result_path):
         atomic_json(result_path, result)
         if result["allocator"] != request["allocator"]:
             raise RuntimeError("Requested allocator differs from actual allocator")
+        if audit_enabled:
+            from qwen4.benchmark_clocks import WindowsQPC,ClockAudit,clock_audit,clock_metadata,calibration_probes
+            windows=WindowsQPC()
+            result["clock_metadata"]=clock_metadata()
+            result["clock_calibration_before"]=calibration_probes(device,windows)
+            result["windows_qpc_error"]=windows.error
+            atomic_json(result_path,result)
         structural, execution = split_execution_settings(validate_settings(**BASE))
         start = time.perf_counter()
         clip = build_clip(request["checkpoint"], {
@@ -685,7 +717,7 @@ def worker(request_path, result_path):
             prompts["long"] = "\n".join(
                 f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling."
                 for i in range(128)) + "\n" + request["prompt"]
-        if request["suite"] in ("mtp_next_combined","mtp_repro"):
+        if request["suite"] in ("mtp_next_combined","mtp_repro",*CLOCK_SUITES):
             prompts["varied_8k"]=varied_prefill_prompt(256,request["prompt"],request["seed"])
         reference = {}
         reference_logits = {}
@@ -726,6 +758,7 @@ def worker(request_path, result_path):
                 trace = []
                 hook = None
                 cache_probe=None
+                audit=ClockAudit(device,windows) if audit_enabled else None
                 try:
                     if cache_validation:
                         from qwen4.cache_validation import CacheProbe
@@ -758,12 +791,22 @@ def worker(request_path, result_path):
                         def force_next(_sampler,_logits):
                             return next(forced_ids)
                         sample_context=patch.object(DecodeSampler,"sample",force_next)
-                    with sample_context:
+                    if audit is not None:
+                        start_mark=audit.begin("full_request")
+                        began=start_mark["perf_counter_ns"]/1e9
+                        row["started_epoch"]=start_mark["realtime_ns"]/1e9
+                    audit_context=clock_audit(audit) if audit is not None else nullcontext()
+                    with sample_context,audit_context:
                         ids = clip.generate(tokens, do_sample=False, seed=request["seed"],
                                             max_length=limit, mtp=settings["mtp_override"])
-                    torch.cuda.synchronize(device)
-                    elapsed = time.perf_counter() - began
-                    row["ended_epoch"]=time.time()
+                    if audit is not None:
+                        end_mark=audit.end("full_request",len(ids))
+                        elapsed=end_mark["perf_counter_ns"]/1e9-began
+                        row["ended_epoch"]=end_mark["realtime_ns"]/1e9
+                    else:
+                        torch.cuda.synchronize(device)
+                        elapsed = time.perf_counter() - began
+                        row["ended_epoch"]=time.time()
                     if hook is not None:
                         hook.remove()
                         hook = None
@@ -819,14 +862,25 @@ def worker(request_path, result_path):
                     logger.removeHandler(handler)
                     row["log"] = "\n".join(handler.lines)
                     row.update(metrics(row["log"]))
+                    if audit is not None:
+                        row["clock_audit"]=audit.report()
+                        steady=row["clock_audit"]["windows"].get("steady_decode")
+                        row["steady_clock_disagreement"]=steady["disagreement"] if steady else None
+                        row["steady_clock_rates"]=steady.get("tokens_per_second",{}) if steady else {}
                     atomic_json(result_path, result)
             reference_logits.pop(context, None)
+        if audit_enabled:
+            result["clock_calibration_after"]=calibration_probes(device,windows)
+            result["windows_qpc_error"]=windows.error
         result["status"] = "completed"
         atomic_json(result_path, result)
     except BaseException:
         result.update(status="error", error=traceback.format_exc())
         atomic_json(result_path, result)
         raise
+    finally:
+        if windows is not None:
+            windows.close()
 
 
 class Qwen4Benchmark:
@@ -836,7 +890,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES, *CLOCK_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
@@ -889,7 +943,7 @@ class Qwen4Benchmark:
             job["planned_runs"]=planned_runs(job,seed)
         choices=list(dict.fromkeys(job["allocator"] for job in plan))
         total_runs=sum(job["planned_runs"] for job in plan)
-        report = dict(schema_version=3, benchmark_source_sha256=LOADED_BENCHMARK_SHA256, suite=suite, model=clip_name,
+        report = dict(schema_version=4, benchmark_source_sha256=LOADED_BENCHMARK_SHA256, suite=suite, model=clip_name,
                       model_bytes=st.st_size, model_mtime_ns=st.st_mtime_ns,
                       comfy_revision=revision(root), native_llm_revision=revision(repo),
                       versions=versions(), max_new_tokens=None if suite=="auto" else max_new_tokens,

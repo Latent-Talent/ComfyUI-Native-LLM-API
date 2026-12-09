@@ -166,24 +166,30 @@ def compare_boundaries(start,end,tokens=0,cuda_seconds=None,frequency=None):
             invalid.append("windows_qpc_order")
     # CPU process time is diagnostic, not elapsed wall time. perf_counter
     # and monotonic often alias one Linux clock, so agreement is not a vote.
-    comparable={k:v for k,v in elapsed.items() if k!="process_cpu"}
+    comparable={k:v for k,v in elapsed.items() if k not in ("process_cpu","windows_qpc_midpoint")}
     spread=(max(comparable.values())/min(comparable.values())-1) if len(comparable)>1 else None
     host_reference=comparable.get("monotonic_raw",comparable.get("perf_counter"))
     tolerance=max(.025,.02*host_reference) if host_reference is not None else .025
     disagree=bool(invalid) or (len(comparable)>1 and max(comparable.values())-min(comparable.values())>tolerance)
     outside_qpc=[]
+    qpc_status="unavailable"
     if bounds:
         lo,hi=bounds["lower_seconds"],bounds["upper_seconds"]
         outside_qpc=[k for k,v in comparable.items() if k!="windows_qpc_midpoint"
                      and not lo-tolerance<=v<=hi+tolerance]
         disagree=disagree or bool(outside_qpc)
+        qpc_status=("disagrees" if outside_qpc else
+                    "wide_bracket" if hi-lo>2*tolerance else "consistent")
     result=dict(tokens=tokens,seconds=elapsed,relative_spread=spread,
                 tolerance_seconds=tolerance,disagreement=disagree,
-                invalid_clocks=invalid,windows_qpc_bounds=bounds,
+                invalid_clocks=invalid,windows_qpc_bounds=bounds,windows_qpc_status=qpc_status,
                 outside_windows_qpc_bounds=outside_qpc,
                 start=start,end=end)
     if tokens:
-        result["tokens_per_second"]={k:tokens/v for k,v in comparable.items()}
+        result["tokens_per_second"]={k:tokens/v for k,v in elapsed.items() if k!="process_cpu" and v>0}
+        if bounds and bounds["lower_seconds"]>0:
+            result["windows_qpc_tps_bounds"]={"lower":tokens/bounds["upper_seconds"],
+                                             "upper":tokens/bounds["lower_seconds"]}
     return result
 
 

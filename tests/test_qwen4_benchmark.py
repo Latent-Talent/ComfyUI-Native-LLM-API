@@ -38,17 +38,57 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["mtp_repro","mtp_tuning","mtp_capture_control","mtp_capture_control","mtp_capture_guard","mtp_capture_guard","mtp_hotpath"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*7)
-        self.assertEqual([p["repeats"] for p in plan],[2]*7)
-        self.assertEqual([p["allocator"] for p in plan],["cudaMallocAsync","cudaMallocAsync","cudaMallocAsync","native","cudaMallocAsync","native","cudaMallocAsync"])
-        self.assertEqual([planned_runs(p,42) for p in plan],[36,24,6,6,6,6,24])
+        self.assertEqual([p["suite"] for p in plan],["clock_graph","clock_graph","clock_mtp","clock_mtp","clock_guarded","clock_guarded"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*6)
+        self.assertEqual([p["repeats"] for p in plan],[2]*6)
+        self.assertEqual([p["allocator"] for p in plan],["cudaMallocAsync","native"]*3)
+        self.assertEqual([planned_runs(p,42) for p in plan],[9]*6)
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_clock_audit_disagreement(self):
+        from qwen4.benchmark_clocks import compare_boundaries
+        start={"host":{"perf_counter_ns":1_000_000_000,"monotonic_ns":1_000_000_000,
+                       "monotonic_raw_ns":1_000_000_000,"realtime_ns":100_000_000_000},
+               "qpc_before":999,"qpc_after":1001}
+        end={"host":{"perf_counter_ns":3_000_000_000,"monotonic_ns":3_000_000_000,
+                     "monotonic_raw_ns":3_000_000_000,"realtime_ns":102_000_000_000},
+             "qpc_before":2999,"qpc_after":3001}
+        good=compare_boundaries(start,end,200,2.0,1000)
+        self.assertFalse(good["disagreement"])
+        self.assertEqual(good["tokens_per_second"]["perf_counter"],100)
+        self.assertEqual(good["windows_qpc_status"],"consistent")
+        self.assertAlmostEqual(good["windows_qpc_bounds"]["lower_seconds"],1.998)
+        end["host"]["perf_counter_ns"]=4_000_000_000
+        bad=compare_boundaries(start,end,200,2.0,1000)
+        self.assertTrue(bad["disagreement"])
+        self.assertIn("perf_counter",bad["outside_windows_qpc_bounds"])
+        self.assertAlmostEqual(bad["tokens_per_second"]["perf_counter"],200/3)
+        end["host"]["perf_counter_ns"]=3_000_000_000
+        end["qpc_after"]=3200
+        uncertain=compare_boundaries(start,end,200,2.0,1000)
+        self.assertFalse(uncertain["disagreement"])
+        self.assertEqual(uncertain["windows_qpc_status"],"wide_bracket")
+        missing=compare_boundaries(start,{"host":end["host"]},200,2.0,1000)
+        self.assertIsNone(missing["windows_qpc_bounds"])
+
+    def test_clock_audit_cpu_window(self):
+        from types import SimpleNamespace
+        from qwen4.benchmark_clocks import ClockAudit,clock_audit,begin_window,end_window
+        import time
+        device=SimpleNamespace(type="cpu")
+        audit=ClockAudit(device)
+        self.assertIsNone(begin_window("x",device))
+        with clock_audit(audit):
+            begin_window("x",device)
+            time.sleep(.01)
+            end_window("x",1)
+        self.assertGreater(audit.report()["windows"]["x"]["seconds"]["perf_counter"],0)
+        self.assertFalse(audit.report()["unfinished_windows"])
 
     def test_external_telemetry(self):
         from qwen4.benchmark_telemetry import parse_rows,summarize_samples
