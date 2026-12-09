@@ -171,12 +171,77 @@ def single_pair_checked(module,fast,ref,q,k,v,g,beta,state,middle,stats):
     return baseline
 
 
-def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,recurrent_step=False,recording_pair=False,single_pair=False):
+def block_recurrence(module,fast,ref,q,k,v,g,beta,state,stats):
+    """Validate every retained boundary before enabling a fused block kernel."""
+    key=(q.device,q.dtype,tuple(q.shape),tuple(v.shape),state.dtype)
+    decisions=getattr(module,"_qwen4_block_checks",None)
+    if decisions is None:
+        decisions=module._qwen4_block_checks={}
+    count=decisions.get(key,0)
+    def run(fn,first=None):
+        h=state
+        outputs=[]
+        states=[]
+        for i in range(q.shape[1]):
+            kernel=first if i==0 and first is not None else fn
+            y,h=kernel(q[:,i:i+1].contiguous(),k[:,i:i+1].contiguous(),
+                       v[:,i:i+1].contiguous(),g=g[:,i:i+1].contiguous(),
+                       beta=beta[:,i:i+1].contiguous(),initial_state=h,
+                       output_final_state=True,use_qk_l2norm_in_kernel=True)
+            outputs.append(y)
+            states.append(h)
+        return torch.cat(outputs,dim=1),states
+    if count==-2:
+        stats["block_reference"]+=1
+        return run(ref.torch_recurrent_gated_delta_rule,ref.torch_chunk_gated_delta_rule)
+    from .kernel_errors import fatal_cuda_error
+    from .pair_delta import block_delta
+    if count>=2:
+        try:
+            result=block_delta(q,k,v,g,beta,state)
+            stats["block_fused"]+=1
+            return result
+        except Exception as exc:
+            if fatal_cuda_error(exc):
+                raise
+            decisions[key]=-1
+            count=-1
+    try:
+        baseline=run(fast)
+        if count==0:
+            reference=run(ref.torch_recurrent_gated_delta_rule,ref.torch_chunk_gated_delta_rule)
+            for a,b in zip(baseline[1],reference[1]):
+                check_chunk_parity((baseline[0],a),(reference[0],b))
+    except Exception as exc:
+        if fatal_cuda_error(exc):
+            raise
+        decisions[key]=-2
+        stats["block_reference"]+=1
+        LOG.warning("Qwen4 block FLA rejected layer=%s: %s",module.layer_idx,str(exc).splitlines()[0])
+        return run(ref.torch_recurrent_gated_delta_rule,ref.torch_chunk_gated_delta_rule)
+    stats["block_fla"]+=1
+    if count>=0 and q.shape[1]>1:
+        try:
+            actual=block_delta(q,k,v,g,beta,state)
+            for a,b in zip(actual[1],baseline[1]):
+                check_chunk_parity((actual[0],a),(baseline[0],b))
+            decisions[key]=count+1
+            if count+1==2:
+                stats["block_fused_verified"]+=1
+        except Exception as exc:
+            if fatal_cuda_error(exc):
+                raise
+            decisions[key]=-1
+            stats["block_fused_rejected"]+=1
+    return baseline
+
+
+def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,recurrent_step=False,recording_pair=False,single_pair=False,recording_block=False):
     # Mirrors pinned Qwen4MoeTextGatedDeltaNet.forward for seq_len>1,
     # ordinary (non-recording) cache, no packed/variable-length inputs.
     b,t,_=hidden_states.shape
     recurrent=cache.get_recurrent_state(module.layer_idx,state_idx=0)
-    if recurrent_step and not recording_pair:
+    if recurrent_step and not recording_pair and not recording_block:
         from .decode_quant import shared_decode_projections
         mixed,z,beta,a=shared_decode_projections(
             module,"deltanet",hidden_states,
@@ -199,7 +264,9 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
     v=v.reshape(b,t,-1,module.head_v_dim)
     g=-module.A_log.float().exp()*F.softplus(a.float()+module.dt_bias)
     inplace=False
-    if recording_pair:
+    if recording_block:
+        y,state=block_recurrence(module,fast,ref,q,k,v,g,beta,recurrent,stats)
+    elif recording_pair:
         layer=cache.layers[module.layer_idx]
         middle=getattr(layer,"_qwen4_pair_recurrent",None)
         if single_pair and middle is not None:
@@ -222,7 +289,7 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
 
 
 @contextmanager
-def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=False,single_pair=False):
+def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=False,single_pair=False,recording_block=False):
     stats=Counter()
     if mode!="fla" or device.type!="cuda":
         yield stats
@@ -254,11 +321,15 @@ def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=
                       and hidden_states.ndim==3 and hidden_states.shape[1]==2
                       and (fixed or (cache.is_recording_past(self.layer_idx)
                       and cache.get_recurrent_states_to_keep(self.layer_idx)==1)))
+                block=(recording_block and recurrent_step and cache is not None
+                       and hidden_states.ndim==3 and 2<=hidden_states.shape[1]<=32
+                       and cache.is_recording_past(self.layer_idx)
+                       and cache.get_recurrent_states_to_keep(self.layer_idx)==hidden_states.shape[1]-1)
                 if (self.training or not hidden_states.is_cuda or hidden_states.ndim!=3
-                        or (hidden_states.shape[1]!=1 and not pair if recurrent_step else hidden_states.shape[1]<2)
+                        or (hidden_states.shape[1]!=1 and not pair and not block if recurrent_step else hidden_states.shape[1]<2)
                         or cache is None or attention_mask is not None
                         or (recurrent_step and cache.get_recurrent_state(self.layer_idx,state_idx=0) is None)
-                        or (not pair and (cache.is_recording_past(self.layer_idx)
+                        or (not pair and not block and (cache.is_recording_past(self.layer_idx)
                             or cache.get_recurrent_states_to_keep(self.layer_idx)))
                         or any(kwargs.get(k) is not None for k in
                                ("cu_seq_lens_q","cu_seq_lens_k","seq_idx","cache_params"))
@@ -273,7 +344,7 @@ def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=
                     stats["reference"]+=1
                     return _original(hidden_states,cache=cache,attention_mask=attention_mask,**kwargs)
                 return _ordinary_prefill(self,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,
-                                         recurrent_step=recurrent_step,recording_pair=pair,single_pair=single_pair)
+                                         recurrent_step=recurrent_step,recording_pair=pair,single_pair=single_pair,recording_block=block)
             mod.forward=MethodType(wrapped,mod)
         yield stats
     finally:

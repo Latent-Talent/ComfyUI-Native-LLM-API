@@ -10,7 +10,8 @@ import logging
 import math
 import os
 from contextlib import contextmanager, ExitStack, nullcontext
-from time import perf_counter, time as epoch_time
+from time import time as epoch_time
+from .performance_clock import performance_seconds as perf_counter,audit_seconds
 
 import torch
 from torch import nn
@@ -64,6 +65,8 @@ class Qwen4MTPTextEncoder(nn.Module):
                 x=layer(x,position_embeddings=rope,attention_mask=mask,cache=cache)
         else:
             x=layer(x,position_embeddings=rope,attention_mask=mask,cache=cache)
+        if readout=="recursive":
+            return self.hyper_connection_mixer(x[:,-1:,:]),x[:,-1:,:].clone()
         return self.hyper_connection_mixer(x[:, -1:, :]) if readout else None
 
 
@@ -292,7 +295,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         transaction=None
         target_steps=draft_steps=0
         draft_compiled=False
-        optimized_prefill=graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
+        from .block_speculation import BLOCK_MODES,run_block_decode
+        block_mode=graph_variant in BLOCK_MODES
+        optimized_prefill=block_mode or graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
         direct_pair=graph_variant in ("direct","combined",*NEXT_VARIANTS)
         reuse_gate=graph_variant in ("reuse","next","guarded_next","hotpath_next")
         dense_pair=graph_variant in ("dense","next","guarded_next","hotpath_next")
@@ -472,6 +477,13 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             LOG.info("Qwen4 MTP prefill: %d tokens in %.3fs (%.2f tokens/s)",
                      len(history), decode_started - started,
                      len(history) / max(decode_started - started, 1e-9))
+            if block_mode:
+                if not greedy_plain or device.type!="cuda":
+                    raise RuntimeError("Multi-token verification requires plain greedy CUDA decoding")
+                timing.active=True
+                return run_block_decode(runtime,draft,cache,draft_cache,history,max_length,device,
+                         sample(logits,history),last,captured,target_impl,target_prefix,embeddings,report,
+                         interrupt,graph_variant,decode_started)
             if graph_variant is not None:
                 from .decode_compiler import DecodeCompiler
                 from .speculative_cache import SpeculativePairCache
@@ -595,7 +607,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                  "switching to ordinary decode" if disabled else "retaining MTP")
                     if proposed_count>=16 and steady_started is None:
                         mark=begin_window("steady_decode",device)
-                        steady_started=mark["perf_counter_ns"]/1e9 if mark is not None else clock()
+                        steady_started=audit_seconds(mark) if mark is not None else clock()
                         steady_epoch=mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
                         steady_count=len(generated)
                     if proposed_count % 16 == 0:
@@ -605,7 +617,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                  len(generated) / max(perf_counter() - decode_started, 1e-9))
             if steady_started is not None:
                 mark=end_window("steady_decode",len(generated)-steady_count)
-                steady_ended=mark["perf_counter_ns"]/1e9 if mark is not None else clock()
+                steady_ended=audit_seconds(mark) if mark is not None else clock()
                 steady_end_epoch=mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
         elapsed = clock() - decode_started
         if steady_ended is not None and len(generated)>steady_count:

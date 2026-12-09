@@ -9,7 +9,8 @@ import os
 from collections import Counter, defaultdict
 import math
 from contextlib import ExitStack, contextmanager, nullcontext
-from time import perf_counter, time as epoch_time
+from time import time as epoch_time
+from .performance_clock import performance_seconds as perf_counter,audit_seconds
 import re
 import threading
 import weakref
@@ -843,7 +844,8 @@ class Qwen4TextEncoder(nn.Module):
                               "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full","2_graph_fused",
                               "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined",
                               "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next",
-                              "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next"):
+                              "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next",
+                              "block4","block8","block16","block32","lookup16","lookup32"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
                 from .mtp import run_mtp
@@ -866,10 +868,14 @@ class Qwen4TextEncoder(nn.Module):
                         # Auxiliary admission may have evicted the text model.
                         load_managed([patcher], scratch)
                     if draft is not None:
-                        LOG.info("Qwen4 MTP: enabled (one draft token per target verification)")
+                        LOG.info("Qwen4 MTP: enabled mode=%s",mode)
                         plain_greedy=(not do_sample and
                                       (repetition_penalty<=0 or repetition_penalty==1) and presence_penalty==0)
-                        fast_mtp_sampling=mode in ("2_graph_hotpath","2_graph_hotpath_next") and self.decode_fast_sampling and plain_greedy
+                        from .block_speculation import BLOCK_MODES
+                        if mode in BLOCK_MODES and (not plain_greedy or device.type!="cuda" or self.cache_mode=="paged"):
+                            LOG.warning("Qwen4 block speculation requires plain greedy CUDA and resident cache; using guarded pair MTP")
+                            mode="2_graph_guarded_next"
+                        fast_mtp_sampling=mode in ("2_graph_hotpath","2_graph_hotpath_next",*BLOCK_MODES) and self.decode_fast_sampling and plain_greedy
                         LOG.info("Qwen4 MTP greedy fast sampling: %s",fast_mtp_sampling)
                         def sample(scores, seen):
                             if fast_mtp_sampling:
@@ -881,7 +887,7 @@ class Qwen4TextEncoder(nn.Module):
                                             adaptive=mode == "auto",
                                             pair_fla=mode in ("2_fla","2_fla_gemm") or mode.startswith("2_graph_"),
                                             pair_gemm=mode in ("2_gemm","2_fla_gemm"),
-                                            graph_variant=mode.removeprefix("2_graph_") if mode.startswith("2_graph_") else None,
+                                            graph_variant=mode.removeprefix("2_graph_") if mode.startswith("2_graph_") else mode if mode in BLOCK_MODES else None,
                                             dynamic=dynamic,
                                             greedy_plain=(not do_sample and
                                                 (repetition_penalty<=0 or repetition_penalty==1)
@@ -1037,7 +1043,7 @@ class Qwen4TextEncoder(nn.Module):
                     report_generated_tokens(generated)
                     if len(generated) == steady_cutoff:
                         mark=begin_window("steady_decode",device)
-                        steady_started = mark["perf_counter_ns"]/1e9 if mark is not None else perf_counter()
+                        steady_started = audit_seconds(mark) if mark is not None else perf_counter()
                         steady_epoch = mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
                         steady_tokens = len(generated)
                     if len(generated) % 32 == 0:
@@ -1091,7 +1097,7 @@ class Qwen4TextEncoder(nn.Module):
                     ple_decode_hits += stats["cache_hits"]
                     ple_decode_reads += stats["backing_reads"]
             mark=end_window("steady_decode",len(generated)-steady_tokens) if steady_started is not None else None
-            finished = mark["perf_counter_ns"]/1e9 if mark is not None else clock()
+            finished = audit_seconds(mark) if mark is not None else clock()
             finished_epoch = mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
             timing.report()
             from .optimization_policy import tuning_policy, shared_decode_mode

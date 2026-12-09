@@ -26,6 +26,16 @@ _PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
 _PAIR_GEMM = ContextVar("qwen4_mtp_pair_gemm",default=False)
 _PAIR_FUSED = ContextVar("qwen4_mtp_pair_fused",default=False)
 _PAIR_REUSE = ContextVar("qwen4_mtp_pair_reuse",default=False)
+_BLOCK_EXPERTS = ContextVar("qwen4_block_experts",default=False)
+
+
+@contextmanager
+def block_expert_mode(enabled):
+    token=_BLOCK_EXPERTS.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _BLOCK_EXPERTS.reset(token)
 
 
 @contextmanager
@@ -52,7 +62,7 @@ def mtp_pair_fused(enabled):
 
 
 def fused_rows(rows):
-    return rows==1 or (rows==2 and _PAIR_FUSED.get())
+    return rows==1 or (rows==2 and _PAIR_FUSED.get()) or (_BLOCK_EXPERTS.get() and 2<=rows<=8)
 
 
 def use_grouped_gemm(rows):
@@ -1087,7 +1097,7 @@ def _try_fused_down(down, middle, ids, scores, dtype):
     k, n = geometry[:2]
     key = (str(middle.device), k, n, ids.shape[-1], str(dtype),
            str(scores.dtype), str(geometry[5].dtype), bank.num_experts,tuning_policy(),ids.shape[0])
-    decision_attr="_qwen4_fused_down_decision"+("_robust" if tuning_policy()=="robust" else "")+("_pair" if ids.shape[0]==2 else "")
+    decision_attr="_qwen4_fused_down_decision"+("_robust" if tuning_policy()=="robust" else "")+("_pair" if ids.shape[0]==2 else "_block"+str(ids.shape[0]) if ids.shape[0]>2 else "")
     decision = getattr(down, decision_attr, None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error
@@ -1201,7 +1211,7 @@ def _try_fused_gate(gate, x, ids, activation):
         return None
     key = (str(x.device),geometry[0],geometry[1],ids.shape[-1],
            str(x.dtype),str(geometry[5].dtype),bank.num_experts,tuning_policy(),ids.shape[0],reuse_pair_gate(ids))
-    decision_attr="_qwen4_fused_gate_decision"+("_robust" if tuning_policy()=="robust" else "")+("_reuse" if reuse_pair_gate(ids) else "_pair" if ids.shape[0]==2 else "")
+    decision_attr="_qwen4_fused_gate_decision"+("_robust" if tuning_policy()=="robust" else "")+("_reuse" if reuse_pair_gate(ids) else "_pair" if ids.shape[0]==2 else "_block"+str(ids.shape[0]) if ids.shape[0]>2 else "")
     decision = getattr(gate,decision_attr,None)
     capture = torch.cuda.is_current_stream_capturing()
     from .kernel_errors import fatal_cuda_error

@@ -8,7 +8,7 @@ synchronization. Keep a fixed-size sample rather than growing per-token state.
 """
 import logging
 import os
-from time import perf_counter
+from .performance_clock import performance_seconds as perf_counter
 import torch
 
 LOG=logging.getLogger("native_llm_api.qwen4.decode_timing")
