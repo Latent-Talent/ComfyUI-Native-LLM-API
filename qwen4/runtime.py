@@ -993,6 +993,7 @@ class Qwen4TextEncoder(nn.Module):
             ple_decode_ms = 0.
             ple_decode_steps = 0
             ple_decode_hits = ple_decode_reads = 0
+            from .benchmark_clocks import begin_window,end_window
             steady_started = None
             steady_tokens = 0
             # Automatically obtain one actual GPU activity trace after graph
@@ -1035,8 +1036,9 @@ class Qwen4TextEncoder(nn.Module):
                     sampler.append(nxt)
                     report_generated_tokens(generated)
                     if len(generated) == steady_cutoff:
-                        steady_started = perf_counter()
-                        steady_epoch = epoch_time()
+                        mark=begin_window("steady_decode",device)
+                        steady_started = mark["perf_counter_ns"]/1e9 if mark is not None else perf_counter()
+                        steady_epoch = mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
                         steady_tokens = len(generated)
                     if len(generated) % 32 == 0:
                         elapsed = perf_counter() - decode_started
@@ -1088,8 +1090,9 @@ class Qwen4TextEncoder(nn.Module):
                     ple_decode_steps += 1
                     ple_decode_hits += stats["cache_hits"]
                     ple_decode_reads += stats["backing_reads"]
-            finished = clock()
-            finished_epoch = epoch_time()
+            mark=end_window("steady_decode",len(generated)-steady_tokens) if steady_started is not None else None
+            finished = mark["perf_counter_ns"]/1e9 if mark is not None else clock()
+            finished_epoch = mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
             timing.report()
             from .optimization_policy import tuning_policy, shared_decode_mode
             shared_groups = 0 if shared_decode_mode()=="native" else sum(

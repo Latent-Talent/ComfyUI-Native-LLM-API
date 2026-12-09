@@ -304,6 +304,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         dispatch_before=pair_dispatch_snapshot(model)
         prefill_embedding=None
         prefill_wait_ms=prefill_reads=prefill_hits=0
+        from .benchmark_clocks import begin_window,end_window
         steady_started=None
         steady_count=0
         steady_ended=None
@@ -593,8 +594,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                  emitted/max(elapsed,1e-9), baseline_tokens/max(baseline_seconds,1e-9),
                                  "switching to ordinary decode" if disabled else "retaining MTP")
                     if proposed_count>=16 and steady_started is None:
-                        steady_started=clock()
-                        steady_epoch=epoch_time()
+                        mark=begin_window("steady_decode",device)
+                        steady_started=mark["perf_counter_ns"]/1e9 if mark is not None else clock()
+                        steady_epoch=mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
                         steady_count=len(generated)
                     if proposed_count % 16 == 0:
                         LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
@@ -602,8 +604,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                  100 * accepted_count / proposed_count,
                                  len(generated) / max(perf_counter() - decode_started, 1e-9))
             if steady_started is not None:
-                steady_ended=clock()
-                steady_end_epoch=epoch_time()
+                mark=end_window("steady_decode",len(generated)-steady_count)
+                steady_ended=mark["perf_counter_ns"]/1e9 if mark is not None else clock()
+                steady_end_epoch=mark["realtime_ns"]/1e9 if mark is not None else epoch_time()
         elapsed = clock() - decode_started
         if steady_ended is not None and len(generated)>steady_count:
             steady_seconds=steady_ended-steady_started
