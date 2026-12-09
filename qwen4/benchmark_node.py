@@ -43,8 +43,9 @@ PAIR_FAST_SUITES=("fast_pair_control","fast_pair_span","fast_pair_draft","fast_p
                   "fast_pair_reuse_down","fast_pair_tensorcore","fast_pair_rollback","fast_pair_ple","fast_pair_cycle")
 PAIR_CONFIRM_SUITES=("confirm_pair_control","confirm_pair_ple","confirm_pair_deferred","confirm_pair_ple_span","confirm_pair_ple_deferred","confirm_pair_ple_deferred_span","confirm_pair_hot","confirm_pair_legacy")
 PAIR_CONFIRM_LONG=("confirm_pair_control","confirm_pair_ple_deferred","confirm_pair_ple_deferred_span")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES,*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES)
-AUTO_SUITES=PAIR_CONFIRM_SUITES
+ENCODER_SPEED_SUITES=("encoder_control","encoder_mapped","encoder_lazy","encoder_bundle","encoder_bundle_lazy","encoder_bundle_mapped")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES,*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES,*ENCODER_SPEED_SUITES)
+AUTO_SUITES=ENCODER_SPEED_SUITES
 LOADED_BENCHMARK_SHA256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 COLD_SUITES=("decode_optimization","projection_ablation","mtp_prefill")
 
@@ -70,11 +71,9 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     processes for each suite isolate failures and keep timing caches local.
     """
     if suite=="auto":
-        return [dict(suite=name,allocator=backend,max_new_tokens=256,
+        return [dict(suite=name,allocator="native",max_new_tokens=256,
                      repeats=2,timeout_minutes=12)
-                for name in AUTO_SUITES
-                for backend in (("native","cudaMallocAsync") if name in
-                                ("confirm_pair_control","confirm_pair_ple_deferred_span") else ("native",))]
+                for name in AUTO_SUITES]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
@@ -94,6 +93,18 @@ def cases(suite):
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
                 ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
                 ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite in ENCODER_SPEED_SUITES:
+        common=dict(decode_fast_sampling=True,decode_fast_ple=True,
+                    decode_graph_group_size=4,kernel_tuning="robust",
+                    mtp_override="2_graph_ple_deferred")
+        variants={
+            "encoder_control":{},
+            "encoder_mapped":{"host_embedding_mode":"mapped"},
+            "encoder_lazy":{"host_embedding_mode":"lazy"},
+            "encoder_bundle":{"mtp_override":"2_graph_ple_deferred_bundle"},
+            "encoder_bundle_lazy":{"mtp_override":"2_graph_ple_deferred_bundle","host_embedding_mode":"lazy"},
+            "encoder_bundle_mapped":{"mtp_override":"2_graph_ple_deferred_bundle","host_embedding_mode":"mapped"}}
+        return [("pair" if suite=="encoder_control" else suite,{**common,**variants[suite]})]
     if suite in PAIR_CONFIRM_SUITES:
         common=dict(decode_fast_sampling=True,decode_fast_ple=True,
                     decode_graph_group_size=4,kernel_tuning="robust",
@@ -462,6 +473,10 @@ def metrics(log):
         if b>a:
             result["steady_started_epoch"]=a
             result["steady_ended_epoch"]=b
+    admission=re.findall(r"Qwen4 native PLE admission: populated ([\d.]+) GiB in ([\d.]+)s; resident ([\d.]+)/([\d.]+) GiB",log)
+    if admission:
+        result["ple_admission_seconds"]=sum(float(m[1]) for m in admission)
+        result["ple_admitted_gib"]=sum(float(m[0]) for m in admission)
     prefill=re.findall(r"Qwen4 MTP prefill breakdown: target ([\d.]+)s; draft ([\d.]+)s",log)
     if prefill:
         target,draft=prefill[-1]
@@ -627,7 +642,7 @@ def summarize(workers):
     summary = []
     speed_controls={}
     for (suite,backend,context,case,condition),rows in groups.items():
-        if suite in ("speed_pair","speed_pair_async","fast_pair_control","confirm_pair_control") and case=="pair":
+        if suite in ("speed_pair","speed_pair_async","fast_pair_control","confirm_pair_control","encoder_control") and case=="pair":
             speed_controls[(backend,context,rows[0].get("prompt_sha256"))]=rows
     for (suite,backend, context, case, cache_condition), rows in groups.items():
         item = dict(suite=suite,allocator=backend, context=context, case=case,cache_condition=cache_condition,
@@ -640,7 +655,8 @@ def summarize(workers):
                        "mtp_prefill_tokens_per_second", "mtp_decode_seconds",
                        "prompt_processing_tokens_per_second","mtp_target_prefill_seconds",
                        "mtp_draft_prefill_seconds","prefill_ple_hit_rate","prefill_ple_backing_reads",
-                       "prefill_exposed_host_wait_ms","block_emitted_per_cycle","block_verified_width","verified_steady_tps"):
+                       "prefill_exposed_host_wait_ms","block_emitted_per_cycle","block_verified_width","verified_steady_tps",
+                       "first_token_seconds","ple_native_committed_bytes","ple_admission_seconds"):
             values = [r[metric] for r in rows if metric in r]
             if values:
                 item["median_" + metric] = median(values)
@@ -698,7 +714,10 @@ def summarize(workers):
                     item["speedup_"+metric]=item[key]/median(values)
         item["gpu_telemetry"]=[r.get("gpu_telemetry",{}) for r in rows]
         item["steady_gpu_telemetry"]=[r.get("steady_gpu_telemetry",{}) for r in rows]
-        if suite in (*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES):
+        if suite in (*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES,*ENCODER_SPEED_SUITES):
+            if suite in ENCODER_SPEED_SUITES:
+                item["host_embedding_modes_actual"]=[r.get("host_embedding_mode_actual") for r in rows]
+                item["pair_bundle_dispatches"]=[r.get("mtp_request_dispatch",{}).get("pair_bundle_dispatches",0) for r in rows]
             item["mtp_request_dispatch"]=[r.get("mtp_request_dispatch",{}) for r in rows]
             item["mtp_batched_rollback_count"]=[r.get("mtp_batched_rollback_count",0) for r in rows]
             item["mtp_batched_rollback_groups"]=[r.get("mtp_batched_rollback_groups",0) for r in rows]
@@ -734,11 +753,11 @@ def summarize(workers):
                                          item["verified_speedup_vs_pair"]>=1.03 and
                                          len(item["verified_steady_rates"])==len(rows) and
                                          all(v is not None for v in item["verified_steady_rates"]))
-                    if suite in PAIR_CONFIRM_SUITES:
+                    if suite in (*PAIR_CONFIRM_SUITES,*ENCODER_SPEED_SUITES):
                         item["screen_pass"]=(item["screen_pass"] and len(rows)>=2 and len(baseline)>=2
                                              and len(baseline)==len(control) and item["pair_control_repeat_parity"])
                         item["repeat_speed_range_tps"]=[min(item["verified_steady_rates"]),max(item["verified_steady_rates"])] if all(v is not None for v in item["verified_steady_rates"]) else None
-        if suite in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES):
+        if suite in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES,*ENCODER_SPEED_SUITES):
             audits=[r.get("clock_audit",{}).get("windows",{}).get("steady_decode") for r in rows]
             valid=[a for a in audits if a is not None]
             agreeing=[a for a in valid if not a["disagreement"]]
@@ -806,6 +825,8 @@ def benchmark_result_line(row):
     prefill=row.get("prompt_processing_tokens_per_second",row.get("prefill_tokens_per_second"))
     acceptance=row.get("mtp_acceptance_rate")
     extra=f" | MTP acceptance={100*acceptance:.1f}%" if isinstance(acceptance,(int,float)) else ""
+    if isinstance(row.get("first_token_seconds"),(int,float)):
+        extra+=f" | first token={row['first_token_seconds']:.3f}s"
     return (f"{label} | steady={steady} | decode={rate(row.get('decode_tokens_per_second'))}"
             f" | prefill={rate(prefill)} | end-to-end={rate(row.get('wall_tokens_per_second'))}"
             f" | generated={row.get('generated_tokens','?')}{extra}")
@@ -844,7 +865,7 @@ def worker(request_path, result_path):
     result = {"requested_allocator": request["allocator"], "runs": [], "status": "starting"}
     atomic_json(result_path, result)
     windows=None
-    audit_enabled=request["suite"] in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES)
+    audit_enabled=request["suite"] in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES,*ENCODER_SPEED_SUITES)
     calibrate=request["suite"] in CLOCK_SUITES
     try:
         # ComfyUI's import initializes model management and AIMDO without starting
@@ -880,17 +901,24 @@ def worker(request_path, result_path):
                 result["clock_calibration_before"]=calibration_probes(device,windows)
             result["windows_qpc_error"]=windows.error
             atomic_json(result_path,result)
-        structural, execution = split_execution_settings(validate_settings(**BASE))
+        # Host residency is structural; choose it before constructing the CLIP.
+        loader_settings=BASE if request["suite"] not in ENCODER_SPEED_SUITES else {**BASE,**cases(request["suite"])[0][1]}
+        structural, execution = split_execution_settings(validate_settings(**loader_settings))
         start = performance_seconds()
         clip = build_clip(request["checkpoint"], {
             "ckpt_paths": [request["checkpoint"]],
             "embedding_directory": request["embeddings"],
             "model_options": {"qwen4_settings": structural}})
         result["clip_load_seconds"] = performance_seconds() - start
+        result["host_embedding_mode_requested"]=structural["host_embedding_mode"]
         if not clip.patcher.is_dynamic():
             raise RuntimeError("Benchmark requires native dynamic VRAM")
         prompts = {"short": request["prompt"]}
-        if request["suite"]=="mtp_prefill":
+        if request["suite"] in ENCODER_SPEED_SUITES:
+            # Varied prompts instead of the repeated 2K paragraph workload.
+            prompts={label:varied_prefill_prompt(n,request["prompt"],request["seed"])
+                     for label,n in (("varied_2k",64),("varied_8k",256))}
+        elif request["suite"]=="mtp_prefill":
             prompts={label:varied_prefill_prompt(n,request["prompt"],request["seed"])
                      for label,n in (("varied_short",64),("varied_long",256))}
         elif request["suite"]=="context_scaling":
@@ -932,6 +960,7 @@ def worker(request_path, result_path):
                            status="running")
                 if request["suite"] in COLD_SUITES:
                     row["cache_condition"]="cold_rows" if phase=="cold" else "warm_rows"
+                row["first_request_in_worker"]=not result["runs"]
                 result["runs"].append(row)
                 atomic_json(result_path, result)
                 LOG.info("Qwen4 benchmark %s %s %s repeat=%d (%d/%d)", request["allocator"],
@@ -979,9 +1008,25 @@ def worker(request_path, result_path):
                         began=audit_seconds(start_mark)
                         row["started_epoch"]=start_mark["realtime_ns"]/1e9
                     audit_context=clock_audit(audit) if audit is not None else nullcontext()
-                    with sample_context,audit_context:
+                    reporter_context=nullcontext()
+                    if request["suite"] in ENCODER_SPEED_SUITES:
+                        import qwen4.runtime as qruntime
+                        from unittest.mock import patch
+                        original_reporter=qruntime.get_token_reporter()
+                        def measured_reporter(values):
+                            if values and "first_token_seconds" not in row:
+                                row["first_token_seconds"]=performance_seconds()-began
+                            return original_reporter(values)
+                        reporter_context=patch.object(qruntime,"get_token_reporter",lambda:measured_reporter)
+                    with sample_context,audit_context,reporter_context:
                         ids = clip.generate(tokens, do_sample=False, seed=request["seed"],
                                             max_length=limit, mtp=settings["mtp_override"])
+                    if request["suite"] in ENCODER_SPEED_SUITES:
+                        runtime=clip.cond_stage_model
+                        row["host_embedding_mode_actual"]=runtime.host_embedding_mode
+                        store=getattr(runtime.transformer,"_qwen4_native_store",None)
+                        row["ple_native_committed_bytes"]=store.committed if store is not None else 0
+                        row["ple_native_capacity_bytes"]=store.capacity if store is not None else 0
                     if audit is not None:
                         end_mark=audit.end("full_request",len(ids))
                         elapsed=audit_seconds(end_mark)-began
@@ -1078,7 +1123,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES, *CLOCK_SUITES, *SPEED_SUITES, *PAIR_FAST_SUITES, *PAIR_CONFIRM_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES, *CLOCK_SUITES, *SPEED_SUITES, *PAIR_FAST_SUITES, *PAIR_CONFIRM_SUITES, *ENCODER_SPEED_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
@@ -1131,7 +1176,7 @@ class Qwen4Benchmark:
             job["planned_runs"]=planned_runs(job,seed)
         choices=list(dict.fromkeys(job["allocator"] for job in plan))
         total_runs=sum(job["planned_runs"] for job in plan)
-        report = dict(schema_version=7, benchmark_source_sha256=LOADED_BENCHMARK_SHA256, suite=suite, model=clip_name,
+        report = dict(schema_version=8, benchmark_source_sha256=LOADED_BENCHMARK_SHA256, suite=suite, model=clip_name,
                       model_bytes=st.st_size, model_mtime_ns=st.st_mtime_ns,
                       comfy_revision=revision(root), native_llm_revision=revision(repo),
                       versions=versions(), max_new_tokens=None if suite=="auto" else max_new_tokens,
@@ -1236,6 +1281,10 @@ class Qwen4Benchmark:
                             f.seek(max(0, log_path.stat().st_size - 65536))
                             entry["log_tail"] = f.read().decode("utf-8", errors="replace")
                     report["summary"] = summarize(report["workers"])
+                    report["startup_summary"]=[dict(suite=w["suite"],allocator=w["allocator"],
+                        clip_load_seconds=w.get("result",{}).get("clip_load_seconds"),
+                        **{k:r.get(k) for k in ("first_token_seconds","wall_seconds","ple_admission_seconds","ple_admitted_gib","host_embedding_mode_actual","ple_native_committed_bytes")})
+                        for w in report["workers"] for r in w.get("result",{}).get("runs",[]) if r.get("first_request_in_worker") and r.get("status")=="ok"]
                     if stage in PRECISION_SUITES:
                         report["parity_summary"] = summarize_parity(report["workers"])
                     atomic_json(report_path, report)

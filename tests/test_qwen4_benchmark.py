@@ -38,17 +38,26 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["confirm_pair_control","confirm_pair_control","confirm_pair_ple","confirm_pair_deferred","confirm_pair_ple_span","confirm_pair_ple_deferred","confirm_pair_ple_deferred_span","confirm_pair_ple_deferred_span","confirm_pair_hot","confirm_pair_legacy"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[256]*10)
-        self.assertEqual([p["repeats"] for p in plan],[2]*10)
-        self.assertEqual([p["allocator"] for p in plan],["native","cudaMallocAsync","native","native","native","native","native","cudaMallocAsync","native","native"])
-        self.assertEqual([planned_runs(p,42) for p in plan],[9,9,6,6,6,9,9,9,6,6])
+        self.assertEqual([p["suite"] for p in plan],["encoder_control","encoder_mapped","encoder_lazy","encoder_bundle","encoder_bundle_lazy","encoder_bundle_mapped"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[256]*6)
+        self.assertEqual([p["repeats"] for p in plan],[2]*6)
+        self.assertEqual([p["allocator"] for p in plan],["native"]*6)
+        self.assertEqual([planned_runs(p,42) for p in plan],[6]*6)
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_encoder_benchmark_settings(self):
+        from qwen4.benchmark_node import ENCODER_SPEED_SUITES
+        for suite in ENCODER_SPEED_SUITES:
+            _,changes=cases(suite)[0]
+            validate_settings(**{**BASE,**changes})
+        self.assertEqual(cases("encoder_lazy")[0][1]["host_embedding_mode"],"lazy")
+        self.assertEqual(cases("encoder_bundle_mapped")[0][1]["host_embedding_mode"],"mapped")
+        self.assertEqual(cases("encoder_bundle")[0][1]["mtp_override"],"2_graph_ple_deferred_bundle")
 
     def test_confirmation_combinations(self):
         from qwen4.benchmark_node import PAIR_CONFIRM_SUITES
