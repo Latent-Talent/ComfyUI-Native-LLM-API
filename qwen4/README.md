@@ -330,19 +330,25 @@ support.
 The ordinary ComfyUI **CLIPLoader** now selects the optimized profile for
 recognized converted Qwen4 v2 checkpoints in native dynamic VRAM mode.
 No ComfyUI core changes or checkpoint reconversion are needed. The profile
-matches encoder_bundle_mapped: mapped host embeddings, preallocated KV,
+matches fast_pair_ple, the configuration that measured 109.54 verified
+steady tokens/s on the RTX 4090: automatic host PLE admission, preallocated KV,
 whole expert banks, 1024-token pipelined prefill, shared INT8 projections,
 FLA, robust kernel tuning and graph decode.
 
-Automatic MTP selects 2_graph_ple_deferred_bundle on text-only plain greedy
-requests with native CUDA, an MTP head, FLA and at least 128 requested
-output tokens. Sampling, penalties, media, profiling, short requests,
-missing dependencies and cudaMallocAsync retain ordinary decoding.
-Explicit MTP choices are respected. CPU/full loaders and explicit legacy
-cache/page/profile environment overrides retain their compatible settings.
-Mapped PLE saves the eager host allocation, not necessarily OS page-cache RAM;
-cold mmap faults can still be expensive. Benchmarks establish greedy parity
-against the optimized pair control, not universal parity.
+Automatic MTP selects 2_graph_ple_stage for text-only requests with native
+CUDA, an MTP head, FLA and at least 128 requested output tokens. The
+OpenAI-compatible API uses this same stock CLIPLoader and generation
+policy; set MTP to auto in the API or Generate Text. Sampled and penalized
+requests use the same pair verification path with their requested target
+sampler, not the greedy-only batched head shortcut. Their throughput and
+exact sequence parity have not been measured by the 109.54 t/s test.
+Media, profiling, short requests, missing dependencies and cudaMallocAsync
+retain ordinary decoding. Launch with --disable-cuda-malloc for this
+native CUDA profile. Explicit MTP choices are respected. CPU/full loaders
+and explicit legacy cache/page/profile environment overrides retain their
+compatible settings. The record used automatic host PLE admission and a
+warm 55-token prompt, greedy generation and a 128-token output budget;
+it is not a guaranteed end-to-end rate or a sampled API benchmark.
 
 Use **Qwen4 CLIP Loader** under Native LLM API / Qwen4 for explicit
 workflow-local settings and experimental modes. It returns a normal CLIP

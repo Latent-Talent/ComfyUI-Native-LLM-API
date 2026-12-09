@@ -80,17 +80,17 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                 prefill_deltanet=prefill_deltanet, decode_graph_group_size=decode_graph_group_size, decode_qsa_graph=decode_qsa_graph, decode_deltanet=decode_deltanet)
 
 
-STOCK_MTP_MODE="2_graph_ple_deferred_bundle"
+STOCK_MTP_MODE="2_graph_ple_stage"
 STOCK_LEGACY_ENV=("QWEN4_CACHE_MODE","QWEN4_EXPERT_PAGE_SIZE","QWEN4_PROFILE_DECODE")
 
 
 def stock_performance_settings():
-    """Native encoder_bundle_mapped profile; MTP remains request-controlled."""
+    """Native fast_pair_ple profile (109.54 verified steady t/s); MTP is request-controlled."""
     return validate_settings(vram_mode="auto",cache_mode="preallocated",
         expert_page_size=256,mtp_override="node",prefill_chunk_size=1024,
         profile_decode=False,expert_execution="auto",ple_convolution="auto",
         qsa_attention="sdpa",layer_prefetch=False,hyper_fusion=True,
-        ple_batch_lookup=True,profile_prefill=False,host_embedding_mode="mapped",
+        ple_batch_lookup=True,profile_prefill=False,host_embedding_mode="auto",
         decode_engine="graph",prefill_gemm="tuned",prefill_row_cache="normal",
         prefill_pipeline=True,prefill_shared_quant=True,prefill_deltanet="fla",
         decode_graph_group_size=4,decode_qsa_graph=True,decode_deltanet="fla",
@@ -102,18 +102,23 @@ def stock_performance_settings():
 def stock_auto_mtp(requested, *, dynamic, device_type, allocator, max_length,
                    has_mtp, do_sample, repetition_penalty, presence_penalty,
                    media=False, profiling=False):
-    """Only promote automatic MTP under the benchmarked execution policy."""
+    """Select the record-setting pair path for native CUDA text generation.
+
+    Target sampling remains authoritative for sampled/penalized requests;
+    the greedy-only batched output-head shortcut stays disabled for them.
+    Their acceptance and throughput are not established by the greedy test.
+    """
     if requested is not True and requested!="auto":
         return requested,"explicit request"
     if not dynamic or device_type!="cuda" or allocator!="native":
         return "off","validated native dynamic CUDA required"
     if not has_mtp or media or profiling:
         return "off","MTP head unavailable, media or profiling"
-    if do_sample or not (repetition_penalty<=0 or repetition_penalty==1) or presence_penalty!=0:
-        return "off","validated plain greedy sampler required"
     if max_length<128:
         return "off","short generation; avoid graph setup overhead"
-    return STOCK_MTP_MODE,"validated native greedy profile"
+    if do_sample or not (repetition_penalty<=0 or repetition_penalty==1) or presence_penalty!=0:
+        return STOCK_MTP_MODE,"native pair path with requested target sampling/penalties; sampled throughput unvalidated"
+    return STOCK_MTP_MODE,"record-setting native greedy profile"
 
 
 def resolve_settings(explicit, mode, forced=False):

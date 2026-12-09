@@ -74,6 +74,34 @@ class APITests(unittest.TestCase):
         self.assertEqual(stops, ["<END>"])
 
 
+    def test_qwen4_api_uses_stock_loader_and_shared_auto_mtp_policy(self):
+        policy = load("native_contract_qwen4_loader_settings", "qwen4/loader_settings.py")
+        name = "Qwen4-35B-A3B-Uncensored-W3A8.safetensors"
+        for sampling,temperature in ((True,.7),(True,0),(False,.7)):
+            opts={**self.settings,"mtp":"auto","sampling":sampling,
+                  "temperature":temperature,"max_tokens":512,"repetition_penalty":1.05,
+                  "seed":42}
+            graph=workflow(name,"Private text",opts,"request")
+            self.assertEqual(graph["1"]["class_type"],"CLIPLoader")
+            self.assertEqual(graph["1"]["inputs"]["clip_name"],name)
+            fields=graph["2"]["inputs"]
+            self.assertEqual(fields["clip"],["1",0])
+            self.assertEqual(fields["mtp"],"auto")
+            sampled=fields["sampling_mode"]=="on"
+            selected,_=policy.stock_auto_mtp(fields["mtp"],dynamic=True,
+                device_type="cuda",allocator="native",max_length=fields["max_length"],
+                has_mtp=True,do_sample=sampled,
+                repetition_penalty=fields.get("sampling_mode.repetition_penalty",1.),
+                presence_penalty=fields.get("sampling_mode.presence_penalty",0.))
+            self.assertEqual(selected,"2_graph_ple_stage")
+            if sampled:
+                self.assertEqual(fields["sampling_mode.temperature"],.7)
+                self.assertEqual(fields["sampling_mode.repetition_penalty"],1.05)
+                self.assertEqual(fields["sampling_mode.seed"],42)
+        opts={**self.settings,"mtp":"off"}
+        fields=workflow(name,"Private text",opts,"request")["2"]["inputs"]
+        self.assertEqual(fields["mtp"],"off")
+
     def test_qwen38_automatic_minimax_loader_matches_standard_clip_node(self):
         name = "Qwen3.8-27B-Ultimate-Heretic-Uncensored-w3a8_convrot.safetensors"
         graph = workflow(name, "Private text", {**self.settings, "clip_type": "auto"}, "request")

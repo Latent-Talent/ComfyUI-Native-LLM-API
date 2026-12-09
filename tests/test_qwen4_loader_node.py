@@ -49,12 +49,14 @@ class LoaderSettingsTests(unittest.TestCase):
             stock=resolve_settings(None,"dynamic")
             self.assertEqual(stock,stock_performance_settings())
             self.assertEqual(resolve_settings(None,"full"),{})
-        self.assertEqual(stock["host_embedding_mode"],"mapped")
+        self.assertEqual(stock["host_embedding_mode"],"auto")
         self.assertEqual(stock["cache_mode"],"preallocated")
         self.assertEqual(stock["expert_page_size"],256)
         self.assertEqual(stock["decode_engine"],"graph")
         self.assertEqual(stock["kernel_tuning"],"robust")
         self.assertEqual(stock["mtp_override"],"node")
+        from qwen4.loader_settings import STOCK_MTP_MODE
+        self.assertEqual(STOCK_MTP_MODE,"2_graph_ple_stage")
         self.assertTrue(stock["prefill_shared_quant"])
         self.assertTrue(stock["decode_fast_ple"])
         self.assertEqual(validate_settings(**stock),stock)
@@ -68,11 +70,16 @@ class LoaderSettingsTests(unittest.TestCase):
             self.assertEqual(stock_auto_mtp(request,**common)[0],STOCK_MTP_MODE)
             for change in (dict(dynamic=False),dict(device_type="cpu"),
                            dict(allocator="cudaMallocAsync"),dict(allocator="unknown"),
-                           dict(max_length=127),dict(has_mtp=False),dict(do_sample=True),
-                           dict(repetition_penalty=1.1),dict(presence_penalty=.1),
+                           dict(max_length=127),dict(has_mtp=False),
                            dict(media=True),dict(profiling=True)):
                 self.assertEqual(stock_auto_mtp(request,**{**common,**change})[0],"off",change)
-        for request in (False,None,"off","2","2_graph_ple_deferred_bundle"):
+            for change in (dict(do_sample=True),dict(repetition_penalty=1.1),
+                           dict(presence_penalty=.1),
+                           dict(do_sample=True,repetition_penalty=1.05)):
+                selected,reason=stock_auto_mtp(request,**{**common,**change})
+                self.assertEqual(selected,STOCK_MTP_MODE,change)
+                self.assertIn("unvalidated",reason)
+        for request in (False,None,"off","2","2_graph_ple_stage","2_graph_ple_deferred_bundle"):
             self.assertEqual(stock_auto_mtp(request,**common)[0],request)
         a,k=override_mtp((False,256,1.,50,.95,0.,1.,42,0.,"auto"),{},STOCK_MTP_MODE)
         self.assertEqual(a[9],STOCK_MTP_MODE)
