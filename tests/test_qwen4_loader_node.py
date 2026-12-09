@@ -68,8 +68,14 @@ class LoaderSettingsTests(unittest.TestCase):
                     repetition_penalty=1.,presence_penalty=0.)
         for request in (True,"auto"):
             self.assertEqual(stock_auto_mtp(request,**common)[0],STOCK_MTP_MODE)
+            async_opts={**common,"allocator":"cudaMallocAsync"}
+            self.assertEqual(stock_auto_mtp(request,**async_opts)[0],STOCK_MTP_MODE)
+            for sampled in (False,True):
+                self.assertEqual(stock_auto_mtp(request,**{**async_opts,"do_sample":sampled})[0],STOCK_MTP_MODE)
+            for change in (dict(media=True),dict(profiling=True),dict(has_mtp=False),dict(max_length=127),dict(dynamic=False)):
+                self.assertEqual(stock_auto_mtp(request,**{**async_opts,**change})[0],"off",change)
             for change in (dict(dynamic=False),dict(device_type="cpu"),
-                           dict(allocator="cudaMallocAsync"),dict(allocator="unknown"),
+                           dict(allocator="unknown"),
                            dict(max_length=127),dict(has_mtp=False),
                            dict(media=True),dict(profiling=True)):
                 self.assertEqual(stock_auto_mtp(request,**{**common,**change})[0],"off",change)

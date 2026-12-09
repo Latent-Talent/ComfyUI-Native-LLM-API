@@ -88,12 +88,13 @@ class APITests(unittest.TestCase):
             self.assertEqual(fields["clip"],["1",0])
             self.assertEqual(fields["mtp"],"auto")
             sampled=fields["sampling_mode"]=="on"
-            selected,_=policy.stock_auto_mtp(fields["mtp"],dynamic=True,
-                device_type="cuda",allocator="native",max_length=fields["max_length"],
-                has_mtp=True,do_sample=sampled,
-                repetition_penalty=fields.get("sampling_mode.repetition_penalty",1.),
-                presence_penalty=fields.get("sampling_mode.presence_penalty",0.))
-            self.assertEqual(selected,"2_graph_ple_stage")
+            for allocator in ("native","cudaMallocAsync"):
+                selected,_=policy.stock_auto_mtp(fields["mtp"],dynamic=True,
+                    device_type="cuda",allocator=allocator,max_length=fields["max_length"],
+                    has_mtp=True,do_sample=sampled,
+                    repetition_penalty=fields.get("sampling_mode.repetition_penalty",1.),
+                    presence_penalty=fields.get("sampling_mode.presence_penalty",0.))
+                self.assertEqual(selected,"2_graph_ple_stage")
             if sampled:
                 self.assertEqual(fields["sampling_mode.temperature"],.7)
                 self.assertEqual(fields["sampling_mode.repetition_penalty"],1.05)

@@ -1171,7 +1171,7 @@ def build_clip(path, arguments, force_full=False):
     settings = resolve_settings(explicit, mode, forced=forced)
     stock_profile=explicit is None and mode=="dynamic" and bool(settings)
     if stock_profile:
-        LOG.info("Qwen4 stock CLIPLoader: fast_pair_ple profile; auto host PLE, preallocated cache, fused prefill, graph decode; automatic MTP selects 2_graph_ple_stage on native CUDA")
+        LOG.info("Qwen4 stock CLIPLoader: fast_pair_ple profile; auto host PLE, preallocated cache, fused prefill, graph decode; automatic MTP selects 2_graph_ple_stage on supported CUDA allocators")
     page_size = expert_chunk_size(mode, settings.get("expert_page_size"))
     with checkpoint_reader(path,dynamic=mode=="dynamic") as reader:
         manifest = read_manifest(reader)

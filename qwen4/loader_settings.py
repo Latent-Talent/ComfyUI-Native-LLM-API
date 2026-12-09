@@ -110,13 +110,19 @@ def stock_auto_mtp(requested, *, dynamic, device_type, allocator, max_length,
     """
     if requested is not True and requested!="auto":
         return requested,"explicit request"
-    if not dynamic or device_type!="cuda" or allocator!="native":
-        return "off","validated native dynamic CUDA required"
+    if not dynamic or device_type!="cuda" or allocator not in ("native","cudaMallocAsync"):
+        return "off","dynamic CUDA with supported allocator required"
     if not has_mtp or media or profiling:
         return "off","MTP head unavailable, media or profiling"
     if max_length<128:
         return "off","short generation; avoid graph setup overhead"
-    if do_sample or not (repetition_penalty<=0 or repetition_penalty==1) or presence_penalty!=0:
+    sampled=do_sample or not (repetition_penalty<=0 or repetition_penalty==1) or presence_penalty!=0
+    if allocator=="cudaMallocAsync":
+        # Kernel tuning uses eager CUDA events rather than temporary timing
+        # graphs on this allocator. The pair mode retains guarded capture.
+        return STOCK_MTP_MODE,("cudaMallocAsync pair path with requested target sampling/penalties; sampled throughput unvalidated"
+                              if sampled else "cudaMallocAsync pair path; native-allocator record not guaranteed")
+    if sampled:
         return STOCK_MTP_MODE,"native pair path with requested target sampling/penalties; sampled throughput unvalidated"
     return STOCK_MTP_MODE,"record-setting native greedy profile"
 
