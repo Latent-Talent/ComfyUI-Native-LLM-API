@@ -292,7 +292,8 @@ class MTPPhaseTiming:
             LOG.info("Qwen4 MTP phase %s: calls=%d gpu_ms=%.3f host_ms=%.3f",name,n,gpu,host)
 
 
-NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred","reuse_down","tensorcore","rollback","ple_stage","cycle_combined")
+PLE_DRAFT_VARIANTS=("ple_deferred","ple_deferred_hot")
+NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred","reuse_down","tensorcore","rollback","ple_stage","cycle_combined",*PLE_DRAFT_VARIANTS)
 
 
 def pair_dispatch_snapshot(model):
@@ -389,19 +390,19 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         optimized_prefill=block_mode or graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
         direct_pair=graph_variant in ("direct","combined",*NEXT_VARIANTS)
         combined=graph_variant=="cycle_combined"
-        new_cycle=graph_variant in ("reuse_down","tensorcore","rollback","ple_stage","cycle_combined")
+        new_cycle=graph_variant in ("reuse_down","tensorcore","rollback","ple_stage","cycle_combined",*PLE_DRAFT_VARIANTS)
         expert_mode="tensorcore" if graph_variant=="tensorcore" else "reuse_down" if combined or graph_variant=="reuse_down" else "baseline"
         batched_rollback=combined or graph_variant=="rollback"
-        fast_pair_ple=combined or graph_variant=="ple_stage"
+        fast_pair_ple=combined or graph_variant in ("ple_stage",*PLE_DRAFT_VARIANTS)
         ple_uploads_before=getattr(runtime.host_ple,"pair_staged_uploads",0)
-        full_draft=graph_variant in ("draft_full","draft_deferred")
-        defer_draft=graph_variant=="draft_deferred"
+        full_draft=graph_variant in ("draft_full","draft_deferred",*PLE_DRAFT_VARIANTS)
+        defer_draft=graph_variant in ("draft_deferred",*PLE_DRAFT_VARIANTS)
         deferred_wide=deferred_embedding=None
         deferred_steps=0
         reuse_gate=graph_variant in ("reuse","next","guarded_next","hotpath_next","draft_full","draft_deferred") or new_cycle
         dense_pair=graph_variant in ("dense","next","guarded_next","hotpath_next","draft_full","draft_deferred") or new_cycle
         guarded=graph_variant in ("guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred") or new_cycle
-        hotpath=graph_variant in ("hotpath","hotpath_next")
+        hotpath=graph_variant in ("hotpath","hotpath_next","ple_deferred_hot")
         reuse_embedding=hotpath and isinstance(model.embed_tokens,CPUEmbedding)
         pending_embedding=pair_embedding=None
         embedding_reuses=0

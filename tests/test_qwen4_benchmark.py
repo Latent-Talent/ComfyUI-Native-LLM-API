@@ -38,17 +38,26 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["fast_pair_control","fast_pair_span","fast_pair_draft","fast_pair_deferred","fast_pair_combined","fast_pair_reuse_down","fast_pair_tensorcore","fast_pair_rollback","fast_pair_ple","fast_pair_cycle"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[128]*10)
-        self.assertEqual([p["repeats"] for p in plan],[1]*10)
-        self.assertEqual([p["allocator"] for p in plan],["native"]*10)
-        self.assertEqual([planned_runs(p,42) for p in plan],[4]*10)
+        self.assertEqual([p["suite"] for p in plan],["confirm_pair_control","confirm_pair_control","confirm_pair_ple","confirm_pair_deferred","confirm_pair_ple_span","confirm_pair_ple_deferred","confirm_pair_ple_deferred_span","confirm_pair_ple_deferred_span","confirm_pair_hot","confirm_pair_legacy"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[256]*10)
+        self.assertEqual([p["repeats"] for p in plan],[2]*10)
+        self.assertEqual([p["allocator"] for p in plan],["native","cudaMallocAsync","native","native","native","native","native","cudaMallocAsync","native","native"])
+        self.assertEqual([planned_runs(p,42) for p in plan],[9,9,6,6,6,9,9,9,6,6])
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_confirmation_combinations(self):
+        from qwen4.benchmark_node import PAIR_CONFIRM_SUITES
+        for suite in PAIR_CONFIRM_SUITES:
+            _,changes=cases(suite)[0]
+            validate_settings(**{**BASE,**changes})
+        self.assertEqual(cases("confirm_pair_ple_deferred")[0][1]["mtp_override"],"2_graph_ple_deferred")
+        self.assertEqual(cases("confirm_pair_ple_deferred_span")[0][1]["decode_graph_group_size"],16)
+        self.assertEqual(cases("confirm_pair_hot")[0][1]["mtp_override"],"2_graph_ple_deferred_hot")
 
     def test_console_result_rates(self):
         from qwen4.benchmark_node import benchmark_result_line

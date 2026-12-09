@@ -24,6 +24,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                               "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next",
                               "2_graph_draft_full","2_graph_draft_deferred",
                               "2_graph_reuse_down","2_graph_tensorcore","2_graph_rollback","2_graph_ple_stage","2_graph_cycle_combined",
+                              "2_graph_ple_deferred","2_graph_ple_deferred_hot",
                               "block4","block8","block16","block32","lookup16","lookup32"):
         raise ValueError("Invalid MTP override")
     if type(prefill_chunk_size) is not int or not 1 <= prefill_chunk_size <= 1024:

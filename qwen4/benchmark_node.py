@@ -41,8 +41,10 @@ BLOCK_SUITES=("speed_block4","speed_block8","speed_block16","speed_block32","spe
 SPEED_SUITES=("speed_pair","speed_pair_async",*BLOCK_SUITES)
 PAIR_FAST_SUITES=("fast_pair_control","fast_pair_span","fast_pair_draft","fast_pair_deferred","fast_pair_combined",
                   "fast_pair_reuse_down","fast_pair_tensorcore","fast_pair_rollback","fast_pair_ple","fast_pair_cycle")
-PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES,*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES)
-AUTO_SUITES=PAIR_FAST_SUITES
+PAIR_CONFIRM_SUITES=("confirm_pair_control","confirm_pair_ple","confirm_pair_deferred","confirm_pair_ple_span","confirm_pair_ple_deferred","confirm_pair_ple_deferred_span","confirm_pair_hot","confirm_pair_legacy")
+PAIR_CONFIRM_LONG=("confirm_pair_control","confirm_pair_ple_deferred","confirm_pair_ple_deferred_span")
+PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES,*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES)
+AUTO_SUITES=PAIR_CONFIRM_SUITES
 LOADED_BENCHMARK_SHA256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 COLD_SUITES=("decode_optimization","projection_ablation","mtp_prefill")
 
@@ -68,16 +70,18 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
     processes for each suite isolate failures and keep timing caches local.
     """
     if suite=="auto":
-        return [dict(suite=name,allocator="native",max_new_tokens=128,
-                     repeats=1,timeout_minutes=8)
-                for name in AUTO_SUITES]
+        return [dict(suite=name,allocator=backend,max_new_tokens=256,
+                     repeats=2,timeout_minutes=12)
+                for name in AUTO_SUITES
+                for backend in (("native","cudaMallocAsync") if name in
+                                ("confirm_pair_control","confirm_pair_ple_deferred_span") else ("native",))]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
 
 
 def planned_runs(job,seed):
-    contexts=3 if job["suite"] in ("context_scaling","mtp_next_combined","mtp_repro",*CLOCK_SUITES,*SPEED_SUITES) else 2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
+    contexts=3 if job["suite"] in ("context_scaling","mtp_next_combined","mtp_repro",*CLOCK_SUITES,*SPEED_SUITES,*PAIR_CONFIRM_LONG) else 2 if job["suite"] in ("extended",*PRECISION_SUITES,*PERFORMANCE_SUITES) else 1
     return contexts*len(list(schedule(job["suite"],job["repeats"],seed)))
 
 
@@ -90,6 +94,20 @@ def cases(suite):
         return [("eager_reference",dict(decode_engine="eager",decode_qsa_graph=False,**common)),
                 ("graph_without_qsa",dict(decode_qsa_graph=False,**common)),
                 ("static_uncompiled",dict(decode_qsa_precision="static_uncompiled",**common))]
+    if suite in PAIR_CONFIRM_SUITES:
+        common=dict(decode_fast_sampling=True,decode_fast_ple=True,
+                    decode_graph_group_size=4,kernel_tuning="robust",
+                    mtp_override="2_graph_guarded_next")
+        variants={
+            "confirm_pair_control":{},
+            "confirm_pair_ple":{"mtp_override":"2_graph_ple_stage"},
+            "confirm_pair_deferred":{"mtp_override":"2_graph_draft_deferred"},
+            "confirm_pair_ple_span":{"mtp_override":"2_graph_ple_stage","decode_graph_group_size":16},
+            "confirm_pair_ple_deferred":{"mtp_override":"2_graph_ple_deferred"},
+            "confirm_pair_ple_deferred_span":{"mtp_override":"2_graph_ple_deferred","decode_graph_group_size":16},
+            "confirm_pair_hot":{"mtp_override":"2_graph_ple_deferred_hot"},
+            "confirm_pair_legacy":{"mtp_override":"2_graph_ple_deferred","kernel_tuning":"legacy"}}
+        return [("pair" if suite=="confirm_pair_control" else suite,{**common,**variants[suite]})]
     if suite in PAIR_FAST_SUITES:
         fast=dict(decode_fast_sampling=True,decode_fast_ple=True,
                   decode_graph_group_size=4,kernel_tuning="robust",
@@ -609,7 +627,7 @@ def summarize(workers):
     summary = []
     speed_controls={}
     for (suite,backend,context,case,condition),rows in groups.items():
-        if suite in ("speed_pair","speed_pair_async","fast_pair_control") and case=="pair":
+        if suite in ("speed_pair","speed_pair_async","fast_pair_control","confirm_pair_control") and case=="pair":
             speed_controls[(backend,context,rows[0].get("prompt_sha256"))]=rows
     for (suite,backend, context, case, cache_condition), rows in groups.items():
         item = dict(suite=suite,allocator=backend, context=context, case=case,cache_condition=cache_condition,
@@ -680,7 +698,7 @@ def summarize(workers):
                     item["speedup_"+metric]=item[key]/median(values)
         item["gpu_telemetry"]=[r.get("gpu_telemetry",{}) for r in rows]
         item["steady_gpu_telemetry"]=[r.get("steady_gpu_telemetry",{}) for r in rows]
-        if suite in (*SPEED_SUITES,*PAIR_FAST_SUITES):
+        if suite in (*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES):
             item["mtp_request_dispatch"]=[r.get("mtp_request_dispatch",{}) for r in rows]
             item["mtp_batched_rollback_count"]=[r.get("mtp_batched_rollback_count",0) for r in rows]
             item["mtp_batched_rollback_groups"]=[r.get("mtp_batched_rollback_groups",0) for r in rows]
@@ -689,6 +707,11 @@ def summarize(workers):
             item["mtp_full_draft_replays"]=[r.get("mtp_full_draft_replays",0) for r in rows]
             item["mtp_double_draft_replays"]=[r.get("mtp_double_draft_replays",0) for r in rows]
             item["mtp_deferred_joined_steps"]=[r.get("mtp_deferred_joined_steps",0) for r in rows]
+            item["mtp_embedding_reuses"]=[r.get("mtp_embedding_reuses",0) for r in rows]
+            item["mtp_target_verified_segments"]=[r.get("mtp_target_verified_segments",0) for r in rows]
+            item["mtp_graph_replays"]=[r.get("mtp_graph_replays",0) for r in rows]
+            item["mtp_draft_replays"]=[r.get("mtp_draft_replays",0) for r in rows]
+            item["mtp_fast_greedy"]=[r.get("mtp_fast_greedy",False) for r in rows]
             item["block_speculation"]=[r.get("block_speculation") for r in rows]
             item["reference_clock_status"]=[r.get("reference_clock_status") for r in rows]
             item["verified_steady_rates"]=[r.get("verified_steady_tps") for r in rows]
@@ -697,6 +720,13 @@ def summarize(workers):
                 item["matches_pair_control"]=[r["token_ids"]==control[0]["token_ids"] for r in rows]
                 item["first_difference_to_pair_control"]=[next((i for i,(a,b) in enumerate(zip(r["token_ids"],control[0]["token_ids"])) if a!=b),min(len(r["token_ids"]),len(control[0]["token_ids"])) if len(r["token_ids"])!=len(control[0]["token_ids"]) else None) for r in rows]
                 baseline=[r["verified_steady_tps"] for r in control if r.get("verified_steady_tps") is not None]
+                item["pair_control_repeat_parity"]=all(r["token_ids"]==control[0]["token_ids"] for r in control)
+                item["pair_control_rates"]=baseline
+                item["repeat_token_parity"]=all(r["token_ids"]==rows[0]["token_ids"] for r in rows)
+                for metric in ("decode_tokens_per_second","wall_tokens_per_second","prompt_processing_tokens_per_second"):
+                    values=[r[metric] for r in control if metric in r]
+                    if values and median(values)>0 and "median_"+metric in item:
+                        item["speedup_vs_pair_"+metric]=item["median_"+metric]/median(values)
                 if baseline and "median_verified_steady_tps" in item:
                     item["verified_speedup_vs_pair"]=item["median_verified_steady_tps"]/median(baseline)
                     # Ranking is descriptive, not a default-selection policy.
@@ -704,7 +734,11 @@ def summarize(workers):
                                          item["verified_speedup_vs_pair"]>=1.03 and
                                          len(item["verified_steady_rates"])==len(rows) and
                                          all(v is not None for v in item["verified_steady_rates"]))
-        if suite in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES):
+                    if suite in PAIR_CONFIRM_SUITES:
+                        item["screen_pass"]=(item["screen_pass"] and len(rows)>=2 and len(baseline)>=2
+                                             and len(baseline)==len(control) and item["pair_control_repeat_parity"])
+                        item["repeat_speed_range_tps"]=[min(item["verified_steady_rates"]),max(item["verified_steady_rates"])] if all(v is not None for v in item["verified_steady_rates"]) else None
+        if suite in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES):
             audits=[r.get("clock_audit",{}).get("windows",{}).get("steady_decode") for r in rows]
             valid=[a for a in audits if a is not None]
             agreeing=[a for a in valid if not a["disagreement"]]
@@ -810,7 +844,7 @@ def worker(request_path, result_path):
     result = {"requested_allocator": request["allocator"], "runs": [], "status": "starting"}
     atomic_json(result_path, result)
     windows=None
-    audit_enabled=request["suite"] in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES)
+    audit_enabled=request["suite"] in (*CLOCK_SUITES,*SPEED_SUITES,*PAIR_FAST_SUITES,*PAIR_CONFIRM_SUITES)
     calibrate=request["suite"] in CLOCK_SUITES
     try:
         # ComfyUI's import initializes model management and AIMDO without starting
@@ -866,7 +900,7 @@ def worker(request_path, result_path):
             prompts["long"] = "\n".join(
                 f"Reference paragraph {i}: CPU registers, memory, instructions and scheduling."
                 for i in range(128)) + "\n" + request["prompt"]
-        if request["suite"] in ("mtp_next_combined","mtp_repro",*CLOCK_SUITES,*SPEED_SUITES):
+        if request["suite"] in ("mtp_next_combined","mtp_repro",*CLOCK_SUITES,*SPEED_SUITES,*PAIR_CONFIRM_LONG):
             prompts["varied_8k"]=varied_prefill_prompt(256,request["prompt"],request["seed"])
         reference = {}
         reference_logits = {}
@@ -1044,7 +1078,7 @@ class Qwen4Benchmark:
         from .loader_node import model_names
         return {"required": {
             "clip_name": (model_names(folder_paths),),
-            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES, *CLOCK_SUITES, *SPEED_SUITES, *PAIR_FAST_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
+            "suite": (["auto", "allocator", "extended", "qsa_parity", "graph_sweep", "qsa_precision", "qsa_speed", "decode_optimization", "qsa_isolation", "projection_ablation", "qsa_cache_validation", "mtp_baseline", "context_scaling", "mtp_pair_optimization", *GRAPH_MTP_SUITES, *MTP_NEXT_SUITES, *MTP_WEIGHT_SUITES, *MTP_DIAGNOSTIC_SUITES, *CLOCK_SUITES, *SPEED_SUITES, *PAIR_FAST_SUITES, *PAIR_CONFIRM_SUITES], {"default": "auto", "tooltip":"Auto runs the current development test plan with fixed settings. Other controls below apply to manual suites only, except the selected model and prompt."}),
             "allocators": (["both", "native", "cudaMallocAsync"], {"default": "both"}),
             "prompt": ("STRING", {"multiline": True, "default": DEFAULT_PROMPT}),
             "max_new_tokens": ("INT", {"default": 512, "min": 32, "max": 2048}),
@@ -1097,7 +1131,7 @@ class Qwen4Benchmark:
             job["planned_runs"]=planned_runs(job,seed)
         choices=list(dict.fromkeys(job["allocator"] for job in plan))
         total_runs=sum(job["planned_runs"] for job in plan)
-        report = dict(schema_version=6, benchmark_source_sha256=LOADED_BENCHMARK_SHA256, suite=suite, model=clip_name,
+        report = dict(schema_version=7, benchmark_source_sha256=LOADED_BENCHMARK_SHA256, suite=suite, model=clip_name,
                       model_bytes=st.st_size, model_mtime_ns=st.st_mtime_ns,
                       comfy_revision=revision(root), native_llm_revision=revision(repo),
                       versions=versions(), max_new_tokens=None if suite=="auto" else max_new_tokens,

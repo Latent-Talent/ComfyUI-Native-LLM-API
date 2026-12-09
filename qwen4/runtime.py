@@ -847,6 +847,7 @@ class Qwen4TextEncoder(nn.Module):
                               "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next",
                               "2_graph_draft_full","2_graph_draft_deferred",
                               "2_graph_reuse_down","2_graph_tensorcore","2_graph_rollback","2_graph_ple_stage","2_graph_cycle_combined",
+                              "2_graph_ple_deferred","2_graph_ple_deferred_hot",
                               "block4","block8","block16","block32","lookup16","lookup32"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
@@ -889,7 +890,7 @@ class Qwen4TextEncoder(nn.Module):
                         if mode in BLOCK_MODES and (not plain_greedy or device.type!="cuda" or self.cache_mode=="paged"):
                             LOG.warning("Qwen4 block speculation requires plain greedy CUDA and resident cache; using guarded pair MTP")
                             mode="2_graph_guarded_next"
-                        fast_mtp_sampling=mode in ("2_graph_hotpath","2_graph_hotpath_next",*BLOCK_MODES) and self.decode_fast_sampling and plain_greedy
+                        fast_mtp_sampling=mode in ("2_graph_hotpath","2_graph_hotpath_next","2_graph_ple_deferred_hot",*BLOCK_MODES) and self.decode_fast_sampling and plain_greedy
                         LOG.info("Qwen4 MTP greedy fast sampling: %s",fast_mtp_sampling)
                         def sample(scores, seen):
                             if fast_mtp_sampling:
