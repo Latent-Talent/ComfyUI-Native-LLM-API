@@ -4,6 +4,7 @@ import sys
 import threading
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,6 +100,21 @@ class TestStreaming(unittest.TestCase):
                 sys.modules.pop("comfy.utils", None)
             else:
                 sys.modules["comfy.utils"] = old_utils
+
+    def test_latency_markers_are_one_shot(self):
+        session = stream.CaptureSession("timing")
+        with patch.object(stream.time, "monotonic", side_effect=[10.,11.,12.,13.,14.]):
+            session.registered_at = 9.
+            session.mark_worker_started()
+            session.mark_worker_started()
+            session.feed([1], lambda ids: "A")
+            session.feed([1,2,3,4], lambda ids: "ABCD")
+            session.mark_first_streamed()
+            session.mark_first_streamed()
+            session.log_latency()
+        self.assertEqual(session.worker_started_at,10.)
+        self.assertEqual(session.first_token_at,11.)
+        self.assertEqual(session.first_streamed_at,13.)
 
     def test_prompt_tokens(self):
         count = stream._prompt_token_count({"tokenizer": [[(11, 1.0), (22, 1.0)]]})

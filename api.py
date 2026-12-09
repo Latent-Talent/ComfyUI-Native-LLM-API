@@ -429,6 +429,7 @@ async def _stream_response(request, prompt_id, model, response_id, created, chat
                         await _sse_write(response, st.stream_chunk(
                             response_id, created, model, True,
                             {"reasoning_content": safe[len(sent_reasoning):]}))
+                        session.mark_first_streamed()
                         sent_reasoning = safe
                 safe = content if completed else content[:max(0, len(content) - holdback)]
                 if not safe.startswith(sent_text):
@@ -436,12 +437,14 @@ async def _stream_response(request, prompt_id, model, response_id, created, chat
                 if len(safe) > len(sent_text):
                     await _sse_write(response, st.stream_chunk(
                         response_id, created, model, chat, {"content": safe[len(sent_text):]}))
+                    session.mark_first_streamed()
                     sent_text = safe
             if completed:
                 if buffer_tool_calls:
                     if chat and metadata["include_reasoning"] and reasoning:
                         await _sse_write(response, st.stream_chunk(
                             response_id, created, model, True, {"reasoning_content": reasoning}))
+                        session.mark_first_streamed()
                     if calls:
                         await _sse_write(response, st.stream_chunk(
                             response_id, created, model, True, {"tool_calls": [
@@ -450,6 +453,7 @@ async def _stream_response(request, prompt_id, model, response_id, created, chat
                     elif content:
                         await _sse_write(response, st.stream_chunk(
                             response_id, created, model, chat, {"content": content}))
+                        session.mark_first_streamed()
                 finish = "tool_calls" if calls else snap["finish_reason"] or "stop"
                 await _sse_write(response, st.stream_chunk(response_id, created, model, chat, finish=finish))
                 if metadata["include_usage"]:
@@ -570,6 +574,8 @@ async def inference(request, chat):
             if session is not None:
                 session.cancelled = True
             await cancel(prompt_id)
+        if session is not None:
+            session.log_latency()
         streaming.release(rid)
         _PENDING.discard(rid)
 

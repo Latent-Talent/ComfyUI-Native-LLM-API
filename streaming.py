@@ -113,6 +113,29 @@ class CaptureSession:
         self.error = None
         self.generation_completed = False
         self.last_decoded_at = 0.0
+        self.registered_at = time.monotonic()
+        self.worker_started_at = None
+        self.first_token_at = None
+        self.first_streamed_at = None
+
+    def mark_worker_started(self):
+        if self.worker_started_at is None:
+            self.worker_started_at = time.monotonic()
+            LOG.info("Native LLM API latency: request=%s registration_to_worker=%.3fs",
+                     self.request_id, self.worker_started_at-self.registered_at)
+
+    def mark_first_streamed(self):
+        if self.first_streamed_at is None:
+            self.first_streamed_at = time.monotonic()
+            LOG.info("Native LLM API latency: request=%s registration_to_first_sse_text=%.3fs",
+                     self.request_id, self.first_streamed_at-self.registered_at)
+
+    def log_latency(self):
+        def elapsed(value):
+            return "unavailable" if value is None else "%.3fs"%(value-self.registered_at)
+        LOG.info("Native LLM API latency summary: request=%s worker=%s first_token=%s first_sse_text=%s total_since_registration=%.3fs",
+                 self.request_id, elapsed(self.worker_started_at), elapsed(self.first_token_at),
+                 elapsed(self.first_streamed_at), time.monotonic()-self.registered_at)
 
     def feed(self, token_ids, decoder, prompt_tokens=None, force=False):
         if self.cancelled:
@@ -122,6 +145,10 @@ class CaptureSession:
         if len(token_ids) <= self.completion_tokens:
             return
         now = time.monotonic()
+        if self.first_token_at is None:
+            self.first_token_at = now
+            LOG.info("Native LLM API latency: request=%s registration_to_first_token=%.3fs",
+                     self.request_id, now-self.registered_at)
         # Keep tokenizer decoding off the GPU hot path where possible; cap it
         # near 20 Hz while still observing every MTP commit and stop sequence.
         if not force and self.last_decoded_at and now - self.last_decoded_at < 0.05 and len(token_ids) - self.completion_tokens < 3:
@@ -277,6 +304,7 @@ class native_capture:
         self.previous = getattr(_THREAD, "capture", None)
         session = lookup(self.request_id)
         if session is not None:
+            session.mark_worker_started()
             install_progress_tap()
             _THREAD.capture = (session, self.clip.decode)
         return session

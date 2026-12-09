@@ -43,6 +43,9 @@ class Session:
     def __init__(self):
         self.index = 0
         self.cancelled = False
+        self.first_streamed = False
+    def mark_first_streamed(self):
+        self.first_streamed = True
     def snapshot(self):
         return {"content": "The answer is " + ("more text " * (self.index + 4)),
                 "reasoning": "", "completion_tokens": self.index + 4,
@@ -88,6 +91,7 @@ class TestHTTPStreaming(unittest.IsolatedAsyncioTestCase):
         usage = [ev.get("usage") for ev in events if ev.get("usage") is not None]
         self.assertEqual(usage[-1]["prompt_tokens"], 3)
         self.assertFalse(session.cancelled)
+        self.assertTrue(session.first_streamed)
 
 
 if __name__ == "__main__":

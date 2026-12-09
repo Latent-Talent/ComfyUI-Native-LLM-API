@@ -357,7 +357,7 @@ allocator. The exact PLE-staging speed and parity on cudaMallocAsync
 still need GPU validation; the speed record used the native allocator.
 Explicit experimental MTP choices are respected. Qwen4 API streaming directly reports committed token IDs to the request-local session, even on ComfyUI builds without native token-preview hooks. CUDA graph execution and speculative verification are unchanged. CPU/full loaders
 and explicit legacy cache/page/profile environment overrides retain their
-compatible settings. Stock CLIPLoader now uses lazy mapped PLE admission to avoid a blocking 20 GiB host copy before the first token; the existing decoded-row cache remains active. Explicit Qwen4 CLIP Loader auto or RAM mode retains eager admission for controlled comparisons. Cold mmap faults may move cost into prefill or decode; measure both cold and warm requests. Logs include CLIP construction, weight/host admission, and runtime first token. The record used automatic host PLE admission and a
+compatible settings. Stock CLIPLoader now uses lazy mapped PLE admission to avoid a blocking 20 GiB host copy before the first token; the existing decoded-row cache remains active. Explicit Qwen4 CLIP Loader auto or RAM mode retains eager admission for controlled comparisons. Cold mmap faults may move cost into prefill or decode; measure both cold and warm requests. Logs include CLIP construction, weight/host admission, runtime first token, and API registration-to-worker/first-token/first-SSE-text/total latency (excluding pre-registration image resolution). The record used automatic host PLE admission and a
 warm 55-token prompt, greedy generation and a 128-token output budget;
 it is not a guaranteed end-to-end rate or a sampled API benchmark.
 
