@@ -447,10 +447,14 @@ may be slower if weights are repeatedly transferred.
 
 ## Experimental MTP decoding
 
-Select **auto** or **2** in Generate Text to request one draft token per
-two-token verification pass. **off** retains ordinary decoding. Other depth
-and tree modes are not implemented yet. This first path supports text-only
-requests; image/video requests and QWEN4_PROFILE_DECODE=1 use ordinary decoding.
+Select **auto** in Generate Text or in the CLIP-based OpenAI API to use
+the stock loader's optimized pair verification policy. **2** requests the
+legacy pair implementation and **off** retains ordinary decoding. Both text
+and image/video prompts can use pair MTP. Multimodal MTP preserves the
+vision-conditioned prompt embeddings and rotary position mapping; block
+speculation requests with media select pair staging instead. Profiling
+disables MTP. Invalid MTP prompt geometry or failed draft admission falls
+back before the first target token is processed.
 
 The draft layer loads its preserved or packed weights from the existing v2
 checkpoint on demand, shares the target's embeddings and output head, and is

@@ -843,8 +843,18 @@ class Qwen4TextEncoder(nn.Module):
             # Full mode retains the sequential vision offload policy.
             if not dynamic:
                 load_managed([patcher], scratch)
-            from .media import MediaMTPPrefill
-            media_prefill=MediaMTPPrefill(embeds,pos,delta,len(history))
+            LOG.info("Qwen4 vision encoding: %.3fs",clock()-started)
+            if (mtp not in (False,None,"off") and self.mtp_source is not None
+                    and max_length>=2 and not (self.profile_decode or self.profile_prefill)):
+                from .media import MediaMTPPrefill
+                try:
+                    media_prefill=MediaMTPPrefill(embeds,pos,delta,len(history))
+                except ValueError as exc:
+                    # Only the new draft position contract was rejected.
+                    # No target cache has advanced and ordinary vision
+                    # generation can still use the original encoder output.
+                    LOG.warning("Qwen4 multimodal MTP unavailable (%s); ordinary decoding",exc)
+                    mtp="off"
         if mtp not in (False, None, "off"):
             mode = "auto" if mtp is True else str(mtp)
             from .block_speculation import BLOCK_MODES
@@ -936,8 +946,6 @@ class Qwen4TextEncoder(nn.Module):
                                 self.transformer.layers, cache=cache) as cache, \
                 DecodeCompiler(self, device, dynamic) as compiler, ExitStack() as decode_optimizations:
             prefill_started = clock()
-            if media is not None:
-                LOG.info("Qwen4 vision encoding: %.3fs", prefill_started - started)
             # Keep prefill memory bounded; upstream cache maintains recurrent/PLE/QSA state.
             chunk_size = self.prefill_chunk_size
             from .memory import prefill_row_cache_mode
