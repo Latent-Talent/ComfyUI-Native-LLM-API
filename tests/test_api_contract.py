@@ -38,7 +38,8 @@ scope = {"json": json, "secrets": secrets, "st": compat,
          "config": config, "ic": vision, "clt": clt, "folder_paths": fake_folder_paths,
          "shared_clip_cache": clip_cache,
          "models": lambda: ["Qwen3.5-9B.safetensors", "gemma4.safetensors", "other-model.safetensors",
-                             "Qwen3.8-27B-Ultimate-Heretic-Uncensored-w3a8_convrot.safetensors"]}
+                             "Qwen3.8-27B-Ultimate-Heretic-Uncensored-w3a8_convrot.safetensors",
+                             "Qwen4-35B-A3B-Uncensored-W3A8.safetensors"]}
 exec(compile(subset, str(ROOT / "api.py"), "exec"), scope)
 validate = scope["_validate_body"]
 workflow = scope["make_prompt"]
@@ -210,6 +211,28 @@ class APITests(unittest.TestCase):
         self.assertEqual(graph["2"]["inputs"]["prompt"], "")
         self.assertNotIn("QUJD", json.dumps(graph))
         self.assertNotIn(continuity, json.dumps(graph))
+
+    def test_qwen4_quiet_image_preserves_native_marker_and_selects_template(self):
+        name = "Qwen4-35B-A3B-Uncensored-W3A8.safetensors"
+        image = "data:image/png;base64,QUJD"
+        body = {"model": name, "stream": False, "messages": [
+            {"role": "user", "content": "Earlier context"},
+            {"role": "system", "content": [
+                {"type": "text", "text": "Use <Picture 1> as the first frame."},
+                {"type": "image_url", "image_url": {"url": image}},
+            ]},
+        ]}
+        model, prompt, opts, _, meta = validate(
+            body, {**self.settings, "use_default_template": False}, True)
+        self.assertEqual(model, name)
+        self.assertEqual(meta["image_urls"], [image])
+        self.assertTrue(opts["use_default_template"])
+        self.assertEqual(prompt.count("<|image_pad|>"), 1)
+        self.assertLess(prompt.index("Earlier context"), prompt.index("<|image_pad|>"))
+        self.assertNotIn(image, prompt)
+        graph = workflow(model, prompt, opts, "private-request")
+        self.assertTrue(graph["2"]["inputs"]["use_default_template"])
+        self.assertNotIn(image, json.dumps(graph))
 
     def test_quiet_image_disabled_stays_text_only(self):
         instructions = "Continue from <Picture 1> as the exact first frame."

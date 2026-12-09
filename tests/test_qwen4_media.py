@@ -120,6 +120,32 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(processor.apply_chat_template.call_count, 2)
 
 
+    def test_explicit_image_markers_are_not_duplicated(self):
+        from unittest.mock import Mock
+        from qwen4.media import prepare_media
+        processor = Mock()
+        processor.image_token_id = 9
+        processor.video_token_id = 10
+        marker = "<|vision_start|><|image_pad|><|vision_end|>"
+        text = "Earlier context. Picture 1: " + marker + " Then picture 2: " + marker
+        def render(messages, **kwargs):
+            content = messages[-1]["content"]
+            self.assertEqual(content, [{"type": "text", "text": text}])
+            return "wrapped " + content[0]["text"]
+        processor.apply_chat_template.side_effect = render
+        processor.return_value = {
+            "input_ids": torch.tensor([[1, 9, 2, 9, 3]]),
+            "mm_token_type_ids": torch.tensor([[0, 1, 0, 1, 0]]),
+            "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]]),
+            "pixel_values": torch.ones(8, 3)}
+        config = {"image_token_id": 9, "video_token_id": 10}
+        image = torch.ones(1, 4, 5, 3)
+        prepare_media(processor, config, text, {"images": [image, image]})
+        self.assertEqual(processor.call_args.kwargs["text"][0].count("<|image_pad|>"), 2)
+        self.assertEqual(len(processor.call_args.kwargs["images"]), 2)
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            prepare_media(processor, config, text, {"images": [image]})
+
     def test_dynamic_vision_joint_admission_reuses_patcher_and_clears_activity(self):
         from unittest.mock import Mock, patch
         from qwen4.media import VisionSource

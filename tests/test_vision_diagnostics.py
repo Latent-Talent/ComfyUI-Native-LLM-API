@@ -38,6 +38,33 @@ class VisionTest(unittest.TestCase):
         self.assertEqual(vision.classify_vision_weights(
             ["other.weight"], "unrecognized.safetensors")[0], "unknown")
 
+    def test_qwen4_checkpoint_vision_prefix(self):
+        model = "Qwen4-35B-A3B-Uncensored-W3A8.safetensors"
+        self.assertEqual(vision.classify_vision_weights(
+            ["model.language_model.layers.0.weight", "model.visual.patch_embed.proj.weight"],
+            model)[0], "present")
+        self.assertEqual(vision.classify_vision_weights(
+            ["model.language_model.layers.0.weight", "mtp.fc.weight"], model)[0], "missing")
+
+    def test_qwen4_processor_payload_image_binding(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch unavailable")
+        tokens = {"qwen4": [[(1, 1.), (9, 1.), (9, 1.)]],
+                  "_qwen4_media": {
+                      "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]]),
+                      "pixel_values": torch.ones(8, 3),
+                      "mm_token_type_ids": torch.tensor([[0, 1, 1]])}}
+        self.assertEqual(streaming.count_bound_images(tokens), 2)
+        self.assertEqual(streaming.count_bound_images({"qwen4": tokens["qwen4"]}), 0)
+        for key in ("pixel_values", "image_grid_thw", "mm_token_type_ids"):
+            payload = dict(tokens["_qwen4_media"])
+            del payload[key]
+            self.assertEqual(streaming.count_bound_images({**tokens, "_qwen4_media": payload}), 0)
+        tokens["_qwen4_media"]["mm_token_type_ids"].zero_()
+        self.assertEqual(streaming.count_bound_images(tokens), 0)
+
     def test_last_request_status_has_only_numbers_enums_and_no_chat(self):
         streaming.set_vision_status("one", start=True, image_parts=1, stage="image_received")
         streaming.set_vision_status("one", decoded_images=1, embedded_images=1,
