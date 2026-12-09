@@ -38,17 +38,30 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["mtp_weight_reuse","mtp_dense_pair","mtp_batch_head","mtp_next_combined"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*4)
-        self.assertEqual([p["repeats"] for p in plan],[2]*4)
-        self.assertTrue(all(p["allocator"]=="cudaMallocAsync" for p in plan))
-        self.assertEqual([planned_runs(p,42) for p in plan],[12,12,12,45])
+        self.assertEqual([p["suite"] for p in plan],["mtp_repro","mtp_tuning","mtp_capture_guard","mtp_capture_guard","mtp_hotpath"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*5)
+        self.assertEqual([p["repeats"] for p in plan],[2]*5)
+        self.assertEqual([p["allocator"] for p in plan],["cudaMallocAsync","cudaMallocAsync","cudaMallocAsync","native","cudaMallocAsync"])
+        self.assertEqual([planned_runs(p,42) for p in plan],[36,24,12,12,24])
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_external_telemetry(self):
+        from qwen4.benchmark_telemetry import parse_rows,summarize_samples
+        fields=("index","uuid","name","pstate","clocks.current.sm","power.draw")
+        a=parse_rows("0, GPU-a, RTX 4090, P0, 2500, 300.5\n1, GPU-b, Other, P8, [N/A], N/A",fields)
+        b=parse_rows("0, GPU-a, RTX 4090, P0, 2600, 310",fields)
+        samples=[dict(started_epoch=1,ended_epoch=1.1,gpus=a),
+                 dict(started_epoch=2,ended_epoch=2.1,gpus=b),
+                 dict(started_epoch=3,ended_epoch=3.1,gpus=b)]
+        report=summarize_samples(samples,0,2.5)
+        self.assertEqual(report["samples"],2)
+        self.assertEqual(report["devices"]["GPU-a"]["clocks.current.sm"]["median"],2550)
+        self.assertNotIn("power.draw",report["devices"]["GPU-b"])
 
     def test_next_mtp_metrics(self):
         log=("Qwen4 MTP request dispatch: {'reuse_gate_dispatches': 60, 'reuse_gate_modules': 30, 'pair_dense_dispatches': 12}\n"
