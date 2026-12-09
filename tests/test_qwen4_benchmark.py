@@ -50,6 +50,22 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
 
+    def test_console_result_rates(self):
+        from qwen4.benchmark_node import benchmark_result_line
+        row=dict(case="pair",context="short",phase="measured",repeat=1,status="ok",
+                 verified_steady_tps=108.63,steady_tokens_per_second=99.,
+                 decode_tokens_per_second=42.75,prompt_processing_tokens_per_second=60.,
+                 wall_tokens_per_second=30.,generated_tokens=128,mtp_acceptance_rate=.9692)
+        line=benchmark_result_line(row)
+        self.assertIn("steady=108.63 t/s (verified)",line)
+        self.assertIn("decode=42.75 t/s",line)
+        self.assertIn("prefill=60.00 t/s",line)
+        self.assertIn("MTP acceptance=96.9%",line)
+        row.pop("verified_steady_tps")
+        row["reference_clock_status"]="raw_cuda_disagreement"
+        self.assertIn("unverified: raw_cuda_disagreement",benchmark_result_line(row))
+        self.assertIsNone(benchmark_result_line(dict(status="running")))
+
     def test_cycle_metrics(self):
         log=("Qwen4 batched rollback: enabled=True rejections=7 groups=3\n"
              "Qwen4 MTP pair PLE staging: uploads=42\n"

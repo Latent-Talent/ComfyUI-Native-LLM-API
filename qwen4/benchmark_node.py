@@ -750,6 +750,45 @@ def summarize_parity(workers):
     return rows
 
 
+def benchmark_result_line(row):
+    """Concise console summary; never label an unvalidated clock verified."""
+    label=f"{row.get('case','?')} | {row.get('context','?')} | {row.get('phase','?')} #{row.get('repeat','?')}"
+    if row.get("status")=="error":
+        error=str(row.get("error","")).strip().splitlines()
+        return f"{label} | FAILED: {error[-1] if error else 'unknown error'}"
+    if row.get("status")!="ok":
+        return None
+    def rate(value):
+        return f"{value:.2f} t/s" if isinstance(value,(int,float)) else "n/a"
+    verified=row.get("verified_steady_tps")
+    if verified is not None:
+        steady=rate(verified)+" (verified)"
+    else:
+        steady=rate(row.get("steady_tokens_per_second"))
+        if row.get("reference_clock_status"):
+            steady+=" (unverified: "+row["reference_clock_status"]+")"
+        else:
+            steady+=" (unaudited)"
+    prefill=row.get("prompt_processing_tokens_per_second",row.get("prefill_tokens_per_second"))
+    acceptance=row.get("mtp_acceptance_rate")
+    extra=f" | MTP acceptance={100*acceptance:.1f}%" if isinstance(acceptance,(int,float)) else ""
+    return (f"{label} | steady={steady} | decode={rate(row.get('decode_tokens_per_second'))}"
+            f" | prefill={rate(prefill)} | end-to-end={rate(row.get('wall_tokens_per_second'))}"
+            f" | generated={row.get('generated_tokens','?')}{extra}")
+
+
+def log_completed_benchmarks(runs,seen,stage,backend):
+    # Results are append-only; a row can be observed by polling and again
+    # during worker shutdown. Log each completed row exactly once.
+    for index,row in enumerate(runs):
+        if index in seen:
+            continue
+        line=benchmark_result_line(row)
+        if line is not None:
+            LOG.info("Qwen4 benchmark RESULT [%s/%s] %s",stage,backend,line)
+            seen.add(index)
+
+
 class Capture(logging.Handler):
     def __init__(self):
         super().__init__(logging.INFO)
@@ -1102,6 +1141,7 @@ class Qwen4Benchmark:
                 started = time.monotonic()
                 seen_mtime = None
                 seen_progress = None
+                logged_results=set()
                 proc = None
                 from .benchmark_telemetry import GPUTelemetry,summarize_samples
                 telemetry=GPUTelemetry()
@@ -1121,6 +1161,7 @@ class Qwen4Benchmark:
                                     current = json.loads(result_path.read_text(encoding="utf-8"))
                                     entry["result"] = current
                                     runs = current.get("runs", [])
+                                    log_completed_benchmarks(runs,logged_results,stage,backend)
                                     complete = sum(r["status"] in ("ok", "error") for r in runs)
                                     planned = current.get("planned_runs")
                                     state = (complete, planned, current.get("status"))
@@ -1147,6 +1188,7 @@ class Qwen4Benchmark:
                                  status="timeout" if timed_out else "ok" if proc and proc.returncode==0 else "failed")
                     if result_path.exists():
                         entry["result"] = json.loads(result_path.read_text(encoding="utf-8"))
+                    log_completed_benchmarks(entry.get("result",{}).get("runs",[]),logged_results,stage,backend)
                     telemetry_result=telemetry.finish()
                     entry["gpu_telemetry"]=telemetry_result
                     for row in entry.get("result",{}).get("runs",[]):
