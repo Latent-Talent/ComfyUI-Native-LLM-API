@@ -88,8 +88,17 @@ def prepare_media(processor, config, text, kwargs, return_word_ids=False):
     for name in ("image", "video"):
         if getattr(processor, name + "_token_id") != config[name + "_token_id"]:
             raise ValueError("Qwen4 compatibility processor token ID mismatch: " + name)
-    content = [{"type": "image"} for _ in images] + [{"type": "video"} for _ in videos]
-    content.append({"type": "text", "text": text})
+    # API transcripts already carry one native image placeholder at each
+    # original message position. Do not prepend a second set via the template.
+    image_marker = "<|image_pad|>"
+    explicit_images = text.count(image_marker)
+    if explicit_images:
+        if explicit_images != len(images) or videos:
+            raise ValueError("Qwen4 explicit image placeholders do not match supplied images (or mixed video input)")
+        content = [{"type": "text", "text": text}]
+    else:
+        content = [{"type": "image"} for _ in images] + [{"type": "video"} for _ in videos]
+        content.append({"type": "text", "text": text})
     messages = []
     if kwargs.get("system_prompt"):
         messages.append({"role": "system", "content": kwargs["system_prompt"]})
@@ -98,6 +107,8 @@ def prepare_media(processor, config, text, kwargs, return_word_ids=False):
         messages, tokenize=False, add_generation_prompt=True,
         enable_thinking=bool(kwargs.get("thinking")),
         reasoning_effort="high" if kwargs.get("thinking") else "off")
+    if explicit_images and rendered.count(image_marker) != len(images):
+        raise ValueError("Qwen4 chat template did not preserve explicit image placeholders")
     # Input images are already decoded. ComfyUI video sockets supply frames
     # at an assumed 24 FPS; use upstream sampling and timestamp generation.
     options = {"text": [rendered], "return_tensors": "pt",

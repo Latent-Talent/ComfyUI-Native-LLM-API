@@ -16,6 +16,9 @@ def classify_vision_weights(tensor_names, model_name):
     name = model_name.lower()
     if any(token in name for token in ("qwen35", "qwen3.5", "qwen38", "qwen3.8")):
         expected = VISION_PREFIXES["qwen"]
+    elif "qwen4" in name:
+        # Match the prefix actually consumed by Qwen4 VisionSource.
+        expected = ("model.visual.",)
     elif "gemma4" in name:
         expected = VISION_PREFIXES["gemma"]
     else:

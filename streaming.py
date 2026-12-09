@@ -50,6 +50,25 @@ def count_bound_images(tokens):
     Qwen3.5 and Gemma4 replace image token IDs with a dictionary describing
     an image embedding. Text-only token streams contain only numeric IDs.
     """
+    if isinstance(tokens, dict) and "qwen4" in tokens:
+        # Qwen4 stores expanded numeric token IDs and a separate processor
+        # payload, rather than individual dictionary embedding tokens.
+        payload = tokens.get("_qwen4_media")
+        if not isinstance(payload, dict):
+            return 0
+        grid = payload.get("image_grid_thw")
+        pixels = payload.get("pixel_values")
+        types = payload.get("mm_token_type_ids")
+        if grid is None or pixels is None or types is None:
+            return 0
+        try:
+            if (grid.ndim != 2 or grid.shape[1] != 3 or not grid.shape[0]
+                    or not pixels.numel() or not bool((grid > 0).all().item())
+                    or not bool((types == 1).any().item())):
+                return 0
+            return int(grid.shape[0])
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return 0
     if isinstance(tokens, dict):
         sequences = tokens.values()
     elif isinstance(tokens, list):

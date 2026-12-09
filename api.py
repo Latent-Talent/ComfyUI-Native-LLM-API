@@ -143,8 +143,12 @@ def _validate_body(body, settings, chat):
         prompt = render_chat(body.get("messages"), model, effective["thinking"],
                              extra_system=instructions, image_urls=image_urls)
         if image_urls and not any(x in model.lower() for x in
-                ("qwen35", "qwen3.5", "qwen38", "qwen3.8", "gemma4")):
+                ("qwen35", "qwen3.5", "qwen38", "qwen3.8", "qwen4", "gemma4")):
             raise APIError(400, "Selected model is not recognized as a native vision-capable model")
+        if image_urls and "qwen4" in model.lower():
+            # The API transcript contains ordered image placeholders, not a
+            # complete Qwen4 native prompt. Let the bundled template wrap it.
+            effective["use_default_template"] = True
     else:
         prompt = body.get("prompt")
         if not isinstance(prompt, str):
