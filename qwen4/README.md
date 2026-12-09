@@ -339,7 +339,7 @@ Automatic MTP selects 2_graph_ple_stage for text and image/video requests with d
 CUDA (native or cudaMallocAsync allocator), an MTP head, FLA and at least
 128 requested output tokens. No allocator launch flag is required. The
 OpenAI-compatible API uses this same stock CLIPLoader and generation
-policy; set MTP to auto in the API or Generate Text. Sampled and penalized
+policy; MTP auto or 2 in stock Generate Text selects the same guarded optimized pair path. The separate experimental Qwen4 CLIP Loader retains explicit legacy modes. Sampled and penalized
 requests use the same pair verification path with their requested target
 sampler, not the greedy-only batched head shortcut. Their throughput and
 exact sequence parity have not been measured by the 109.54 t/s test.
@@ -355,7 +355,7 @@ parity, acceptance and throughput tests. Async allocation uses the existing allo
 kernel tuning and guarded graph capture, without switching the global
 allocator. The exact PLE-staging speed and parity on cudaMallocAsync
 still need GPU validation; the speed record used the native allocator.
-Explicit MTP choices are respected. CPU/full loaders
+Explicit experimental MTP choices are respected. Qwen4 API streaming directly reports committed token IDs to the request-local session, even on ComfyUI builds without native token-preview hooks. CUDA graph execution and speculative verification are unchanged. CPU/full loaders
 and explicit legacy cache/page/profile environment overrides retain their
 compatible settings. The record used automatic host PLE admission and a
 warm 55-token prompt, greedy generation and a 128-token output budget;
