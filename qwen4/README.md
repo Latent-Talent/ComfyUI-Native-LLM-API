@@ -327,11 +327,26 @@ and allocation design. Scoped layer pinning is not a claim of graph
 support.
 
 
-Use **Qwen4 CLIP Loader** under Native LLM API / Qwen4 instead of the stock
-CLIPLoader. It accepts the same converted v2 checkpoint and outputs a normal
-CLIP connection. The controls are saved in the workflow and override the
-legacy environment settings for that loader only. The stock loader is
-unchanged.
+The ordinary ComfyUI **CLIPLoader** now selects the optimized profile for
+recognized converted Qwen4 v2 checkpoints in native dynamic VRAM mode.
+No ComfyUI core changes or checkpoint reconversion are needed. The profile
+matches encoder_bundle_mapped: mapped host embeddings, preallocated KV,
+whole expert banks, 1024-token pipelined prefill, shared INT8 projections,
+FLA, robust kernel tuning and graph decode.
+
+Automatic MTP selects 2_graph_ple_deferred_bundle on text-only plain greedy
+requests with native CUDA, an MTP head, FLA and at least 128 requested
+output tokens. Sampling, penalties, media, profiling, short requests,
+missing dependencies and cudaMallocAsync retain ordinary decoding.
+Explicit MTP choices are respected. CPU/full loaders and explicit legacy
+cache/page/profile environment overrides retain their compatible settings.
+Mapped PLE saves the eager host allocation, not necessarily OS page-cache RAM;
+cold mmap faults can still be expensive. Benchmarks establish greedy parity
+against the optimized pair control, not universal parity.
+
+Use **Qwen4 CLIP Loader** under Native LLM API / Qwen4 for explicit
+workflow-local settings and experimental modes. It returns a normal CLIP
+connection and retains existing user-selected settings.
 
 For controlled benchmarks use the same prompt, seed, sampler and 128-token
 limit, with profiling off, resident cache, and prefill chunk size 256:

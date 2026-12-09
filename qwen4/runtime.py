@@ -1169,6 +1169,9 @@ def build_clip(path, arguments, force_full=False):
     forced = force_full or arguments.get("disable_dynamic")
     mode = select_mode(load_device, ops, "full" if forced else requested)
     settings = resolve_settings(explicit, mode, forced=forced)
+    stock_profile=explicit is None and mode=="dynamic" and bool(settings)
+    if stock_profile:
+        LOG.info("Qwen4 stock CLIPLoader: optimized dynamic profile; mapped PLE, preallocated cache, fused prefill, graph decode; automatic MTP uses native greedy policy")
     page_size = expert_chunk_size(mode, settings.get("expert_page_size"))
     with checkpoint_reader(path,dynamic=mode=="dynamic") as reader:
         manifest = read_manifest(reader)
@@ -1235,6 +1238,7 @@ def build_clip(path, arguments, force_full=False):
                 reclaim=request_native_host_ram)
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
                                    mode=mode, settings=settings).eval()
+        runtime._qwen4_stock_profile=stock_profile
         runtime.host_embedding_mode = host_mode
         runtime.host_embedding_requested = settings.get("host_embedding_mode", "auto")
         runtime.host_embedding_reserve = reserve
@@ -1260,14 +1264,38 @@ def build_clip(path, arguments, force_full=False):
         def generate(self, tokens, *args, **kwargs):
             runtime = self.cond_stage_model
             # CLIP clones may share the same runtime/options; serialize generation.
-            from .loader_settings import override_mtp, scoped_execution_options
+            from .loader_settings import override_mtp, scoped_execution_options, stock_auto_mtp
             store=getattr(runtime.transformer,"_qwen4_native_store",None)
             with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
                     runtime, getattr(self, "_qwen4_execution_options", {}),
                     dynamic=self.patcher.is_dynamic()):
                 args, kwargs = override_mtp(args, kwargs, runtime.mtp_override)
                 self._qwen4_max_length = kwargs.get("max_length", args[1] if len(args) > 1 else 256)
-                self._qwen4_speculative = kwargs.get("mtp", args[9] if len(args) > 9 else True) not in (False, None, "off") and not runtime.profile_decode
+                requested=kwargs.get("mtp",args[9] if len(args)>9 else True)
+                if getattr(runtime,"_qwen4_stock_profile",False) and (requested is True or requested=="auto"):
+                    from .media import MEDIA_KEY
+                    dynamic=self.patcher.is_dynamic()
+                    device_type=torch.device(self.patcher.load_device).type
+                    allocator="unknown"
+                    if dynamic and device_type=="cuda":
+                        allocator=getattr(torch.cuda,"get_allocator_backend",lambda:"unknown")()
+                    selected,reason=stock_auto_mtp(requested,dynamic=dynamic,
+                        device_type=device_type,allocator=allocator,max_length=self._qwen4_max_length,
+                        has_mtp=runtime.mtp_source is not None,
+                        do_sample=kwargs.get("do_sample",args[0] if args else True),
+                        repetition_penalty=kwargs.get("repetition_penalty",args[6] if len(args)>6 else 1.),
+                        presence_penalty=kwargs.get("presence_penalty",args[8] if len(args)>8 else 0.),
+                        media=isinstance(tokens,dict) and tokens.get(MEDIA_KEY) is not None,
+                        profiling=runtime.profile_decode or runtime.profile_prefill)
+                    if selected!="off":
+                        try:
+                            from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+                        except (ImportError,RuntimeError,OSError):
+                            selected,reason="off","FLA recurrent kernel unavailable"
+                    args,kwargs=override_mtp(args,kwargs,selected)
+                    requested=selected
+                    LOG.info("Qwen4 stock automatic MTP: %s (%s)",selected,reason)
+                self._qwen4_speculative = requested not in (False, None, "off") and not runtime.profile_decode
                 try:
                     return super().generate(tokens, *args, **kwargs)
                 finally:
