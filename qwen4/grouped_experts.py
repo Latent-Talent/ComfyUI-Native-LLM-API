@@ -26,6 +26,19 @@ _PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
 _PAIR_GEMM = ContextVar("qwen4_mtp_pair_gemm",default=False)
 _PAIR_FUSED = ContextVar("qwen4_mtp_pair_fused",default=False)
 _PAIR_REUSE = ContextVar("qwen4_mtp_pair_reuse",default=False)
+_PAIR_EXPERT = ContextVar("qwen4_pair_expert_mode",default="baseline")
+
+
+@contextmanager
+def pair_expert_mode(mode):
+    if mode not in ("baseline","reuse_down","tensorcore"):
+        raise ValueError("Unknown pair expert mode")
+    token=_PAIR_EXPERT.set(mode)
+    try:
+        yield
+    finally:
+        _PAIR_EXPERT.reset(token)
+
 _BLOCK_EXPERTS = ContextVar("qwen4_block_experts",default=False)
 
 
@@ -404,6 +417,99 @@ if triton is not None:
             tl.store(OUT + a * N + rows, total * scale_x * channel, rows < N)
 
     @triton.jit
+    def _pair_down_reuse(X4, XS, W, SR, SC, LUT, ROUTE, IDS, OUT,
+                         K:tl.constexpr,N:tl.constexpr,TOPK:tl.constexpr,
+                         BN:tl.constexpr,BK4:tl.constexpr):
+        # Token zero owns overlapping routes; unmatched routes run independently.
+        a=tl.program_id(0)
+        token=a//TOPK
+        expert=tl.load(IDS+a).to(tl.int32)
+        slots=tl.arange(0,16)
+        opposite=tl.load(IDS+(1-token)*TOPK+slots,slots<TOPK,other=-1)
+        match=tl.min(tl.where((slots<TOPK)&(opposite==expert),slots,TOPK),0)
+        paired=(token==0)&(match<TOPK)
+        if (token==0)|(match==TOPK):
+            rows=tl.program_id(1)*BN+tl.arange(0,BN)
+            local=tl.load(ROUTE+2*expert+1).to(tl.int32)
+            r=local*N+rows
+            kr=tl.arange(0,BK4)
+            acc=tl.full((BN,BK4),0,tl.int32)
+            other=tl.full((BN,BK4),0,tl.int32)
+            for step in range(tl.cdiv(K//4,BK4)):
+                c=step*BK4+kr
+                mask=(rows[:,None]<N)&(c[None,:]<K//4)
+                base=r[:,None]*(K*3//8)
+                lo=tl.load(W+base+c[None,:],mask,0).to(tl.int32)
+                hi=tl.load(W+base+K//4+c[None,:]//2,mask,0).to(tl.int32)
+                hi=(hi>>((c[None,:]%2)*4))&15
+                c0=(lo&3)|((hi&1)<<2)
+                c1=((lo>>2)&3)|((hi&2)<<1)
+                c2=((lo>>4)&3)|(hi&4)
+                c3=((lo>>6)&3)|((hi&8)>>1)
+                scale=tl.load(SR+r[:,None]*(K//16)+c[None,:]//4,mask,0).to(tl.int32)*8
+                w0=tl.load(LUT+scale+c0,mask,0).to(tl.int32)&255
+                w1=tl.load(LUT+scale+c1,mask,0).to(tl.int32)&255
+                w2=tl.load(LUT+scale+c2,mask,0).to(tl.int32)&255
+                w3=tl.load(LUT+scale+c3,mask,0).to(tl.int32)&255
+                wp=w0|(w1<<8)|(w2<<16)|(w3<<24)
+                xp=tl.load(X4+a*(K//4)+c,c<K//4,0)
+                acc=tl.inline_asm_elementwise("dp4a.s32.s32 $0, $1, $2, $3;",
+                    constraints="=r,r,r,r",args=[wp,xp[None,:],acc],
+                    dtype=tl.int32,is_pure=True,pack=1)
+                if paired:
+                    xp2=tl.load(X4+(TOPK+match)*(K//4)+c,c<K//4,0)
+                    other=tl.inline_asm_elementwise("dp4a.s32.s32 $0, $1, $2, $3;",
+                        constraints="=r,r,r,r",args=[wp,xp2[None,:],other],
+                        dtype=tl.int32,is_pure=True,pack=1)
+            channel=tl.load(SC+r,rows<N,0.).to(tl.float32)
+            total=tl.sum(acc,1).to(tl.float32)
+            sx=tl.load(XS+a).to(tl.float32)
+            tl.store(OUT+a*N+rows,total*sx*channel,rows<N)
+            if paired:
+                total2=tl.sum(other,1).to(tl.float32)
+                sx2=tl.load(XS+TOPK+match).to(tl.float32)
+                tl.store(OUT+(TOPK+match)*N+rows,total2*sx2*channel,rows<N)
+
+    @triton.jit
+    def _pair_expert_mma(X,XS,W,SR,SC,LUT,ROUTE,IDS,OUT,
+                         K:tl.constexpr,N:tl.constexpr,TOPK:tl.constexpr,
+                         FIRST:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
+        # Fixed route grid; no global sort, searchsorted, or per-expert plan.
+        # Two live rows share one unpacked INT8 weight tile; other MMA rows
+        # are masked. Integer accumulators preserve the DP4A arithmetic.
+        a=tl.program_id(0)
+        token=a//TOPK
+        expert=tl.load(IDS+a).to(tl.int32)
+        slots=tl.arange(0,16)
+        opposite=tl.load(IDS+(1-token)*TOPK+slots,slots<TOPK,other=-1)
+        match=tl.min(tl.where((slots<TOPK)&(opposite==expert),slots,TOPK),0)
+        paired=(token==0)&(match<TOPK)
+        if (token==0)|(match==TOPK):
+            m=tl.arange(0,16)
+            live=(m==0)|((m==1)&paired)
+            route_slot=tl.where(m==0,a,TOPK+match)
+            src=route_slot//TOPK if FIRST else route_slot
+            rows=tl.program_id(1)*BN+tl.arange(0,BN)
+            local=tl.load(ROUTE+2*expert+1).to(tl.int32)
+            r=local*N+rows
+            kr=tl.arange(0,BK)
+            acc=tl.full((16,BN),0,tl.int32)
+            for step in range(tl.cdiv(K,BK)):
+                c=step*BK+kr
+                x=tl.load(X+src[:,None]*K+c[None,:],live[:,None]&(c[None,:]<K),0).to(tl.int8)
+                mask=(rows[None,:]<N)&(c[:,None]<K)
+                base=r[None,:]*(K*3//8)
+                lo=tl.load(W+base+c[:,None]//4,mask,0).to(tl.int32)
+                hi=tl.load(W+base+K//4+c[:,None]//8,mask,0).to(tl.int32)
+                code=((lo>>(2*(c[:,None]%4)))&3)|(((hi>>(c[:,None]%8))&1)<<2)
+                w=_grid_value(SR+r[None,:]*(K//16)+c[:,None]//16,LUT,code,mask,3,True).to(tl.int8)
+                acc=tl.dot(x,w,acc)
+            sc=tl.load(SC+r,rows<N,0.).to(tl.float32)
+            sx=tl.load(XS+src,live,0.).to(tl.float32)
+            y=acc.to(tl.float32)*sx[:,None]*sc[None,:]
+            tl.store(OUT+route_slot[:,None]*N+rows[None,:],y,live[:,None]&(rows[None,:]<N))
+
+    @triton.jit
     def _w3a8_down_reduce(X4, XS, W, SR, SC, LUT, ROUTE, IDS, SCORES,
                           ORDER, OUT, K: tl.constexpr, N: tl.constexpr,
                           TOPK: tl.constexpr, E: tl.constexpr,
@@ -746,6 +852,54 @@ def eligible(packed, x):
                 for b in packed.banks))
 
 
+def _pair_projection_candidate(xq,xs,weight,bank,route,ids,output,group,first,
+                               topk,k,n,rel,channel,lut,tile,baseline):
+    mode=_PAIR_EXPERT.get()
+    if (mode=="baseline" or (mode=="reuse_down" and first)
+            or ids.shape[0]!=2 or not 1<=topk<=16 or group!=0
+            or bank.num_experts!=route.shape[0] or not xq.is_contiguous()):
+        return False
+    key=(mode,first,tuple(xq.shape),tuple(ids.shape),str(xq.device),str(output.dtype),tile)
+    checks=getattr(bank,"_qwen4_pair_projection_checks",None)
+    if checks is None:
+        checks=bank._qwen4_pair_projection_checks={}
+    count=checks.get(key,0)
+    capture=torch.cuda.is_current_stream_capturing()
+    if count<0 or (capture and count<2):
+        return False
+    def candidate(dst):
+        if mode=="reuse_down":
+            bn,bk4,warps=tile
+            _pair_down_reuse[(ids.numel(),triton.cdiv(n,bn))](
+                xq.view(torch.int32),xs,weight._qdata,rel,channel,lut,route,ids,dst,
+                K=k,N=n,TOPK=topk,BN=bn,BK4=bk4,num_warps=warps,enable_fp_fusion=False)
+        else:
+            _pair_expert_mma[(ids.numel(),triton.cdiv(n,32))](
+                xq,xs,weight._qdata,rel,channel,lut,route,ids,dst,
+                K=k,N=n,TOPK=topk,FIRST=first,BN=32,BK=64,num_warps=4,enable_fp_fusion=False)
+    try:
+        if count>=2:
+            candidate(output)
+            name="_qwen4_"+mode+"_dispatches"
+            setattr(bank,name,getattr(bank,name,0)+1)
+            return True
+        baseline(tile)
+        probe=torch.empty_like(output)
+        candidate(probe)
+        torch.testing.assert_close(probe,output,rtol=0,atol=0)
+        checks[key]=count+1
+        if count+1==2:
+            LOG.info("Qwen4 pair expert verified: mode=%s first=%s K=%d N=%d",mode,first,k,n)
+        return True
+    except Exception as exc:
+        from .kernel_errors import fatal_cuda_error
+        if fatal_cuda_error(exc) or capture:
+            raise
+        checks[key]=-1
+        LOG.info("Qwen4 pair expert rejected: mode=%s first=%s %s",mode,first,str(exc).splitlines()[0])
+        return False
+
+
 def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=None, tune=False):
     k, n, bits, group_size, rel, channel, cb = _geometry(weight, bank)
     if bits != 8:
@@ -798,7 +952,9 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
                     tile = cached
                 elif not torch.cuda.is_current_stream_capturing():
                     tile = _tune_decode(launch, output, key)
-            launch(tile)
+            if bits!=3 or not _pair_projection_candidate(xq,xs,weight,bank,route,ids,output,
+                    group,first,topk,k,n,rel,channel,cb,tile,launch):
+                launch(tile)
             bank._qwen4_dp4a_used = True
             return
         except Exception as exc:
@@ -1281,10 +1437,11 @@ def _try_fused_gate(gate, x, ids, activation):
 def grouped_decode(gate, down, x, ids, scores, activation):
     # Exact routing, native packed INT8 grid, no per-expert CPU transfer.
     plan = make_plan(ids, len(gate.route)) if use_grouped_gemm(x.shape[0]) else None
-    middle = _try_fused_gate(gate,x,ids,activation) if fused_rows(x.shape[0]) and plan is None else None
+    experimental=_PAIR_EXPERT.get() if x.shape[0]==2 else "baseline"
+    middle = _try_fused_gate(gate,x,ids,activation) if fused_rows(x.shape[0]) and plan is None and experimental!="tensorcore" else None
     if middle is None:
         middle = _gate_swiglu_reference(gate,x,ids,activation,plan)
-    if fused_rows(x.shape[0]) and plan is None:
+    if fused_rows(x.shape[0]) and plan is None and experimental=="baseline":
         fused = _try_fused_down(down, middle, ids, scores, x.dtype)
         if fused is not None:
             return fused

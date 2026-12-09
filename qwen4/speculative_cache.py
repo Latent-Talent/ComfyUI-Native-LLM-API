@@ -32,7 +32,7 @@ def compression_midpoint(mask,groups,tail,group_size):
 
 
 class SpeculativePairCache:
-    def __init__(self,cache,config):
+    def __init__(self,cache,config,batched_rollback=False):
         self.cache=cache
         self.config=config
         self.originals=[]
@@ -41,6 +41,10 @@ class SpeculativePairCache:
         self.dynamic=[]
         self.pending=False
         self.pairs=self.rejected=0
+        self.batched_rollback=bool(batched_rollback)
+        self.rollback_batches=[]
+        self.counter_batches=[]
+        self.batched_rejections=0
 
     def patch(self,layer,name,value):
         self.originals.append((layer,name,name in vars(layer),vars(layer).get(name)))
@@ -108,6 +112,28 @@ class SpeculativePairCache:
         except BaseException:
             self.__exit__(None,None,None)
             raise
+        if self.batched_rollback and not self.dynamic:
+            copies={}
+            counters={}
+            def add_copy(dst,src):
+                key=(dst.device,dst.dtype)
+                copies.setdefault(key,([],[]))
+                copies[key][0].append(dst)
+                copies[key][1].append(src)
+            def add_counter(t):
+                counters.setdefault((t.device,t.dtype),[]).append(t)
+            for layer,state,mid,conv in self.linear:
+                add_copy(state,mid)
+                for j,value in conv.items():
+                    add_copy(layer.conv_states[j],value)
+                add_counter(layer.cumulative_length_linear)
+            for layer,mid in self.static:
+                add_copy(layer.compression_tails["indexer"],mid)
+                add_counter(layer.cumulative_length)
+            if (callable(getattr(torch,"_foreach_copy_",None))
+                    and all(t.is_contiguous() for dst,src in copies.values() for t in (*dst,*src))):
+                self.rollback_batches=list(copies.values())
+                self.counter_batches=list(counters.values())
         LOG.info("Qwen4 fixed speculative cache: linear=%d static_qsa=%d dynamic_qsa=%d",
                  len(self.linear),len(self.static),len(self.dynamic))
         return self
@@ -124,7 +150,16 @@ class SpeculativePairCache:
             raise RuntimeError("Invalid speculative cache transaction")
         for layer in self.dynamic:
             layer.crop(crop)
-        if crop==-1:
+        if crop==-1 and self.rollback_batches:
+            # Foreach groups preserve per-tensor dtype and exact copies.
+            # Do not retry after a partially completed rollback.
+            for dst,src in self.rollback_batches:
+                torch._foreach_copy_(dst,src)
+            for counters in self.counter_batches:
+                torch._foreach_sub_(counters,1)
+            self.batched_rejections+=1
+            self.rejected+=1
+        elif crop==-1:
             for layer,state,mid,conv in self.linear:
                 state.copy_(mid)
                 for j,value in conv.items():
@@ -144,5 +179,6 @@ class SpeculativePairCache:
             else:
                 delattr(layer,name)
         self.originals.clear()
+        LOG.info("Qwen4 batched rollback: enabled=%s rejections=%d groups=%d",self.batched_rollback,self.batched_rejections,len(self.rollback_batches))
         LOG.info("Qwen4 fixed speculative cache complete: pairs=%d rejected=%d",self.pairs,self.rejected)
         return False

@@ -8,7 +8,7 @@ inferred; MTP and other callers continue through the upstream forward.
 """
 import logging
 from contextlib import contextmanager
-from contextvars import copy_context
+from contextvars import copy_context,ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from .performance_clock import performance_seconds as perf_counter
 from types import MethodType
@@ -16,6 +16,16 @@ import torch
 import torch.nn.functional as F
 
 LOG = logging.getLogger("native_llm_api.qwen4.host_ple")
+_PAIR_PLE=ContextVar("qwen4_pair_ple",default=False)
+
+
+@contextmanager
+def pair_ple_mode(enabled):
+    token=_PAIR_PLE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _PAIR_PLE.reset(token)
 
 
 def host_ngram_ids(shifted, multipliers, sizes, offsets, heads_per_ngram, length):
@@ -83,7 +93,8 @@ class HostPLE:
         # All inputs are unpadded and host-owned. Never read a GPU cache to
         # reconstruct history. Cache initialized state is checked at consumption.
         from .host_memory import io_snapshot, io_delta
-        before_io = io_snapshot() if len(ids) > 1 else {}
+        pair_fast=len(ids)==2 and _PAIR_PLE.get()
+        before_io = io_snapshot() if len(ids) > 1 and not pair_fast else {}
         started = perf_counter()
         rows = []
         shifted_cache = {}
@@ -162,8 +173,10 @@ class HostPLE:
         upload_started = perf_counter()
         packed = None
         if torch.device(device).type == "cuda":
-            if len(ids)==1:
+            if len(ids)==1 or (len(ids)==2 and _PAIR_PLE.get()):
                 packed=self._decode_upload(host,device)
+                if packed is not None and len(ids)==2:
+                    self.pair_staged_uploads=getattr(self,"pair_staged_uploads",0)+1
             # Prefill and busy staging slots use the original bounded upload.
             if packed is None and not getattr(self, "_pin_failed", False):
                 try:

@@ -292,7 +292,7 @@ class MTPPhaseTiming:
             LOG.info("Qwen4 MTP phase %s: calls=%d gpu_ms=%.3f host_ms=%.3f",name,n,gpu,host)
 
 
-NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred")
+NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred","reuse_down","tensorcore","rollback","ple_stage","cycle_combined")
 
 
 def pair_dispatch_snapshot(model):
@@ -301,7 +301,7 @@ def pair_dispatch_snapshot(model):
     A dispatch during graph recording does not imply a launch on each replay.
     The compiler separately reports graph replay counts.
     """
-    names=("reuse_gate","pair_gate","pair_down","pair_dense")
+    names=("reuse_gate","pair_gate","pair_down","pair_dense","reuse_down","tensorcore")
     return {name:{id(m):getattr(m,"_qwen4_"+name+"_dispatches",0)
                   for m in model.modules()} for name in names}
 
@@ -369,7 +369,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     from .runtime import CPUEmbedding
     from .prefill_delta import prefill_delta_context
     from .prefill_quant import shared_quant_context
-    from .grouped_experts import mtp_pair_gemm,mtp_pair_fused,mtp_pair_reuse
+    from .grouped_experts import mtp_pair_gemm,mtp_pair_fused,mtp_pair_reuse,pair_expert_mode
+    from .host_ple import pair_ple_mode
     from .decode_quant import pair_dense_mode
     LOG.info("Qwen4 MTP pair options: fla=%s gemm=%s",pair_fla,pair_gemm)
     capacity = len(history) + max_length
@@ -387,13 +388,19 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         block_mode=graph_variant in BLOCK_MODES
         optimized_prefill=block_mode or graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
         direct_pair=graph_variant in ("direct","combined",*NEXT_VARIANTS)
+        combined=graph_variant=="cycle_combined"
+        new_cycle=graph_variant in ("reuse_down","tensorcore","rollback","ple_stage","cycle_combined")
+        expert_mode="tensorcore" if graph_variant=="tensorcore" else "reuse_down" if combined or graph_variant=="reuse_down" else "baseline"
+        batched_rollback=combined or graph_variant=="rollback"
+        fast_pair_ple=combined or graph_variant=="ple_stage"
+        ple_uploads_before=getattr(runtime.host_ple,"pair_staged_uploads",0)
         full_draft=graph_variant in ("draft_full","draft_deferred")
         defer_draft=graph_variant=="draft_deferred"
         deferred_wide=deferred_embedding=None
         deferred_steps=0
-        reuse_gate=graph_variant in ("reuse","next","guarded_next","hotpath_next","draft_full","draft_deferred")
-        dense_pair=graph_variant in ("dense","next","guarded_next","hotpath_next","draft_full","draft_deferred")
-        guarded=graph_variant in ("guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred")
+        reuse_gate=graph_variant in ("reuse","next","guarded_next","hotpath_next","draft_full","draft_deferred") or new_cycle
+        dense_pair=graph_variant in ("dense","next","guarded_next","hotpath_next","draft_full","draft_deferred") or new_cycle
+        guarded=graph_variant in ("guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred") or new_cycle
         hotpath=graph_variant in ("hotpath","hotpath_next")
         reuse_embedding=hotpath and isinstance(model.embed_tokens,CPUEmbedding)
         pending_embedding=pair_embedding=None
@@ -407,7 +414,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         steady_ended=None
         timing=MTPPhaseTiming(device)
         pair_head=BatchedPairHead(runtime.lm_head,timing,
-                                 greedy_plain and graph_variant in ("head","next","guarded_next","hotpath_next","draft_full","draft_deferred"))
+                                 greedy_plain and (graph_variant in ("head","next","guarded_next","hotpath_next","draft_full","draft_deferred") or new_cycle))
         LOG.info("Qwen4 MTP next policies: reuse_gate=%s dense_pair=%s batched_head=%s",
                  reuse_gate,dense_pair,pair_head.enabled)
         LOG.info("Qwen4 MTP capture/embedding policy: guarded=%s reuse_embedding=%s",
@@ -474,7 +481,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             scope=compiler.step(target_steps) if paired and compiler is not None else nullcontext()
             with mtp_pair_gemm(pair_gemm and paired), \
                     mtp_pair_fused(graph_variant in ("fused","combined",*NEXT_VARIANTS) and paired), \
-                    mtp_pair_reuse(reuse_gate and paired), pair_dense_mode(dense_pair and paired), scope:
+                    mtp_pair_reuse(reuse_gate and paired), pair_dense_mode(dense_pair and paired), \
+                    pair_expert_mode(expert_mode if paired else "baseline"), pair_ple_mode(fast_pair_ple and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False, prepared_embeddings=None):
             nonlocal draft_steps
@@ -596,7 +604,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         compiler=graph_stack.enter_context(candidate)
                         if graph_variant!="recurrent":
                             compiler.prepare_qsa(cache,capacity,precision="static_upstream" if graph_variant=="static" else "legacy")
-                        transaction=graph_stack.enter_context(SpeculativePairCache(cache,runtime.config))
+                        transaction=graph_stack.enter_context(SpeculativePairCache(cache,runtime.config,batched_rollback=batched_rollback))
                         if graph_variant in ("full","fused","prefill","pair_kernel","direct","combined",*NEXT_VARIANTS) and promote_qsa_cache(draft_cache,draft.config,capacity):
                             originals,_=install_static_attention(draft.layers,mode="legacy")
                             graph_stack.callback(restore_static_attention,originals)
@@ -733,6 +741,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                      len(generated)-steady_count,steady_seconds,
                      (len(generated)-steady_count)/max(steady_seconds,1e-9),steady_count)
         timing.report()
+        LOG.info("Qwen4 MTP pair PLE staging: uploads=%d",getattr(runtime.host_ple,"pair_staged_uploads",0)-ple_uploads_before)
         LOG.info("Qwen4 MTP deferred draft: enabled=%s joined_steps=%d",defer_draft,deferred_steps)
         LOG.info("Qwen4 MTP embedding reuse: %d lookups avoided",embedding_reuses)
         LOG.info("Qwen4 MTP request dispatch: %s",
