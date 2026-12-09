@@ -123,6 +123,26 @@ class NativeHostTests(unittest.TestCase):
         self.assertEqual(store.release(float("inf")),96)
         torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
 
+    def test_lazy_cold_admission_never_bulk_populates_and_rows_remain_exact(self):
+        table,store=self.make_store()
+        ids=torch.tensor([[11,0,4,4,8,2]])
+        expected=(table.weight.float()*table.scale).bfloat16()[ids]
+        with patch("qwen4.native_host.available_bytes") as available, \
+             patch("qwen4.native_host.request_native_host_ram") as reclaim:
+            self.assertEqual(store.prepare(100,lambda:None,lazy=True),"native_mapped")
+            available.assert_not_called()
+            reclaim.assert_not_called()
+        self.assertEqual(store.committed,0)
+        torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
+        with patch("qwen4.native_host.available_bytes",side_effect=[140,140,108]), \
+             patch("qwen4.native_host.request_native_host_ram"), \
+             patch.dict("os.environ",{"QWEN4_PLE_ADMISSION":"eager"}):
+            self.assertEqual(store.prepare(100,lambda:None,strict=False),"native_partial")
+        self.assertEqual(store.committed,32)
+        self.assertEqual(store.prepare(100,lambda:None,lazy=True),"native_partial")
+        self.assertEqual(store.committed,32)
+        torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
+
     def test_partial_admission_retains_committed_blocks_and_rechecks_reserve(self):
         table,store=self.make_store()
         # Initial whole-table target=196; enough for one block only.

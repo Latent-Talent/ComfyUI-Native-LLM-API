@@ -782,7 +782,18 @@ class Qwen4TextEncoder(nn.Module):
                  top_p=.95, min_p=0., repetition_penalty=1., seed=None,
                  presence_penalty=0., mtp=True):
         import comfy.model_management as mm
-        report_generated_tokens = get_generation_reporter()
+        generation_started = perf_counter()
+        token_reporter = get_generation_reporter()
+        first_token = True
+
+        def report_generated_tokens(ids):
+            nonlocal first_token
+            if first_token and ids:
+                first_token = False
+                LOG.info("Qwen4 latency: runtime_to_first_token=%.3fs",
+                         perf_counter()-generation_started)
+            token_reporter(ids)
+
         device = torch.device(self.options["execution_device"])
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
@@ -1164,6 +1175,7 @@ def rebuild_text_patcher(path, arguments, disable_dynamic=False):
 
 
 def build_clip(path, arguments, force_full=False):
+    build_started = perf_counter()
     import json
     import os
     import comfy.sd
@@ -1188,7 +1200,7 @@ def build_clip(path, arguments, force_full=False):
     settings = resolve_settings(explicit, mode, forced=forced)
     stock_profile=explicit is None and mode=="dynamic" and bool(settings)
     if stock_profile:
-        LOG.info("Qwen4 stock CLIPLoader: fast_pair_ple profile; auto host PLE, preallocated cache, fused prefill, graph decode; automatic MTP selects 2_graph_ple_stage on supported CUDA allocators")
+        LOG.info("Qwen4 stock CLIPLoader: fast_pair_ple profile; lazy mapped host PLE, preallocated cache, fused prefill, graph decode; automatic MTP selects 2_graph_ple_stage on supported CUDA allocators")
     page_size = expert_chunk_size(mode, settings.get("expert_page_size"))
     with checkpoint_reader(path,dynamic=mode=="dynamic") as reader:
         manifest = read_manifest(reader)
@@ -1328,7 +1340,9 @@ def build_clip(path, arguments, force_full=False):
             required = runtime.memory_estimation_function(
                 tokens, self.patcher.load_device, getattr(self, "_qwen4_max_length", 512),
                 speculative=getattr(self, "_qwen4_speculative", False) and runtime.mtp_source is not None)
+            admission_started = perf_counter()
             load_managed([self.patcher], required)
+            weights_admitted = perf_counter()
             # GPU admission may have released additional host backing after
             # construction. Retry auto-mode mapped tables here, including
             # reused CLIP instances, under the same generation lock.
@@ -1353,6 +1367,9 @@ def build_clip(path, arguments, force_full=False):
                         identity=runtime.identity, reclaim=request_native_host_ram)
                     if runtime.host_embedding_mode == "ram":
                         LOG.info("Qwen4 mapped embeddings promoted to RAM after native admission")
+            LOG.info("Qwen4 latency: weight_admission=%.3fs host_admission=%.3fs host_mode=%s",
+                     weights_admitted-admission_started, perf_counter()-weights_admitted,
+                     runtime.host_embedding_mode)
             runtime.set_clip_options({"qwen4_patcher": weakref.ref(self.patcher)})
             return self.patcher
 
@@ -1370,4 +1387,5 @@ def build_clip(path, arguments, force_full=False):
     LOG.info("Qwen4 text encoder: residency=%s expert_page_size=%s cache=%s mtp=%s prefill_chunk=%d profile=%s CPU embedding backing=%.2f GiB",
              mode, page_size or "whole bank", runtime.cache_mode, runtime.mtp_override,
              runtime.prefill_chunk_size, runtime.profile_decode, runtime.host_embedding_bytes / (1 << 30))
+    LOG.info("Qwen4 latency: clip_construction=%.3fs",perf_counter()-build_started)
     return clip

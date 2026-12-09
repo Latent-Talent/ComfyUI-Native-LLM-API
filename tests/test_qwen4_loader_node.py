@@ -49,7 +49,7 @@ class LoaderSettingsTests(unittest.TestCase):
             stock=resolve_settings(None,"dynamic")
             self.assertEqual(stock,stock_performance_settings())
             self.assertEqual(resolve_settings(None,"full"),{})
-        self.assertEqual(stock["host_embedding_mode"],"auto")
+        self.assertEqual(stock["host_embedding_mode"],"lazy")
         self.assertEqual(stock["cache_mode"],"preallocated")
         self.assertEqual(stock["expert_page_size"],256)
         self.assertEqual(stock["decode_engine"],"graph")

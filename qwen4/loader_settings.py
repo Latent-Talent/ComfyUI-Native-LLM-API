@@ -85,12 +85,12 @@ STOCK_LEGACY_ENV=("QWEN4_CACHE_MODE","QWEN4_EXPERT_PAGE_SIZE","QWEN4_PROFILE_DEC
 
 
 def stock_performance_settings():
-    """Native fast_pair_ple profile (109.54 verified steady t/s); MTP is request-controlled."""
+    """Fast pair profile with demand-driven mapped PLE admission for cold requests."""
     return validate_settings(vram_mode="auto",cache_mode="preallocated",
         expert_page_size=256,mtp_override="node",prefill_chunk_size=1024,
         profile_decode=False,expert_execution="auto",ple_convolution="auto",
         qsa_attention="sdpa",layer_prefetch=False,hyper_fusion=True,
-        ple_batch_lookup=True,profile_prefill=False,host_embedding_mode="auto",
+        ple_batch_lookup=True,profile_prefill=False,host_embedding_mode="lazy",
         decode_engine="graph",prefill_gemm="tuned",prefill_row_cache="normal",
         prefill_pipeline=True,prefill_shared_quant=True,prefill_deltanet="fla",
         decode_graph_group_size=4,decode_qsa_graph=True,decode_deltanet="fla",
