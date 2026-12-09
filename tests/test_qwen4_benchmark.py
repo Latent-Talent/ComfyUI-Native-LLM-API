@@ -38,11 +38,11 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["mtp_repro","mtp_tuning","mtp_capture_guard","mtp_capture_guard","mtp_hotpath"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*5)
-        self.assertEqual([p["repeats"] for p in plan],[2]*5)
-        self.assertEqual([p["allocator"] for p in plan],["cudaMallocAsync","cudaMallocAsync","cudaMallocAsync","native","cudaMallocAsync"])
-        self.assertEqual([planned_runs(p,42) for p in plan],[36,24,12,12,24])
+        self.assertEqual([p["suite"] for p in plan],["mtp_repro","mtp_tuning","mtp_capture_control","mtp_capture_control","mtp_capture_guard","mtp_capture_guard","mtp_hotpath"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*7)
+        self.assertEqual([p["repeats"] for p in plan],[2]*7)
+        self.assertEqual([p["allocator"] for p in plan],["cudaMallocAsync","cudaMallocAsync","cudaMallocAsync","native","cudaMallocAsync","native","cudaMallocAsync"])
+        self.assertEqual([planned_runs(p,42) for p in plan],[36,24,6,6,6,6,24])
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
@@ -62,6 +62,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(report["samples"],2)
         self.assertEqual(report["devices"]["GPU-a"]["clocks.current.sm"]["median"],2550)
         self.assertNotIn("power.draw",report["devices"]["GPU-b"])
+        self.assertEqual(metrics("Qwen4 steady window: start=1.250000 end=2.500000")["steady_started_epoch"],1.25)
 
     def test_next_mtp_metrics(self):
         log=("Qwen4 MTP request dispatch: {'reuse_gate_dispatches': 60, 'reuse_gate_modules': 30, 'pair_dense_dispatches': 12}\n"

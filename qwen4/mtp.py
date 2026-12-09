@@ -10,7 +10,7 @@ import logging
 import math
 import os
 from contextlib import contextmanager, ExitStack, nullcontext
-from time import perf_counter
+from time import perf_counter, time as epoch_time
 
 import torch
 from torch import nn
@@ -594,6 +594,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                  "switching to ordinary decode" if disabled else "retaining MTP")
                     if proposed_count>=16 and steady_started is None:
                         steady_started=clock()
+                        steady_epoch=epoch_time()
                         steady_count=len(generated)
                     if proposed_count % 16 == 0:
                         LOG.info("Qwen4 MTP: generated=%d accepted=%d/%d (%.1f%%), %.2f tokens/s",
@@ -602,9 +603,11 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                  len(generated) / max(perf_counter() - decode_started, 1e-9))
             if steady_started is not None:
                 steady_ended=clock()
+                steady_end_epoch=epoch_time()
         elapsed = clock() - decode_started
         if steady_ended is not None and len(generated)>steady_count:
             steady_seconds=steady_ended-steady_started
+            LOG.info("Qwen4 steady window: start=%.6f end=%.6f",steady_epoch,steady_end_epoch)
             LOG.info("Qwen4 MTP steady decode: %d tokens in %.3fs (%.2f tokens/s; excludes first %d tokens)",
                      len(generated)-steady_count,steady_seconds,
                      (len(generated)-steady_count)/max(steady_seconds,1e-9),steady_count)

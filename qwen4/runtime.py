@@ -9,7 +9,7 @@ import os
 from collections import Counter, defaultdict
 import math
 from contextlib import ExitStack, contextmanager, nullcontext
-from time import perf_counter
+from time import perf_counter, time as epoch_time
 import re
 import threading
 import weakref
@@ -1036,6 +1036,7 @@ class Qwen4TextEncoder(nn.Module):
                     report_generated_tokens(generated)
                     if len(generated) == steady_cutoff:
                         steady_started = perf_counter()
+                        steady_epoch = epoch_time()
                         steady_tokens = len(generated)
                     if len(generated) % 32 == 0:
                         elapsed = perf_counter() - decode_started
@@ -1088,6 +1089,7 @@ class Qwen4TextEncoder(nn.Module):
                     ple_decode_hits += stats["cache_hits"]
                     ple_decode_reads += stats["backing_reads"]
             finished = clock()
+            finished_epoch = epoch_time()
             timing.report()
             from .optimization_policy import tuning_policy, shared_decode_mode
             shared_groups = 0 if shared_decode_mode()=="native" else sum(
@@ -1099,6 +1101,7 @@ class Qwen4TextEncoder(nn.Module):
             log_cache_storage("final", cache)
             elapsed = finished - decode_started
             if steady_started is not None and len(generated)>steady_tokens:
+                LOG.info("Qwen4 steady window: start=%.6f end=%.6f",steady_epoch,finished_epoch)
                 LOG.info("Qwen4 steady decode: %d tokens in %.3fs (%.2f tokens/s; excludes first %d tokens)",
                          len(generated)-steady_tokens,finished-steady_started,
                          (len(generated)-steady_tokens)/max(finished-steady_started,1e-9),

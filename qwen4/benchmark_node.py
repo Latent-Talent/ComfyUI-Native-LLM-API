@@ -35,7 +35,7 @@ PRECISION_SUITES=("qsa_parity","qsa_precision","qsa_isolation","qsa_cache_valida
 GRAPH_MTP_SUITES=("mtp_graph_recurrent","mtp_graph_static","mtp_graph_indexed","mtp_graph_full","mtp_graph_fused")
 MTP_NEXT_SUITES=("mtp_prefill","mtp_pair_kernel","mtp_direct","mtp_combined")
 MTP_WEIGHT_SUITES=("mtp_weight_reuse","mtp_dense_pair","mtp_batch_head","mtp_next_combined")
-MTP_DIAGNOSTIC_SUITES=("mtp_repro","mtp_tuning","mtp_capture_guard","mtp_hotpath")
+MTP_DIAGNOSTIC_SUITES=("mtp_repro","mtp_tuning","mtp_capture_control","mtp_capture_guard","mtp_hotpath")
 PERFORMANCE_SUITES=("graph_sweep","decode_optimization","qsa_speed","projection_ablation","mtp_baseline","context_scaling","mtp_pair_optimization",*GRAPH_MTP_SUITES,*MTP_NEXT_SUITES,*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES)
 AUTO_SUITES=MTP_DIAGNOSTIC_SUITES
 LOADED_BENCHMARK_SHA256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -66,7 +66,7 @@ def benchmark_plan(suite,allocators,max_new_tokens,repeats,timeout):
         return [dict(suite=name,allocator=backend,max_new_tokens=512,
                      repeats=2,timeout_minutes=60)
                 for name in AUTO_SUITES
-                for backend in (("cudaMallocAsync","native") if name=="mtp_capture_guard" else ("cudaMallocAsync",))]
+                for backend in (("cudaMallocAsync","native") if name in ("mtp_capture_control","mtp_capture_guard") else ("cudaMallocAsync",))]
     backends=("native","cudaMallocAsync") if allocators=="both" else (allocators,)
     return [dict(suite=suite,allocator=backend,max_new_tokens=max_new_tokens,
                  repeats=repeats,timeout_minutes=timeout) for backend in backends]
@@ -99,8 +99,10 @@ def cases(suite):
         if suite=="mtp_tuning":
             return [("graph",fast),("graph_robust",{**fast,"kernel_tuning":"robust"}),
                     control,("mtp_robust",mtp("2_graph_fused_direct",kernel_tuning="robust"))]
+        if suite=="mtp_capture_control":
+            return [control]
         if suite=="mtp_capture_guard":
-            return [control,guarded]
+            return [guarded]
         return [guarded,("mtp_hotpath",mtp("2_graph_hotpath")),
                 ("mtp_guarded_next",mtp("2_graph_guarded_next",decode_graph_group_size=4)),
                 ("mtp_hotpath_next",mtp("2_graph_hotpath_next",decode_graph_group_size=4))]
@@ -398,6 +400,12 @@ def metrics(log):
         found = re.findall(pattern, log)
         if found:
             result[name] = float(found[-1])
+    steady_window=re.findall(r"Qwen4 steady window: start=([\d.]+) end=([\d.]+)",log)
+    if steady_window:
+        a,b=map(float,steady_window[-1])
+        if b>a:
+            result["steady_started_epoch"]=a
+            result["steady_ended_epoch"]=b
     prefill=re.findall(r"Qwen4 MTP prefill breakdown: target ([\d.]+)s; draft ([\d.]+)s",log)
     if prefill:
         target,draft=prefill[-1]
@@ -552,10 +560,14 @@ def summarize(workers):
             item["mtp_fast_greedy"]=[r.get("mtp_fast_greedy",False) for r in rows]
         baseline=groups.get((suite,backend,context,"graph",cache_condition))
         control_case=("mtp_guarded_next" if case=="mtp_hotpath_next" else "mtp_guarded") if suite=="mtp_hotpath" else "mtp_fused_direct" if suite in (*MTP_WEIGHT_SUITES,*MTP_DIAGNOSTIC_SUITES) else "mtp_prefill"
-        mtp_baseline=groups.get((suite,backend,context,control_case,cache_condition))
+        control_suite="mtp_capture_control" if suite=="mtp_capture_guard" else suite
+        mtp_baseline=groups.get((control_suite,backend,context,control_case,cache_condition))
+        # Never compare separate workers if their actual prompts differ.
+        if mtp_baseline and control_suite!=suite and rows[0].get("prompt_sha256")!=mtp_baseline[0].get("prompt_sha256"):
+            mtp_baseline=None
         if mtp_baseline:
             item["mtp_control_case"]=control_case
-        if mtp_baseline:
+            item["mtp_control_suite"]=control_suite
             item["matches_optimized_mtp_control"]=[r["token_ids"]==mtp_baseline[0]["token_ids"] for r in rows]
             item["first_difference_to_mtp_control"]=[next((i for i,(a,b) in enumerate(zip(r["token_ids"],mtp_baseline[0]["token_ids"])) if a!=b),min(len(r["token_ids"]),len(mtp_baseline[0]["token_ids"])) if len(r["token_ids"])!=len(mtp_baseline[0]["token_ids"]) else None) for r in rows]
             for metric in ("steady_tokens_per_second","decode_tokens_per_second","wall_tokens_per_second","prompt_processing_tokens_per_second"):
@@ -576,6 +588,7 @@ def summarize(workers):
                 if values and median(values)>0 and key in item:
                     item["speedup_"+metric]=item[key]/median(values)
         item["gpu_telemetry"]=[r.get("gpu_telemetry",{}) for r in rows]
+        item["steady_gpu_telemetry"]=[r.get("steady_gpu_telemetry",{}) for r in rows]
         summary.append(item)
     return summary
 
@@ -970,6 +983,8 @@ class Qwen4Benchmark:
                     for row in entry.get("result",{}).get("runs",[]):
                         if "started_epoch" in row and "ended_epoch" in row:
                             row["gpu_telemetry"]=summarize_samples(telemetry_result["samples"],row["started_epoch"],row["ended_epoch"])
+                        if "steady_started_epoch" in row and "steady_ended_epoch" in row:
+                            row["steady_gpu_telemetry"]=summarize_samples(telemetry_result["samples"],row["steady_started_epoch"],row["steady_ended_epoch"])
                     if log_path.exists():
                         # Preserve crash diagnostics without reading an unbounded log.
                         with log_path.open("rb") as f:
