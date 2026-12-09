@@ -10,7 +10,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
-from time import perf_counter
+from .performance_clock import performance_seconds as perf_counter
 from types import MethodType
 import torch
 import torch.nn.functional as F

@@ -849,6 +849,18 @@ class Qwen4TextEncoder(nn.Module):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
                 from .mtp import run_mtp
+                from .block_speculation import BLOCK_MODES
+                if mode in BLOCK_MODES:
+                    width=int(mode.removeprefix("block").removeprefix("lookup"))
+                    linear=list(self.config.layer_types).count("linear_attention")
+                    head=int(self.config.head_dim)
+                    kv=int(self.config.num_key_value_heads)
+                    kh=int(getattr(self.config,"linear_key_head_dim",head))
+                    vh=int(getattr(self.config,"linear_value_head_dim",head))
+                    nv=int(getattr(self.config,"linear_num_value_heads",kv))
+                    extra=int(1.25*max(0,width-2)*linear*nv*kh*vh*4)
+                    scratch+=extra
+                    LOG.info("Qwen4 block history reserve: %.2f GiB width=%d",extra/(1<<30),width)
                 with ExitStack() as auxiliary:
                     draft = None
                     try:

@@ -38,17 +38,25 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_auto_plan(self):
         plan=benchmark_plan("auto","both",32,5,5)
-        self.assertEqual([p["suite"] for p in plan],["clock_graph","clock_graph","clock_mtp","clock_mtp","clock_guarded","clock_guarded"])
-        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*6)
-        self.assertEqual([p["repeats"] for p in plan],[2]*6)
-        self.assertEqual([p["allocator"] for p in plan],["cudaMallocAsync","native"]*3)
-        self.assertEqual([planned_runs(p,42) for p in plan],[9]*6)
+        self.assertEqual([p["suite"] for p in plan],["speed_pair","speed_pair_async","speed_block4","speed_block8","speed_block16","speed_block32","speed_lookup16","speed_lookup32"])
+        self.assertEqual([p["max_new_tokens"] for p in plan],[512]*8)
+        self.assertEqual([p["repeats"] for p in plan],[2]*8)
+        self.assertEqual([p["allocator"] for p in plan],["native"]+["cudaMallocAsync"]*7)
+        self.assertEqual([planned_runs(p,42) for p in plan],[27]+[9]*7)
         for job in plan:
             for _,changes in cases(job["suite"]):
                 validate_settings(**{**BASE,**changes})
         manual=benchmark_plan("graph_sweep","both",256,1,30)
         self.assertEqual([p["allocator"] for p in manual],["native","cudaMallocAsync"])
         self.assertTrue(all(p["max_new_tokens"]==256 and p["timeout_minutes"]==30 for p in manual))
+
+    def test_reference_clock_rate_ignores_adjusted_clock(self):
+        from qwen4.benchmark_node import reference_clock_rate
+        audit=dict(tokens=200,seconds=dict(monotonic_raw=2.,cuda_event=2.001,perf_counter=2.124),
+                   windows_qpc_bounds=dict(lower_seconds=1.999,upper_seconds=2.002))
+        self.assertEqual(reference_clock_rate(audit),(100.,"raw_cuda_windows"))
+        audit["seconds"]["cuda_event"]=3.
+        self.assertEqual(reference_clock_rate(audit),(None,"raw_cuda_disagreement"))
 
     def test_clock_audit_disagreement(self):
         from qwen4.benchmark_clocks import compare_boundaries

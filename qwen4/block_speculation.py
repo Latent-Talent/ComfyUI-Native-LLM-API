@@ -16,20 +16,42 @@ LOG=logging.getLogger("native_llm_api.qwen4.block_speculation")
 BLOCK_MODES=tuple("block"+str(n) for n in (4,8,16,32))+("lookup16","lookup32")
 
 
+class HistoryLookup:
+    """Incremental suffix index. Keep the two latest occurrences of each key."""
+    def __init__(self,prefix,min_match=2,max_match=8):
+        self.tokens=[]
+        self.ends={}
+        self.min_match=min_match
+        self.max_match=max_match
+        self.extend(prefix)
+
+    def extend(self,values):
+        for token in values:
+            self.tokens.append(int(token))
+            end=len(self.tokens)
+            for n in range(self.min_match,min(self.max_match,end)+1):
+                key=tuple(self.tokens[-n:])
+                old=self.ends.get(key,(None,None))
+                self.ends[key]=(old[1],end)
+
+    def propose(self,limit):
+        if limit<=0:
+            return []
+        end=len(self.tokens)
+        for n in range(min(self.max_match,end),self.min_match-1,-1):
+            previous,current=self.ends.get(tuple(self.tokens[-n:]),(None,None))
+            if current==end and previous is not None:
+                return self.tokens[previous:min(previous+limit,end)]
+        return []
+
+
 def lookup_proposals(prefix,limit,min_match=2,max_match=8):
     """Longest recent matching suffix, followed by known tokens only.
 
     No overlapping self-copy or speculation beyond the recorded prefix.
     A miss returns an empty list and the caller may use the native MTP head.
     """
-    if limit<=0:
-        return []
-    for n in range(min(max_match,len(prefix)-1),min_match-1,-1):
-        suffix=prefix[-n:]
-        for start in range(len(prefix)-n-1,-1,-1):
-            if prefix[start:start+n]==suffix:
-                return prefix[start+n:min(start+n+limit,len(prefix))]
-    return []
+    return HistoryLookup(prefix,min_match,max_match).propose(limit)
 
 
 def verified_prefix(proposals,predictions,stop_ids):
@@ -124,6 +146,7 @@ def run_block_decode(runtime,draft,cache,draft_cache,history,max_length,device,
     from .memory import prefill_row_cache_mode
     width=int(mode.removeprefix("lookup") if mode.startswith("lookup") else mode.removeprefix("block"))
     lookup_only=mode.startswith("lookup")
+    lookup=HistoryLookup(history) if lookup_only else None
     generated=[]
     stats=Counter()
     widths=Counter()
@@ -158,8 +181,9 @@ def run_block_decode(runtime,draft,cache,draft_cache,history,max_length,device,
                 report(generated)
                 break
             limit=min(width-1,max_length-len(generated))
-            known=history+generated
-            proposals=lookup_proposals(known,limit) if lookup_only else []
+            if lookup is not None:
+                lookup.extend([pending])
+            proposals=lookup.propose(limit) if lookup is not None else []
             stats["cycles"]+=1
             # The draft first processes (true preceding residual, pending).
             # Recursive speculative residuals are used only after this row.
@@ -169,13 +193,13 @@ def run_block_decode(runtime,draft,cache,draft_cache,history,max_length,device,
             else:
                 draft_cache.activate_past_recording(recurrent_states_to_keep=0)
                 x,last_draft=timed("draft",lambda: draft(last,embeddings([pending]),draft_cache,readout="recursive"))
-                proposal=int(timed("draft_head",lambda: runtime.lm_head(x)[0,-1].argmax().item()))
+                proposal=int(timed("draft_head",lambda: runtime.lm_head(x[:,-1,:])[0].argmax().item()))
                 proposals=[proposal]
                 if not lookup_only:
                     while len(proposals)<limit and proposals[-1] not in stop_ids:
                         value=proposals[-1]
                         x,last_draft=timed("draft",lambda: draft(last_draft,embeddings([value]),draft_cache,readout="recursive"))
-                        proposals.append(int(timed("draft_head",lambda: runtime.lm_head(x)[0,-1].argmax().item())))
+                        proposals.append(int(timed("draft_head",lambda: runtime.lm_head(x[:,-1,:])[0].argmax().item())))
                 # The first input was real. Every subsequent draft residual
                 # must be repaired, even if the predicted token was accepted.
                 timed("draft_rollback",finish_recording,draft_cache,len(proposals)-1)
@@ -200,6 +224,8 @@ def run_block_decode(runtime,draft,cache,draft_cache,history,max_length,device,
                 # the recursively generated approximations.
                 timed("draft_repair",lambda: draft(wide[:,:len(accepted)],embeddings(accepted),draft_cache))
                 generated.extend(accepted)
+                if lookup is not None:
+                    lookup.extend(accepted)
             last=wide[:,len(accepted):len(accepted)+1].clone()
             report(generated)
             pending=next_pending
