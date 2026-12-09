@@ -186,6 +186,7 @@ class Segment:
 class DecodeCompiler:
     def __init__(self, runtime, device, dynamic, pair_mode=False):
         self.pair_mode=pair_mode
+        self.warmup_steps=2
         self.runtime = runtime
         self.device = device
         self.mode = runtime.decode_engine
@@ -760,7 +761,7 @@ class DecodeCompiler:
         # First two ordinary decode steps warm optional kernels and their
         # numerical guards. Prefill, sampling and CPU embedding work remain
         # outside the compiled scopes.
-        if not self.enabled or number<=2:
+        if not self.enabled or number<=self.warmup_steps:
             yield
             return
         if not self.admission_logged:

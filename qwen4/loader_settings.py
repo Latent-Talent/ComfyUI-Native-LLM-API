@@ -20,7 +20,8 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
     if mtp_override not in ("node", "off", "auto", "2", "2_fla", "2_gemm", "2_fla_gemm",
                             "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full","2_graph_fused",
                               "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined",
-                              "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next"):
+                              "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next",
+                              "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next"):
         raise ValueError("Invalid MTP override")
     if type(prefill_chunk_size) is not int or not 1 <= prefill_chunk_size <= 1024:
         raise ValueError("Prefill chunk size must be 1–1024")

@@ -842,7 +842,8 @@ class Qwen4TextEncoder(nn.Module):
             elif mode not in ("auto", "2", "2_fla", "2_gemm", "2_fla_gemm",
                               "2_graph_recurrent","2_graph_static","2_graph_indexed","2_graph_full","2_graph_fused",
                               "2_graph_prefill","2_graph_pair_kernel","2_graph_direct","2_graph_combined",
-                              "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next"):
+                              "2_graph_fused_direct","2_graph_reuse","2_graph_dense","2_graph_head","2_graph_next",
+                              "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
                 from .mtp import run_mtp
@@ -866,7 +867,13 @@ class Qwen4TextEncoder(nn.Module):
                         load_managed([patcher], scratch)
                     if draft is not None:
                         LOG.info("Qwen4 MTP: enabled (one draft token per target verification)")
+                        plain_greedy=(not do_sample and
+                                      (repetition_penalty<=0 or repetition_penalty==1) and presence_penalty==0)
+                        fast_mtp_sampling=mode in ("2_graph_hotpath","2_graph_hotpath_next") and self.decode_fast_sampling and plain_greedy
+                        LOG.info("Qwen4 MTP greedy fast sampling: %s",fast_mtp_sampling)
                         def sample(scores, seen):
+                            if fast_mtp_sampling:
+                                return int(scores.argmax().item())
                             return sample_token(scores, seen, gen, do_sample, temperature, top_k,
                                                 top_p, min_p, repetition_penalty, presence_penalty)
                         generated = run_mtp(self, draft, history, max_length, device, sample,

@@ -201,7 +201,7 @@ class MTPPhaseTiming:
             LOG.info("Qwen4 MTP phase %s: calls=%d gpu_ms=%.3f host_ms=%.3f",name,n,gpu,host)
 
 
-NEXT_VARIANTS=("fused_direct","reuse","dense","head","next")
+NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next")
 
 
 def pair_dispatch_snapshot(model):
@@ -294,8 +294,13 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         draft_compiled=False
         optimized_prefill=graph_variant in ("prefill","pair_kernel","direct","combined",*NEXT_VARIANTS)
         direct_pair=graph_variant in ("direct","combined",*NEXT_VARIANTS)
-        reuse_gate=graph_variant in ("reuse","next")
-        dense_pair=graph_variant in ("dense","next")
+        reuse_gate=graph_variant in ("reuse","next","guarded_next","hotpath_next")
+        dense_pair=graph_variant in ("dense","next","guarded_next","hotpath_next")
+        guarded=graph_variant in ("guarded","guarded_next","hotpath","hotpath_next")
+        hotpath=graph_variant in ("hotpath","hotpath_next")
+        reuse_embedding=hotpath and isinstance(model.embed_tokens,CPUEmbedding)
+        pending_embedding=pair_embedding=None
+        embedding_reuses=0
         dispatch_before=pair_dispatch_snapshot(model)
         prefill_embedding=None
         prefill_wait_ms=prefill_reads=prefill_hits=0
@@ -304,9 +309,11 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
         steady_ended=None
         timing=MTPPhaseTiming(device)
         pair_head=BatchedPairHead(runtime.lm_head,timing,
-                                 greedy_plain and graph_variant in ("head","next"))
+                                 greedy_plain and graph_variant in ("head","next","guarded_next","hotpath_next"))
         LOG.info("Qwen4 MTP next policies: reuse_gate=%s dense_pair=%s batched_head=%s",
                  reuse_gate,dense_pair,pair_head.enabled)
+        LOG.info("Qwen4 MTP capture/embedding policy: guarded=%s reuse_embedding=%s",
+                 guarded,reuse_embedding)
         proposed_count = accepted_count = 0
         def clock():
             if device.type == "cuda":
@@ -325,12 +332,19 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     torch.tensor([values],dtype=torch.long,device="cpu"),device,embedding.dtype)
             return embedding(ids(values))
         def target_impl(values,prepared=None):
-            nonlocal prefill_embedding,prefill_wait_ms,prefill_reads,prefill_hits
+            nonlocal prefill_embedding,prefill_wait_ms,prefill_reads,prefill_hits,pair_embedding,embedding_reuses
             token_ids=ids(values)
             context_len=runtime.host_ple.context_len if runtime.host_ple is not None else 0
             previous=target_prefix[-context_len:] if context_len else []
             with runtime.prepare_ple(values,previous,cache,device,prepared=prepared) as stats:
-                selected=embeddings(values) if isinstance(model.embed_tokens,CPUEmbedding) else None
+                if reuse_embedding and timing.active and len(values)==2 and pending_embedding is not None:
+                    # The first target token is the exact draft proposal input.
+                    # Retain only this request's pair, outside captured segments.
+                    selected=torch.cat((pending_embedding,embeddings(values[1:])),dim=1)
+                    pair_embedding=selected[:,1:2].contiguous()
+                    embedding_reuses+=1
+                else:
+                    selected=embeddings(values) if isinstance(model.embed_tokens,CPUEmbedding) else None
                 if optimized_prefill and not timing.active:
                     prefill_embedding=selected
                 if not timing.active:
@@ -364,15 +378,18 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                     mtp_pair_fused(graph_variant in ("fused","combined",*NEXT_VARIANTS) and paired), \
                     mtp_pair_reuse(reuse_gate and paired), pair_dense_mode(dense_pair and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
-        def advance(wide, values, readout=False):
+        def advance(wide, values, readout=False, prepared_embeddings=None):
             nonlocal draft_steps
+            def draft_forward():
+                selected=embeddings(values) if prepared_embeddings is None else prepared_embeddings
+                return draft(wide,selected,draft_cache,readout=readout)
             if draft_compiled and len(values)==1:
                 draft_steps+=1
                 with compiler.step(draft_steps):
                     return timing.call("draft_proposal" if readout else "draft_advance",
-                                       lambda: draft(wide,embeddings(values),draft_cache,readout=readout))
+                                       draft_forward)
             return timing.call("draft_proposal" if readout else "draft_advance",
-                               lambda: draft(wide,embeddings(values),draft_cache,readout=readout))
+                               draft_forward)
         def head(hidden):
             return timing.call("output_head",runtime.lm_head,hidden)[0]
         def crop(n):
@@ -460,6 +477,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                 from .static_qsa import promote_qsa_cache
                 from .indexed_decode import install_static_attention,restore_static_attention
                 candidate=DecodeCompiler(runtime,device,dynamic,pair_mode=True)
+                if guarded:
+                    candidate.warmup_steps=8
                 if candidate.enabled and runtime.decode_deltanet=="fla":
                     # Resolve the FLA dependency before changing any cache.
                     try:
@@ -525,7 +544,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                                      len(generated), len(generated) / max(perf_counter()-decode_started,1e-9))
                         pending = next_token
                         continue
-                    draft_hidden = advance(last, [pending], readout=True)
+                    pending_embedding=embeddings([pending]) if reuse_embedding else None
+                    pair_embedding=None
+                    draft_hidden = advance(last,[pending],readout=True,prepared_embeddings=pending_embedding)
                     proposal = int(head(draft_hidden[:, -1, :]).argmax().item())
                     predictions=None
                     def verify_first(result,i):
@@ -549,7 +570,9 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                         report(generated)
                         if len(generated) >= max_length:
                             break
-                        advance(wide[:, :1], [actual])
+                        advance(wide[:,:1],[actual],prepared_embeddings=pair_embedding)
+                        if pair_embedding is not None:
+                            embedding_reuses+=1
                         last = wide[:, 1:2].clone()
                         pending = (int(predictions[1]) if predictions is not None else
                                    sample(head(out.last_hidden_state[:,1,:]),history+generated))
@@ -586,6 +609,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
                      len(generated)-steady_count,steady_seconds,
                      (len(generated)-steady_count)/max(steady_seconds,1e-9),steady_count)
         timing.report()
+        LOG.info("Qwen4 MTP embedding reuse: %d lookups avoided",embedding_reuses)
         LOG.info("Qwen4 MTP request dispatch: %s",
                  pair_dispatch_delta(dispatch_before,pair_dispatch_snapshot(model)))
         LOG.info("Qwen4 MTP batched head: enabled=%s checks=%d calls=%d rejected=%s",
