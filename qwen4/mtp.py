@@ -292,7 +292,7 @@ class MTPPhaseTiming:
             LOG.info("Qwen4 MTP phase %s: calls=%d gpu_ms=%.3f host_ms=%.3f",name,n,gpu,host)
 
 
-PLE_DRAFT_VARIANTS=("ple_deferred","ple_deferred_hot")
+PLE_DRAFT_VARIANTS=("ple_deferred","ple_deferred_hot","ple_deferred_bundle")
 NEXT_VARIANTS=("fused_direct","reuse","dense","head","next","guarded","guarded_next","hotpath","hotpath_next","draft_full","draft_deferred","reuse_down","tensorcore","rollback","ple_stage","cycle_combined",*PLE_DRAFT_VARIANTS)
 
 
@@ -302,7 +302,7 @@ def pair_dispatch_snapshot(model):
     A dispatch during graph recording does not imply a launch on each replay.
     The compiler separately reports graph replay counts.
     """
-    names=("reuse_gate","pair_gate","pair_down","pair_dense","reuse_down","tensorcore")
+    names=("reuse_gate","pair_gate","pair_down","pair_dense","reuse_down","tensorcore","pair_bundle")
     return {name:{id(m):getattr(m,"_qwen4_"+name+"_dispatches",0)
                   for m in model.modules()} for name in names}
 
@@ -372,7 +372,7 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
     from .prefill_quant import shared_quant_context
     from .grouped_experts import mtp_pair_gemm,mtp_pair_fused,mtp_pair_reuse,pair_expert_mode
     from .host_ple import pair_ple_mode
-    from .decode_quant import pair_dense_mode
+    from .decode_quant import pair_dense_mode,pair_bundle_mode
     LOG.info("Qwen4 MTP pair options: fla=%s gemm=%s",pair_fla,pair_gemm)
     capacity = len(history) + max_length
     with runtime.cache_context(runtime.config, capacity, device, runtime.transformer.layers) as cache, \
@@ -483,7 +483,8 @@ def run_mtp(runtime, draft, history, max_length, device, sample, report, interru
             with mtp_pair_gemm(pair_gemm and paired), \
                     mtp_pair_fused(graph_variant in ("fused","combined",*NEXT_VARIANTS) and paired), \
                     mtp_pair_reuse(reuse_gate and paired), pair_dense_mode(dense_pair and paired), \
-                    pair_expert_mode(expert_mode if paired else "baseline"), pair_ple_mode(fast_pair_ple and paired), scope:
+                    pair_expert_mode(expert_mode if paired else "baseline"), pair_ple_mode(fast_pair_ple and paired), \
+                    pair_bundle_mode(graph_variant=="ple_deferred_bundle" and paired), scope:
                 return timing.call("target_pair" if len(values)==2 else "target_single",target_impl,values)
         def advance(wide, values, readout=False, prepared_embeddings=None):
             nonlocal draft_steps

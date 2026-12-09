@@ -10,7 +10,7 @@ from contextlib import contextmanager
 import logging
 import os
 import threading
-from time import perf_counter
+from .performance_clock import performance_seconds as perf_counter
 
 from .host_memory import GIB, available_bytes, embedding_tables, request_native_host_ram
 
@@ -171,11 +171,11 @@ class NativeEmbeddingStore:
         finally:
             self.lock.release()
 
-    def prepare(self,reserve,interrupt,strict=False):
+    def prepare(self,reserve,interrupt,strict=False,lazy=False):
         # No lookup thread may start while admission populates blocks.
         reserve_now=reserve if callable(reserve) else lambda:reserve
         with self.use(),self.lock:
-            budget=admission_budget(self.capacity,self.committed,self.evicted,strict)
+            budget=self.committed if lazy and not strict else admission_budget(self.capacity,self.committed,self.evicted,strict)
             missing=max(0,budget-self.committed)
             if budget<self.capacity:
                 LOG.info("Qwen4 native PLE demand-driven admission: resident %.2f/%.2f GiB; remaining rows use mapped backing",

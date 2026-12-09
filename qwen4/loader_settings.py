@@ -24,7 +24,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
                               "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next",
                               "2_graph_draft_full","2_graph_draft_deferred",
                               "2_graph_reuse_down","2_graph_tensorcore","2_graph_rollback","2_graph_ple_stage","2_graph_cycle_combined",
-                              "2_graph_ple_deferred","2_graph_ple_deferred_hot",
+                              "2_graph_ple_deferred","2_graph_ple_deferred_hot","2_graph_ple_deferred_bundle",
                               "block4","block8","block16","block32","lookup16","lookup32"):
         raise ValueError("Invalid MTP override")
     if type(prefill_chunk_size) is not int or not 1 <= prefill_chunk_size <= 1024:
@@ -41,7 +41,7 @@ def validate_settings(vram_mode, cache_mode, expert_page_size, mtp_override, pre
         raise ValueError("Layer prefetch and HyperConnection fusion must be boolean")
     if type(ple_batch_lookup) is not bool or type(profile_prefill) is not bool:
         raise ValueError("PLE batch lookup and prefill profiling must be boolean")
-    if host_embedding_mode not in ("auto", "mapped", "ram"):
+    if host_embedding_mode not in ("auto", "mapped", "ram", "lazy"):
         raise ValueError("Invalid host embedding backing mode")
     if decode_engine not in ("eager", "allocations", "graph"):
         raise ValueError("Invalid Qwen4 decode engine")

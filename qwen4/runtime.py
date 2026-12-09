@@ -847,7 +847,7 @@ class Qwen4TextEncoder(nn.Module):
                               "2_graph_guarded","2_graph_guarded_next","2_graph_hotpath","2_graph_hotpath_next",
                               "2_graph_draft_full","2_graph_draft_deferred",
                               "2_graph_reuse_down","2_graph_tensorcore","2_graph_rollback","2_graph_ple_stage","2_graph_cycle_combined",
-                              "2_graph_ple_deferred","2_graph_ple_deferred_hot",
+                              "2_graph_ple_deferred","2_graph_ple_deferred_hot","2_graph_ple_deferred_bundle",
                               "block4","block8","block16","block32","lookup16","lookup32"):
                 LOG.info("Qwen4 MTP: unsupported mode %s; ordinary decoding",mode)
             else:
@@ -1230,7 +1230,7 @@ def build_clip(path, arguments, force_full=False):
             if mode=="dynamic" and host_requested!="mapped":
                 LOG.info("Qwen4 native PLE storage unavailable; using compatible legacy backing")
             host_mode = configure_host_embeddings(
-                model, host_requested, reserve,
+                model, "mapped" if host_requested=="lazy" else host_requested, reserve,
                 interrupt=mm.throw_exception_if_processing_interrupted, identity=identity,
                 reclaim=request_native_host_ram)
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
@@ -1298,7 +1298,8 @@ def build_clip(path, arguments, force_full=False):
                         return max(6<<30,runtime.host_embedding_reserve-max(0,already))
                     runtime.host_embedding_mode=store.prepare(
                         reserve,mm.throw_exception_if_processing_interrupted,
-                        strict=runtime.host_embedding_requested=="ram")
+                        strict=runtime.host_embedding_requested=="ram",
+                        lazy=runtime.host_embedding_requested=="lazy")
                 elif (runtime.host_embedding_mode == "mapped"
                         and runtime.host_embedding_requested == "auto"):
                     runtime.host_embedding_mode = configure_host_embeddings(

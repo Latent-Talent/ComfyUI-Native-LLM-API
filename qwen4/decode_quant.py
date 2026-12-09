@@ -9,7 +9,7 @@ activation references. Ordinary forwards remain the exact-parity fallback.
 import logging
 import os
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import contextmanager,ExitStack
 import torch
 from .prefill_quant import supported_linear, canonical_weight
 from .kernel_errors import fatal_cuda_error
@@ -24,6 +24,17 @@ except ImportError:
 _DENSE_TIMINGS={}
 _QUANT_TIMINGS={}
 _PAIR_DENSE=ContextVar("qwen4_pair_dense",default=False)
+_PAIR_BUNDLE=ContextVar("qwen4_pair_bundle",default=False)
+
+
+@contextmanager
+def pair_bundle_mode(enabled):
+    token=_PAIR_BUNDLE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _PAIR_BUNDLE.reset(token)
+
 
 
 @contextmanager
@@ -83,6 +94,75 @@ if triton is not None:
             tl.store(Y+t*N+rows,total*xs*ws,rows<N)
 
 
+    @triton.jit
+    def _dense_pair_bundle_tile(X,W,XS,WS,Y,tile,K4:tl.constexpr,N:tl.constexpr,
+                         BN:tl.constexpr,BK:tl.constexpr):
+        rows=tile*BN+tl.arange(0,BN)
+        cols=tl.arange(0,BK)
+        a0=tl.full((BN,BK),0,tl.int32)
+        a1=tl.full((BN,BK),0,tl.int32)
+        for step in range(tl.cdiv(K4,BK)):
+            c=step*BK+cols
+            w=tl.load(W+rows[:,None]*K4+c[None,:],(rows[:,None]<N)&(c[None,:]<K4),0)
+            x0=tl.load(X+c,c<K4,0)
+            x1=tl.load(X+K4+c,c<K4,0)
+            a0=tl.inline_asm_elementwise("dp4a.s32.s32 $0, $1, $2, $3;",
+                constraints="=r,r,r,r",args=[w,x0[None,:],a0],dtype=tl.int32,is_pure=True,pack=1)
+            a1=tl.inline_asm_elementwise("dp4a.s32.s32 $0, $1, $2, $3;",
+                constraints="=r,r,r,r",args=[w,x1[None,:],a1],dtype=tl.int32,is_pure=True,pack=1)
+        ws=tl.load(WS+rows,rows<N,0.).to(tl.float32)
+        for t in tl.static_range(2):
+            total=tl.sum(a0 if t==0 else a1,1).to(tl.float32)
+            xs=tl.load(XS+t).to(tl.float32)
+            tl.store(Y+t*N+rows,total*xs*ws,rows<N)
+
+
+    @triton.jit
+    def _dense_pair_bundle(X,XS,W0,S0,Y0,W1,S1,Y1,W2,S2,Y2,
+                          K4:tl.constexpr,N0:tl.constexpr,N1:tl.constexpr,N2:tl.constexpr,
+                          BN:tl.constexpr,BK:tl.constexpr):
+        i=tl.program_id(0)
+        a=tl.cdiv(N0,BN)
+        b=tl.cdiv(N1,BN)
+        if i<a:
+            _dense_pair_bundle_tile(X,W0,XS,S0,Y0,i,K4,N0,BN,BK)
+        elif i<a+b:
+            _dense_pair_bundle_tile(X,W1,XS,S1,Y1,i-a,K4,N1,BN,BK)
+        else:
+            if N2>0:
+                _dense_pair_bundle_tile(X,W2,XS,S2,Y2,i-a-b,K4,N2,BN,BK)
+
+
+def dense_pair_bundle(q,xscale,weights,dtype,tile=(8,64)):
+    """One launch for sibling projections, no copied or concatenated weights."""
+    if (triton is None or q.ndim!=2 or q.shape[0]!=2 or q.dtype!=torch.int8
+            or not q.is_contiguous() or q.shape[1]%4 or len(weights) not in (2,3)
+            or xscale.numel()!=2 or not xscale.is_contiguous()):
+        raise ValueError("Unsupported pair bundle geometry")
+    bn,bk=tile
+    args=[]
+    outputs=[]
+    sizes=[]
+    for w,scale in weights:
+        if (w.ndim!=2 or w.shape[1]!=q.shape[1] or w.dtype!=torch.int8
+                or not w.is_contiguous() or scale.numel()!=w.shape[0]
+                or not scale.is_contiguous() or w.device!=q.device or scale.device!=q.device):
+            raise ValueError("Unsupported pair bundle weight")
+        n=w.shape[0]
+        y=torch.empty((2,n),device=q.device,dtype=dtype)
+        args.extend((w.view(torch.int32),scale,y))
+        outputs.append(y)
+        sizes.append(n)
+    if len(weights)==2:
+        args.extend(args[:3])
+        sizes.append(0)
+    _dense_pair_bundle[(sum(triton.cdiv(n,bn) for n in sizes),)](
+        q.view(torch.int32),xscale,*args,K4=q.shape[1]//4,
+        N0=sizes[0],N1=sizes[1],N2=sizes[2],BN=bn,BK=bk,
+        num_warps=4,enable_fp_fusion=False)
+    return tuple(outputs)
+
+
 def dense_pair_dp4a(q,w,xscale,scale,dtype,tile=(8,64)):
     if (triton is None or q.ndim!=2 or q.shape[0]!=2 or w.ndim!=2
             or q.shape[1]!=w.shape[1] or w.shape[1]%4
@@ -112,56 +192,84 @@ def shared_pair_projections(owner,name,x,modules):
             or x.ndim!=3 or x.shape[:2]!=(1,2)
             or x.dtype not in (torch.float16,torch.bfloat16) or x.shape[-1]%256):
         return reference()
-    key=(name,str(x.device),str(x.dtype),tuple(x.shape))
+    bundle=_PAIR_BUNDLE.get()
+    def fallback():
+        if bundle:
+            with pair_bundle_mode(False):
+                return shared_pair_projections(owner,name,x,modules)
+        return reference()
+    key=(name,str(x.device),str(x.dtype),tuple(x.shape),bundle)
     checks=getattr(owner,"_qwen4_pair_dense_checks",None)
     if checks is None:
         checks=owner._qwen4_pair_dense_checks={}
     count=checks.get(key,0)
     capturing=torch.cuda.is_current_stream_capturing()
     if count<0 or (capturing and count<2):
-        return reference()
+        return fallback()
     try:
         import comfy.ops as ops
         import comfy_kitchen.backends.cuda as b
         from .grouped_experts import quantize_decode_activation
         eligible=tuple(eligible_linear(m) and m.in_features==x.shape[-1] for m in modules)
-        if sum(eligible)<2:
+        if sum(eligible)<2 or (bundle and sum(eligible)>3):
             checks[key]=-1
-            return reference()
+            return fallback()
         q,xscale=quantize_decode_activation(x.reshape(2,-1).contiguous())
         actual=[]
-        for mod,enabled in zip(modules,eligible):
-            if not enabled:
-                actual.append(mod(x))
-                continue
-            ops.run_every_op()
-            with ops.CastBiasWeightContext(mod,input=None,dtype=mod.weight.dtype,
-                    device=x.device,bias_dtype=x.dtype,offloadable=True,
-                    compute_dtype=x.dtype,want_requant=True) as (weight,bias):
-                canonical=canonical_weight(weight,mod.in_features,mod.out_features)
-                if canonical is None or bias is not None:
-                    raise ValueError("Native resident pair INT8 layout changed")
-                w,scale=canonical
-                scale=b._int8_weight_scale_arg(scale,x.device).reshape(-1)
-                y=dense_pair_dp4a(q,w,xscale,scale,x.dtype)
-                actual.append(y.reshape(*x.shape[:-1],mod.out_features))
+        if bundle:
+            # All native leases remain live through the combined enqueue.
+            with ExitStack() as leases:
+                weights=[]
+                for mod,enabled in zip(modules,eligible):
+                    if not enabled:
+                        continue
+                    ops.run_every_op()
+                    weight,bias=leases.enter_context(ops.CastBiasWeightContext(mod,input=None,
+                        dtype=mod.weight.dtype,device=x.device,bias_dtype=x.dtype,offloadable=True,
+                        compute_dtype=x.dtype,want_requant=True))
+                    canonical=canonical_weight(weight,mod.in_features,mod.out_features)
+                    if canonical is None or bias is not None:
+                        raise ValueError("Native bundled pair INT8 layout changed")
+                    w,scale=canonical
+                    weights.append((w,b._int8_weight_scale_arg(scale,x.device).reshape(-1)))
+                outputs=iter(dense_pair_bundle(q,xscale,weights,x.dtype))
+                for mod,enabled in zip(modules,eligible):
+                    actual.append(next(outputs).reshape(*x.shape[:-1],mod.out_features) if enabled else mod(x))
+        else:
+            for mod,enabled in zip(modules,eligible):
+                if not enabled:
+                    actual.append(mod(x))
+                    continue
+                ops.run_every_op()
+                with ops.CastBiasWeightContext(mod,input=None,dtype=mod.weight.dtype,
+                        device=x.device,bias_dtype=x.dtype,offloadable=True,
+                        compute_dtype=x.dtype,want_requant=True) as (weight,bias):
+                    canonical=canonical_weight(weight,mod.in_features,mod.out_features)
+                    if canonical is None or bias is not None:
+                        raise ValueError("Native resident pair INT8 layout changed")
+                    w,scale=canonical
+                    scale=b._int8_weight_scale_arg(scale,x.device).reshape(-1)
+                    y=dense_pair_dp4a(q,w,xscale,scale,x.dtype)
+                    actual.append(y.reshape(*x.shape[:-1],mod.out_features))
         actual=tuple(actual)
         if count>=2:
             owner._qwen4_pair_dense_dispatches=getattr(owner,"_qwen4_pair_dense_dispatches",0)+1
+            if bundle:
+                owner._qwen4_pair_bundle_dispatches=getattr(owner,"_qwen4_pair_bundle_dispatches",0)+1
             return actual
         expected=reference()
         for a,e in zip(actual,expected):
             torch.testing.assert_close(a,e,rtol=0,atol=0)
         checks[key]=count+1
         if count+1==2:
-            LOG.info("Qwen4 shared pair dense verified: %s projections=%d",name,sum(eligible))
+            LOG.info("Qwen4 shared pair dense verified: %s projections=%d bundled=%s",name,sum(eligible),bundle)
         return expected
     except Exception as exc:
         if fatal_cuda_error(exc) or capturing:
             raise
         checks[key]=-1
-        LOG.info("Qwen4 shared pair dense rejected: %s: %s",name,str(exc).splitlines()[0])
-        return reference()
+        LOG.info("Qwen4 shared pair dense rejected: %s bundled=%s: %s",name,bundle,str(exc).splitlines()[0])
+        return fallback()
 
 
 def dense_dp4a(q,w,xscale,scale,dtype,tile):
