@@ -903,3 +903,16 @@ No new persistent VRAM or host allocations and no launch flags. The log
 bytes, spans and serial/parallel gather counts. These counters are not
 physical disk-read measurements; compare existing prefill PLE I/O logs
 and decode throughput on the same prompt, allocator and MTP mode.
+
+
+### PK calibrator feature interface
+
+Unpatched native Qwen4 CLIP exposes `pk_source_info()`,
+`pk_hidden_states(tokens,layers)` and `pk_hidden_state_session(tokens)`.
+The latter admits a maximum-length raw-token prompt once and yields a
+single-prompt extraction function returning CPU FP32 [B,taps,seq,hidden].
+Use raw tokenization (`skip_template=True`) for externally templated
+diffusion prompts. Tap 0 is the embedding, taps 1..depth-1 are collapsed
+HyperConnection stream means and tap depth is the final learned mixer;
+there is no extra RMS normalization. This interface does not apply H3
+LoRA/projection or change text generation.

@@ -1424,6 +1424,59 @@ def build_clip(path, arguments, force_full=False):
                 result._qwen4_h3_adapter = self._qwen4_h3_adapter
             return result
 
+        def pk_source_info(self):
+            """Public text-only feature protocol for PK calibrators."""
+            runtime=self.cond_stage_model
+            return {"contract":"qwen4_hc_mean_final_mixer_v1",
+                    "num_layers":len(runtime.transformer.layers),
+                    "hidden_size":runtime.config.hidden_size,
+                    "checkpoint_path":getattr(runtime,"_qwen4_checkpoint_path",None),
+                    "layer_norm":False}
+
+        @contextmanager
+        def pk_hidden_state_session(self, tokens):
+            """Keep native CLIP admitted over many single-prompt extractions.
+
+            Each call uses a fresh sequence cache. No H3 LoRA, projection,
+            LM head, vision or MTP participates. Caller supplies raw IDs.
+            """
+            if getattr(self,"_qwen4_h3_adapter",None) is not None:
+                raise ValueError("PK calibration requires the original unpatched Qwen4 CLIP")
+            runtime=self.cond_stage_model
+            from .loader_settings import scoped_execution_options
+            store=getattr(runtime.transformer,"_qwen4_native_store",None)
+            with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
+                    runtime,getattr(self,"_qwen4_execution_options",{}),dynamic=self.patcher.is_dynamic()):
+                runtime.reset_clip_options()
+                self._qwen4_max_length=0
+                try:
+                    self.load_model(tokens)
+                    device=self.patcher.load_device
+                    depth=len(runtime.transformer.layers)
+                    def extract(prompt_tokens,layers):
+                        if layers=="last":
+                            layers=[depth]
+                        elif isinstance(layers,int):
+                            layers=[layers]
+                        layers=[i if i>=0 else depth+1+i for i in layers]
+                        if not layers or len(set(layers))!=len(layers) or any(i<0 or i>depth for i in layers):
+                            raise ValueError("Invalid Qwen4 PK tap indices")
+                        if len(token_ids(prompt_tokens))>len(token_ids(tokens)):
+                            raise ValueError("PK prompt exceeds admitted session length")
+                        states=runtime.extract_conditioning_layers(prompt_tokens,layers,device,self.patcher)
+                        return torch.stack([states[i] for i in layers],dim=1)
+                    with mm.cuda_device_context(device):
+                        yield extract
+                finally:
+                    self.__dict__.pop("_qwen4_max_length",None)
+                    if self.patcher.is_dynamic() and hasattr(self.patcher,"set_in_use_by_current_prompt"):
+                        self.patcher.set_in_use_by_current_prompt(False)
+                    runtime.reset_clip_options()
+
+        def pk_hidden_states(self,tokens,layers="last"):
+            with self.pk_hidden_state_session(tokens) as extract:
+                return extract(tokens,layers)
+
         def with_h3_adapter(self, adapter):
             result = self.clone()
             result._qwen4_h3_adapter = adapter
