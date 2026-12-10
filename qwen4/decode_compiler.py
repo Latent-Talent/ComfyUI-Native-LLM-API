@@ -313,12 +313,25 @@ class DecodeCompiler:
                  self.mode,self.group_size,list(self.groups.values()))
         return self
 
+    def reclaim_graph_headroom(self,target,stage):
+        from .residency import reclaim_native_headroom
+        options=getattr(self.runtime,"options",{})
+        ref=options.get("qwen4_patcher")
+        patcher=ref() if ref is not None else None
+        return reclaim_native_headroom(self.mm,self.device,target,
+                                       [patcher] if patcher is not None else [],
+                                       stage=stage)[0]
+
     def prepare_qsa(self,cache,capacity,precision=None):
         if (not self.enabled or self.mode!="graph"
                 or not getattr(self.runtime,"decode_qsa_graph",False)
                 or self.runtime.qsa_attention!="sdpa"):
             return
-        if self.mm.get_free_memory(self.device)<(768<<20):
+        # Native static QSA reuses preallocated KV. Reclaim before promotion,
+        # while no graph has captured pointers to these cache tensors.
+        wanted=max(768<<20,(self.group_size-1)*(512<<20)+(256<<20))
+        available=self.reclaim_graph_headroom(wanted,"before_static_qsa")
+        if available<(768<<20):
             LOG.info("Qwen4 static QSA skipped: insufficient available VRAM")
             return
         from .static_qsa import promote_qsa_cache
@@ -796,7 +809,7 @@ class DecodeCompiler:
             self.admission_logged=True
             # Query once, outside capture, after prefill and ordinary warmup.
             # Native free memory includes reclaimable allocator cache.
-            available=self.mm.get_free_memory(self.device)
+            available=self.reclaim_graph_headroom(max(0,self.group_size-1)*(512<<20),"before_graph_capture")
             raw_free,total=torch.cuda.mem_get_info(self.device)
             limit=admitted_group_size(self.group_size,available)
             if limit!=self.group_size:
@@ -861,6 +874,14 @@ class DecodeCompiler:
                     except Exception as e:
                         error=error or e
                     finally:
+                        # Some native versions only register a subset of
+                        # proxies with the recorder. Explicitly destroy any
+                        # surviving request-owned graph before releasing it.
+                        try:
+                            if getattr(seg.proxy,"_comfy_graph",None) is not None:
+                                self._discard(seg)
+                        except Exception as e:
+                            error=error or e
                         self.native.GRAPH_WARMED_MODULES.discard(seg.proxy)
                 counts={}
                 for kind in ("recurrent","recurrent_group","qsa","mixed_group","mlp_tail","mtp_draft","mtp_draft_full","mtp_draft_double"):

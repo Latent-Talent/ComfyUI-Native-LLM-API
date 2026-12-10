@@ -5,6 +5,7 @@ inference service. ComfyUI owns the registered packed weights via ModelPatcher.
 CPU embedding tables are intentionally outside the registered parameter set.
 """
 import logging
+import sys
 import os
 from collections import Counter, defaultdict
 import math
@@ -984,6 +985,9 @@ class Qwen4TextEncoder(nn.Module):
             if not dynamic:
                 load_managed([patcher], scratch)
             LOG.info("Qwen4 vision encoding: %.3fs",clock()-started)
+            if dynamic:
+                self.vision_source.release_for_decode(patcher,scratch,
+                    mtp=mtp not in (False,None,"off") and self.mtp_source is not None)
             if (mtp not in (False,None,"off") and self.mtp_source is not None
                     and max_length>=2 and not (self.profile_decode or self.profile_prefill)):
                 from .media import MediaMTPPrefill
@@ -1410,6 +1414,7 @@ def build_clip(path, arguments, force_full=False):
             from .media import VisionSource
             runtime.vision_source = VisionSource(path, config_json, dtype)
 
+    from .residency import prompt_lease,release_request_scratch
     class Qwen4CLIP(comfy.sd.CLIP):
         def clone(self, disable_dynamic=False):
             base = super().clone(disable_dynamic=disable_dynamic)
@@ -1445,7 +1450,7 @@ def build_clip(path, arguments, force_full=False):
             runtime=self.cond_stage_model
             from .loader_settings import scoped_execution_options
             store=getattr(runtime.transformer,"_qwen4_native_store",None)
-            with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
+            with runtime.generation_lock, prompt_lease(self.patcher), (store.use() if store is not None else nullcontext()), scoped_execution_options(
                     runtime,getattr(self,"_qwen4_execution_options",{}),dynamic=self.patcher.is_dynamic()):
                 runtime.reset_clip_options()
                 self._qwen4_max_length=0
@@ -1469,8 +1474,6 @@ def build_clip(path, arguments, force_full=False):
                         yield extract
                 finally:
                     self.__dict__.pop("_qwen4_max_length",None)
-                    if self.patcher.is_dynamic() and hasattr(self.patcher,"set_in_use_by_current_prompt"):
-                        self.patcher.set_in_use_by_current_prompt(False)
                     runtime.reset_clip_options()
 
         def pk_hidden_states(self,tokens,layers="last"):
@@ -1498,7 +1501,7 @@ def build_clip(path, arguments, force_full=False):
             from .loader_settings import scoped_execution_options
             runtime = self.cond_stage_model
             store = getattr(runtime.transformer, "_qwen4_native_store", None)
-            with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
+            with runtime.generation_lock, prompt_lease(self.patcher), (store.use() if store is not None else nullcontext()), scoped_execution_options(
                     runtime, getattr(self, "_qwen4_execution_options", {}),
                     dynamic=self.patcher.is_dynamic()):
                 runtime.reset_clip_options()
@@ -1515,8 +1518,6 @@ def build_clip(path, arguments, force_full=False):
                     return (cond, pooled) if return_pooled else cond
                 finally:
                     self.__dict__.pop("_qwen4_max_length", None)
-                    if self.patcher.is_dynamic() and hasattr(self.patcher, "set_in_use_by_current_prompt"):
-                        self.patcher.set_in_use_by_current_prompt(False)
                     runtime.reset_clip_options()
 
         def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
@@ -1531,7 +1532,7 @@ def build_clip(path, arguments, force_full=False):
             # CLIP clones may share the same runtime/options; serialize generation.
             from .loader_settings import override_mtp, scoped_execution_options, stock_auto_mtp, stock_mtp_requested
             store=getattr(runtime.transformer,"_qwen4_native_store",None)
-            with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
+            with runtime.generation_lock, prompt_lease(self.patcher), (store.use() if store is not None else nullcontext()), scoped_execution_options(
                     runtime, getattr(self, "_qwen4_execution_options", {}),
                     dynamic=self.patcher.is_dynamic()):
                 args, kwargs = override_mtp(args, kwargs, runtime.mtp_override)
@@ -1566,9 +1567,17 @@ def build_clip(path, arguments, force_full=False):
                 finally:
                     self.__dict__.pop("_qwen4_max_length", None)
                     self.__dict__.pop("_qwen4_speculative", None)
-                    if self.patcher.is_dynamic() and hasattr(self.patcher, "set_in_use_by_current_prompt"):
-                        self.patcher.set_in_use_by_current_prompt(False)
                     runtime.reset_clip_options()
+                    # The runtime's cache and native compiler scopes have
+                    # exited before this point. Do not evict text weights.
+                    # Do not mask a generation failure with cleanup errors.
+                    if sys.exc_info()[0] is None:
+                        release_request_scratch(self.patcher.load_device,mm)
+                    else:
+                        try:
+                            release_request_scratch(self.patcher.load_device,mm)
+                        except Exception:
+                            LOG.exception("Qwen4 request cleanup after failed generation")
 
         def load_model(self, tokens=None):
             tokens = {} if tokens is None else tokens

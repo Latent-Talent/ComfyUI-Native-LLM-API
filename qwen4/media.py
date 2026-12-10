@@ -264,7 +264,7 @@ class VisionSource:
 
     @contextmanager
     def _managed_vision(self, text_patcher, scratch):
-        from .residency import managed_auxiliary,prepare_auxiliary,release_auxiliary,load_managed
+        from .residency import managed_auxiliary,prepare_auxiliary,release_auxiliary,load_managed,prompt_lease
         if not text_patcher.is_dynamic():
             # Full residency may not fit both models. Preserve sequential mode.
             with managed_auxiliary(self._build(text_patcher),text_patcher,scratch,joint=False) as active:
@@ -285,15 +285,34 @@ class VisionSource:
         try:
             # Both models stay under native memory management; no permanent
             # VRAM reservation or raw CUDA tensor caching.
-            load_managed([text_patcher,vision],scratch)
-            LOG.info("Qwen4 joint vision admission: text resident %.2f -> %.2f GiB; vision %.2f GiB",
-                     before/(1<<30),text_patcher.loaded_size()/(1<<30),vision.loaded_size()/(1<<30))
-            yield vision.model
+            with prompt_lease(vision):
+                load_managed([text_patcher,vision],scratch)
+                LOG.info("Qwen4 joint vision admission: text resident %.2f -> %.2f GiB; vision %.2f GiB",
+                         before/(1<<30),text_patcher.loaded_size()/(1<<30),vision.loaded_size()/(1<<30))
+                yield vision.model
         finally:
-            if hasattr(vision,"set_in_use_by_current_prompt"):
-                vision.set_in_use_by_current_prompt(False)
             LOG.info("Qwen4 vision finished: text resident %.2f GiB; vision %.2f GiB",
                      text_patcher.loaded_size()/(1<<30),vision.loaded_size()/(1<<30))
+
+    def release_for_decode(self,text_patcher,scratch,mtp=False):
+        """The vision result is already on CPU; shed its VRAM when needed."""
+        import comfy.model_management as mm
+        from .residency import release_auxiliary,GIB
+        vision=self._vision_patcher
+        if vision is None or not text_patcher.is_dynamic() or vision.loaded_size()<=0:
+            return
+        device=text_patcher.load_device
+        if torch.device(device).type!="cuda":
+            return
+        remaining=max(0,text_patcher.model_size()-text_patcher.loaded_size())
+        reserve=max(0,int(scratch))+int(mm.extra_reserved_memory())+(512*(1<<20) if mtp else 0)
+        target=min(int(mm.get_total_memory(device)),remaining+reserve)
+        before=int(mm.get_free_memory(device))
+        if before<target:
+            resident=vision.loaded_size()
+            release_auxiliary(vision)
+            LOG.info("Qwen4 VRAM lifecycle: stage=vision_to_decode vision_resident=%.2f -> %.2f GiB available=%.2f -> %.2f GiB",
+                     resident/GIB,vision.loaded_size()/GIB,before/GIB,mm.get_free_memory(device)/GIB)
 
     @torch.no_grad()
     def encode(self, model, ids, payload, device, text_patcher, scratch):

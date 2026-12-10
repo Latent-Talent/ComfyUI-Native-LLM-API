@@ -5,6 +5,7 @@ are read directly (including convolution kernels) remain device-resident.
 CPU embedding tables and mutable Transformers cache state are deliberately
 not disguised as pageable immutable weights.
 """
+import gc
 import json
 import logging
 import os
@@ -266,6 +267,123 @@ def assert_execution_ready(model, device, dynamic):
                            + ", ".join(bad[:8]) + "; use QWEN4_VRAM_MODE=full or update ComfyUI")
 
 
+def prompt_pin_state(patcher):
+    """Both native ComfyUI prompt-ownership APIs; unknown is protected."""
+    state=getattr(patcher.model,"dynamic_pins",{}).get(patcher.load_device)
+    if not isinstance(state,dict):
+        return None
+    if "prompt_refs" in state:
+        return bool(state["prompt_refs"])
+    if "current_prompt" in state:
+        return bool(state["current_prompt"])
+    return None
+
+
+@contextmanager
+def prompt_lease(patcher):
+    """Balance our own prompt reference without clearing ComfyUI's lease."""
+    if not patcher.is_dynamic():
+        yield
+        return
+    acquire=getattr(patcher,"acquire_prompt_ref",None)
+    release=getattr(patcher,"release_prompt_ref",None)
+    legacy=getattr(patcher,"set_in_use_by_current_prompt",None)
+    if callable(acquire) and callable(release):
+        acquire()
+        try:
+            yield
+        finally:
+            release()
+    elif callable(legacy):
+        before=prompt_pin_state(patcher)
+        legacy(True)
+        try:
+            yield
+        finally:
+            legacy(bool(before))
+    else:
+        yield
+
+
+def reclaim_native_headroom(mm,device,target,protected=(),*,stage="admission",before=None):
+    """Bounded reclamation using ComfyUI's own eviction and allocator APIs.
+
+    Do not disturb current-prompt models, requested clones/dependencies, or
+    unknown ownership. Try allocator cleanup even when no model is eligible.
+    Never assume reported bytes were actually released.
+    """
+    if before is None:
+        before=int(mm.get_free_memory(device))
+    if before>=target or getattr(mm,"DISABLE_SMART_MEMORY",False):
+        return before,0
+    if not callable(getattr(mm,"free_memory",None)):
+        return before,0
+    # A previous graph/cache may have left unreachable Python cycles or a
+    # large unused async allocator pool. This runs only under memory pressure
+    # outside graph capture, not per token.
+    cleanup=getattr(mm,"soft_empty_cache",None)
+    if callable(cleanup):
+        gc.collect()
+        cleanup()
+        available=int(mm.get_free_memory(device))
+    else:
+        available=before
+    keep=[]
+    candidates=[]
+    inventory=[]
+    for entry in list(getattr(mm,"current_loaded_models",())):
+        p=entry.model
+        if p is None or p.load_device!=device:
+            keep.append(entry)
+            continue
+        requested=any(p is want or p.model is want.model or p.is_clone(want) for want in protected)
+        current=prompt_pin_state(p) if p.is_dynamic() else None
+        # Legacy ordinary patchers have no prompt-ref API. Only reclaim
+        # those already marked unused by the native manager.
+        unused=(current is False) if p.is_dynamic() else getattr(entry,"currently_used",None) is False
+        loaded=int(p.loaded_size())
+        eligible=not requested and unused and loaded>0
+        inventory.append((type(p.model).__name__,round(loaded/GIB,3),
+                          "requested" if requested else "inactive" if eligible else
+                          "prompt" if current else "protected"))
+        if eligible:
+            candidates.append(entry)
+        else:
+            keep.append(entry)
+    if available<target and candidates:
+        mm.free_memory(target,device,keep_loaded=keep,for_dynamic=False)
+    # A second read is essential; allocator/VBAR accounting can lag.
+    after=int(mm.get_free_memory(device))
+    LOG.info("Qwen4 VRAM lifecycle: stage=%s target=%.2f GiB available %.2f -> %.2f GiB inactive_candidates=%d models=%s",
+             stage,target/GIB,before/GIB,after/GIB,len(candidates),inventory)
+    return after,len(candidates)
+
+
+def release_request_scratch(device,mm,*,stage="request_end"):
+    """After generation/graph/cache scopes exit, trim unused allocator RAM.
+
+    Native VBAR weight residency stays intact. Do not clear active models.
+    The raw/allocator split helps distinguish a real residency deficit from
+    async allocator reservations.
+    """
+    if torch.device(device).type!="cuda" or not torch.cuda.is_available():
+        return
+    if not callable(getattr(mm,"soft_empty_cache",None)):
+        return
+    with torch.cuda.device(device):
+        before=int(mm.get_free_memory(device))
+        raw,total=torch.cuda.mem_get_info(device)
+        # Only pay for synchronization and cache trimming under pressure
+        # or when a substantial unused allocator pool remains.
+        if raw<4*GIB or before-raw>=512*(1<<20):
+            gc.collect()
+            mm.soft_empty_cache()
+        after=int(mm.get_free_memory(device))
+        raw_after,_=torch.cuda.mem_get_info(device)
+        LOG.info("Qwen4 VRAM lifecycle: stage=%s available %.2f -> %.2f GiB raw %.2f -> %.2f GiB total=%.2f GiB",
+                 stage,before/GIB,after/GIB,raw/GIB,raw_after/GIB,total/GIB)
+
+
 def request_native_vram(patchers, scratch, mm):
     """Bounded eager reclamation of other inactive dynamic model residency.
 
@@ -303,29 +421,10 @@ def request_native_vram(patchers, scratch, mm):
         before=int(mm.get_free_memory(device))
         if before>=target:
             continue
-        keep=[]
-        eligible=0
-        for entry in list(getattr(mm,"current_loaded_models",())):
-            p=entry.model
-            # Keep unknown/incompatible models, and let the ordinary native
-            # loader handle non-dynamic memory policy as it did before.
-            if p is None or p.load_device!=device or not p.is_dynamic() or any(
-                    p.model is want.model or p.is_clone(want) for want in group):
-                keep.append(entry)
-                continue
-            state=getattr(p.model,"dynamic_pins",{}).get(p.load_device)
-            if not isinstance(state,dict) or state.get("current_prompt",True):
-                keep.append(entry)
-                continue
-            eligible+=1
-        if eligible:
-            # Unlike all-dynamic admission, this bounded native call allows
-            # inactive VBARs to actually give up memory. No raw pointer edits.
-            mm.free_memory(target,device,keep_loaded=keep,for_dynamic=False)
-        after=int(mm.get_free_memory(device))
+        after,eligible=reclaim_native_headroom(mm,device,target,requested,
+                                                stage="model_admission",before=before)
         LOG.info("Qwen4 native VRAM admission: target=%.2f GiB available %.2f -> %.2f GiB inactive_candidates=%d target_met=%s",
                  target/GIB,before/GIB,after/GIB,eligible,after>=target)
-
 
 def load_managed(patchers, scratch):
     import comfy.model_management as mm
@@ -340,8 +439,6 @@ def load_managed(patchers, scratch):
         request_native_vram(patchers,scratch,mm)
     mm.load_models_gpu(patchers, memory_required=int(scratch), force_full_load=not dynamic)
     for p in patchers:
-        if dynamic and hasattr(p, "set_in_use_by_current_prompt"):
-            p.set_in_use_by_current_prompt(True)
         assert_execution_ready(p.model, torch.device(p.load_device), dynamic)
 
 
@@ -358,9 +455,7 @@ def prepare_auxiliary(model, text_patcher):
 
 def release_auxiliary(patcher):
     import comfy.model_management as mm
-    if patcher.is_dynamic() and hasattr(patcher, "set_in_use_by_current_prompt"):
-        patcher.set_in_use_by_current_prompt(False)
-    # Keep every unrelated loaded model. This uses ComfyUI's normal eviction
+    # The caller must exit its prompt lease first. Keep every unrelated loaded model. This uses ComfyUI's normal eviction
     # path rather than moving raw tensors out from under a VBAR.
     keep = [lm for lm in mm.current_loaded_models if lm.model is not patcher]
     mm.free_memory(1e30, patcher.load_device, keep_loaded=keep)
@@ -371,8 +466,9 @@ def release_auxiliary(patcher):
 def managed_auxiliary(model, text_patcher, scratch, joint=False):
     patcher = prepare_auxiliary(model, text_patcher)
     try:
-        load_managed([text_patcher, patcher] if joint else [patcher], scratch)
-        yield model
+        with prompt_lease(patcher):
+            load_managed([text_patcher, patcher] if joint else [patcher], scratch)
+            yield model
     finally:
         release_auxiliary(patcher)
 

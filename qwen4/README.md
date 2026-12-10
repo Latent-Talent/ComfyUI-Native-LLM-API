@@ -916,3 +916,24 @@ diffusion prompts. Tap 0 is the embedding, taps 1..depth-1 are collapsed
 HyperConnection stream means and tap depth is the final learned mixer;
 there is no extra RMS normalization. This interface does not apply H3
 LoRA/projection or change text generation.
+
+
+### VRAM lifecycle and graph headroom
+
+Native prompt ownership supports both the legacy current_prompt boolean
+and the newer acquire/release prompt reference API. Qwen4 leases are scoped
+to generation, conditioning and auxiliary execution; they do not erase
+the host application's prompt ownership. Under pressure, admission first
+collects unreachable request objects and trims unused allocator memory,
+even if no model is eligible for eviction. Only inactive dynamic models
+or ordinary models already marked unused by ComfyUI are eligible for
+bounded native reclamation; requested models, clones and unknown/active
+owners are protected. Vision residency is released after encoding if
+the remaining text/draft working set and scratch cannot fit. Graph
+headroom is checked again before static QSA and before initial capture.
+After generation, request-owned graphs are destroyed and unused allocator
+memory is trimmed when warranted; text weights remain native-managed.
+The `Qwen4 VRAM lifecycle:` logs report phase, observed free memory and
+managed model ownership/residency. This cannot reclaim active external
+models or allocations outside the process; the lower-memory graph
+fallback remains necessary when the desired working set cannot fit.

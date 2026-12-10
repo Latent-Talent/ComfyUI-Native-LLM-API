@@ -130,6 +130,68 @@ class ResidencyTests(unittest.TestCase):
         request_native_vram([text],4*GIB,mm)
         mm.free_memory.assert_not_called()
 
+    def test_prompt_leases_preserve_external_ownership(self):
+        from qwen4.residency import prompt_lease,prompt_pin_state
+        gpu=torch.device("cuda:0")
+        state={"prompt_refs":1}
+        class P:
+            load_device=gpu
+            model=types.SimpleNamespace(dynamic_pins={gpu:state})
+            def is_dynamic(self): return True
+            def acquire_prompt_ref(self): state["prompt_refs"]+=1
+            def release_prompt_ref(self): state["prompt_refs"]-=1
+        p=P()
+        with self.assertRaisesRegex(RuntimeError,"cancel"):
+            with prompt_lease(p):
+                self.assertEqual(state["prompt_refs"],2)
+                raise RuntimeError("cancel")
+        self.assertEqual(state["prompt_refs"],1)
+        self.assertTrue(prompt_pin_state(p))
+        state["prompt_refs"]=0
+        self.assertFalse(prompt_pin_state(p))
+        del state["prompt_refs"]
+        state["current_prompt"]=True
+        class Legacy:
+            load_device=gpu
+            model=p.model
+            def is_dynamic(self): return True
+            def set_in_use_by_current_prompt(self,v): state["current_prompt"]=v
+        with prompt_lease(Legacy()):
+            self.assertTrue(state["current_prompt"])
+        self.assertTrue(state["current_prompt"])
+
+    def test_reclaim_allocator_without_eligible_models(self):
+        from unittest.mock import Mock
+        from qwen4.residency import reclaim_native_headroom,GIB
+        gpu=torch.device("cuda:0")
+        mm=types.SimpleNamespace(get_free_memory=Mock(side_effect=[GIB,4*GIB,4*GIB]),
+             current_loaded_models=[],free_memory=Mock(),soft_empty_cache=Mock())
+        after,count=reclaim_native_headroom(mm,gpu,3*GIB,stage="before_graph_capture")
+        self.assertEqual((after,count),(4*GIB,0))
+        mm.soft_empty_cache.assert_called_once()
+        mm.free_memory.assert_not_called()
+
+    def test_new_prompt_refs_and_unused_ordinary_patchers(self):
+        from unittest.mock import Mock
+        from qwen4.residency import reclaim_native_headroom,GIB
+        gpu=torch.device("cuda:0")
+        class P:
+            load_device=gpu
+            def __init__(self,refs,dynamic=True):
+                self.model=types.SimpleNamespace(dynamic_pins={gpu:{"prompt_refs":refs}})
+                self.dynamic=dynamic
+            def loaded_size(self): return GIB
+            def is_dynamic(self): return self.dynamic
+            def is_clone(self,other): return self.model is other.model
+        requested,active,inactive,ordinary=(P(0),P(1),P(0),P(0,False))
+        entries=[types.SimpleNamespace(model=p,currently_used=False)
+                 for p in (requested,active,inactive,ordinary)]
+        mm=types.SimpleNamespace(get_free_memory=Mock(side_effect=[GIB,4*GIB]),
+             current_loaded_models=entries,free_memory=Mock())
+        after,count=reclaim_native_headroom(mm,gpu,3*GIB,[requested])
+        self.assertEqual((after,count),(4*GIB,2))
+        mm.free_memory.assert_called_once_with(3*GIB,gpu,keep_loaded=entries[:2],for_dynamic=False)
+
     def test_managed_load_and_auxiliary_release(self):
         from qwen4.residency import load_managed, release_auxiliary
         from torch import nn
