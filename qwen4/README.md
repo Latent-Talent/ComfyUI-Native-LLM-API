@@ -937,3 +937,9 @@ The `Qwen4 VRAM lifecycle:` logs report phase, observed free memory and
 managed model ownership/residency. This cannot reclaim active external
 models or allocations outside the process; the lower-memory graph
 fallback remains necessary when the desired working set cannot fit.
+
+Krea2/MOSS conditioning adapters register via `with_pk_conditioning_adapter`.
+The native CLIP dispatches tokenization and encoding and preserves the adapter
+on native clones, independently of the shared runtime. Raw tokenization is
+available through `pk_raw_tokenize`. An unpatched CLIP still deliberately
+rejects diffusion conditioning; it cannot infer which target/key to use.

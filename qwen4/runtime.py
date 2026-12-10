@@ -872,7 +872,7 @@ class Qwen4TextEncoder(nn.Module):
         return {i: torch.cat(parts, dim=1) for i, parts in collected.items()}
 
     def encode_token_weights(self, tokens):
-        raise NotImplementedError("Use Qwen4 H3 Patch CLIP for MiniMax H3 diffusion conditioning")
+        raise NotImplementedError("Unpatched Qwen4 cannot produce diffusion conditioning. Connect the output of Qwen4 H3 Patch CLIP (MiniMax H3) or Plato Key — Patch CLIP (Calibrator) (Krea2/MOSS) to CLIPTextEncode; use the matching calibrated key.")
 
     @contextmanager
     def generation_sparse_ple(self):
@@ -1427,6 +1427,9 @@ def build_clip(path, arguments, force_full=False):
             attach_host_accounting(result.patcher)
             if hasattr(self, "_qwen4_h3_adapter"):
                 result._qwen4_h3_adapter = self._qwen4_h3_adapter
+            if hasattr(self, "_qwen4_pk_adapter"):
+                result._qwen4_pk_adapter = self._qwen4_pk_adapter
+                result._pk_calibrator_patched = True
             return result
 
         def pk_source_info(self):
@@ -1481,11 +1484,35 @@ def build_clip(path, arguments, force_full=False):
                 return extract(tokens,layers)
 
         def with_h3_adapter(self, adapter):
+            if getattr(self,"_qwen4_pk_adapter",None) is not None or getattr(self,"_qwen4_h3_adapter",None) is not None:
+                raise ValueError("Attach exactly one diffusion conditioning adapter to an unpatched Qwen4 CLIP")
             result = self.clone()
             result._qwen4_h3_adapter = adapter
             return result
 
+        def with_pk_conditioning_adapter(self, adapter):
+            """Register a per-CLIP adapter, preserved by native clones.
+
+            This is deliberately not stored on the shared cond_stage_model:
+            unpatched API/generation clones must remain independent.
+            """
+            if getattr(self,"_qwen4_pk_adapter",None) is not None or getattr(self,"_qwen4_h3_adapter",None) is not None:
+                raise ValueError("Attach exactly one diffusion conditioning adapter to an unpatched Qwen4 CLIP")
+            if not callable(getattr(adapter,"tokenize",None)) or not callable(getattr(adapter,"encode",None)):
+                raise TypeError("Invalid Qwen4 PK conditioning adapter")
+            result=self.clone()
+            result._qwen4_pk_adapter=adapter
+            result._pk_calibrator_patched=True
+            return result
+
+        def pk_raw_tokenize(self,text,**kwargs):
+            kwargs["skip_template"]=True
+            return super().tokenize(text,**kwargs)
+
         def tokenize(self, text, return_word_ids=False, **kwargs):
+            pk=getattr(self,"_qwen4_pk_adapter",None)
+            if pk is not None:
+                return pk.tokenize(self,text,return_word_ids=return_word_ids,**kwargs)
             if getattr(self, "_qwen4_h3_adapter", None) is None:
                 return super().tokenize(text, return_word_ids=return_word_ids, **kwargs)
             from .h3_pk import tokenize
@@ -1494,6 +1521,16 @@ def build_clip(path, arguments, force_full=False):
             return tokenize(text, self.tokenizer.backend)
 
         def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):
+            pk=getattr(self,"_qwen4_pk_adapter",None)
+            if pk is not None:
+                if self.patcher.forced_hooks is not None and self.use_clip_schedule:
+                    raise NotImplementedError("Scheduled CLIP hooks are not supported by native Qwen4 PK conditioning")
+                cond,pooled,extra=pk.encode(self,tokens)
+                if return_dict:
+                    result={"cond":cond,"pooled_output":pooled,**extra}
+                    self.add_hooks_to_dict(result)
+                    return result
+                return (cond,pooled) if return_pooled else cond
             adapter = getattr(self, "_qwen4_h3_adapter", None)
             if adapter is None:
                 return super().encode_from_tokens(tokens, return_pooled=return_pooled,
@@ -1521,12 +1558,12 @@ def build_clip(path, arguments, force_full=False):
                     runtime.reset_clip_options()
 
         def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
-            if getattr(self, "_qwen4_h3_adapter", None) is not None and self.patcher.forced_hooks is not None and self.use_clip_schedule:
-                raise NotImplementedError("Scheduled CLIP hooks are not supported by Qwen4 H3 conditioning")
+            if (getattr(self,"_qwen4_h3_adapter",None) is not None or getattr(self,"_qwen4_pk_adapter",None) is not None) and self.patcher.forced_hooks is not None and self.use_clip_schedule:
+                raise NotImplementedError("Scheduled CLIP hooks are not supported by Qwen4 PK conditioning")
             return super().encode_from_tokens_scheduled(tokens, *args, **kwargs)
 
         def generate(self, tokens, *args, **kwargs):
-            if getattr(self, "_qwen4_h3_adapter", None) is not None:
+            if getattr(self, "_qwen4_h3_adapter", None) is not None or getattr(self,"_qwen4_pk_adapter",None) is not None:
                 raise ValueError("Use the original unpatched Qwen4 CLIP for text generation")
             runtime = self.cond_stage_model
             # CLIP clones may share the same runtime/options; serialize generation.
