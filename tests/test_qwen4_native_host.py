@@ -158,6 +158,47 @@ class NativeHostTests(unittest.TestCase):
             store.prepare(lambda:200,lambda:None,strict=True)
         self.assertEqual(store.committed,32)
 
+    def test_sparse_rows_match_mapped_and_resident_blocks(self):
+        import os
+        import tempfile
+        from qwen4.sparse_ple import sparse_ple_context,file_identity
+        from qwen4.native_host import NativeEmbeddingStore
+        if not all(hasattr(os,n) for n in ("pread","posix_fadvise","POSIX_FADV_RANDOM")):
+            self.skipTest("POSIX positional reads unavailable")
+        table=self.make_table()
+        original=table.weight.untyped_storage()._comfy_tensor_file_slice.file_ref
+        ids=torch.tensor([[11,0,4,4,8,2]])
+        expected=(table.weight.float()*table.scale).bfloat16()[ids]
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(original.getvalue())
+            f.flush()
+            store=NativeEmbeddingStore([table],FakeHostBuffer,lambda b:b.data,block_bytes=32)
+            self.addCleanup(store.release,float("inf"))
+            identity=file_identity(os.stat(f.name))
+            with sparse_ple_context(f.name,identity) as stats:
+                torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
+            self.assertEqual(stats["rows"],10)
+            self.assertEqual(stats["payload_bytes"],40)
+            self.assertGreaterEqual(stats["requested_bytes"],40)
+            # Mixed native-resident + sparse rows remain bit-identical.
+            with patch("qwen4.native_host.available_bytes",return_value=1024):
+                store.prepare(0,lambda:None,strict=True)
+            store.release(1)
+            with sparse_ple_context(f.name,identity) as stats:
+                torch.testing.assert_close(table.lookup(ids,"cpu",torch.bfloat16),expected,rtol=0,atol=0)
+            self.assertEqual(stats["rows"],4)
+            with self.assertRaisesRegex(RuntimeError,"checkpoint changed"):
+                with sparse_ple_context(f.name,(*identity[:-1],identity[-1]+1)):
+                    pass
+
+    def test_sparse_spans_are_bounded_and_preserve_row_order(self):
+        from qwen4.sparse_ple import row_spans
+        self.assertEqual(list(row_spans([1,2,5,40],512,max_gap=1024,max_span=4096)),
+                         [(0,3,512,3072),(3,4,20480,20992)])
+        self.assertEqual(list(row_spans([],512)),[])
+        with self.assertRaisesRegex(ValueError,"sorted"):
+            list(row_spans([1,1],512))
+
     def test_patcher_accounting_and_eviction_tiers(self):
         from qwen4.residency import attach_host_accounting
         table,store=self.make_store()

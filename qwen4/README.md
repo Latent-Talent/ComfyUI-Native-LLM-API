@@ -857,3 +857,18 @@ device/dtype, scoped to each request. Logs break out PLE host I/O/wait,
 forward CUDA interval (including submission gaps), capture synchronization,
 kernel validation statistics, LoRA staging and CPU projection. No persistent
 extra GPU weights, no allocator flags.
+
+
+### Sparse H3 PLE cold reads
+
+On Linux/WSL, native mapped H3 conditioning opens a separate read-only
+checkpoint descriptor with random-access advice. It uses bounded, coalesced
+positional reads of the selected embedding rows (up to eight I/O workers),
+rather than faulting through the large AIMDO mmap. Resident blocks and the
+existing decoded-row cache take priority; the exact row dequantization
+routine is unchanged. The descriptor is scoped to the conditioning request
+and checked against the loaded checkpoint's file identity. Unsupported
+platforms retain native mmap. No environment or launch options needed.
+The diagnostics report sparse logical payload, requested bytes, spans,
+and process-wide forward I/O separately (lookahead can overlap forward I/O
+for multi-chunk prompts).

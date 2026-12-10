@@ -779,6 +779,8 @@ class Qwen4TextEncoder(nn.Module):
         """Text-only, chunked native prefill; no LM head, decoding or MTP."""
         import comfy.model_management as mm
         from .h3_pk import capture_layers, collect_chunk, lora_hooks
+        from .sparse_ple import sparse_ple_context
+        from .host_memory import io_snapshot,io_delta
         from .memory import prefill_row_cache_mode
         from .grouped_experts import prefill_gemm_mode
         from .host_ple import PrefillPipeline
@@ -806,7 +808,13 @@ class Qwen4TextEncoder(nn.Module):
         LOG.info("Qwen4 H3 prefill policy: tokens=%d gemm=%s shared_quant=%s delta_validation=%s resident_weights=%.2f GiB",
                  len(ids),gemm_policy,"verified_only" if short else "full",
                  "full_geometry_plus_prefix" if short else "full",patcher.loaded_size()/(1<<30))
-        with self.cache_context(self.config, len(ids), device, model.layers) as cache, \
+        # Start the random-access descriptor before the lookahead worker
+        # copies its ContextVars. No change to ordinary generation or to the
+        # native file descriptor used for sequential weight admission.
+        sparse_path=getattr(self,"_qwen4_checkpoint_path",None) if getattr(model,"_qwen4_native_store",None) is not None else None
+        sparse_identity=getattr(self,"_qwen4_checkpoint_stat",None)
+        with sparse_ple_context(sparse_path,sparse_identity) as sparse_stats, \
+                self.cache_context(self.config, len(ids), device, model.layers) as cache, \
                 prefill_row_cache_mode(self.prefill_row_cache), prefill_gemm_mode(gemm_policy), \
                 PrefillPipeline(self.host_ple, ids, chunk,
                                 self.prefill_pipeline and device.type == "cuda") as pipeline, \
@@ -823,6 +831,7 @@ class Qwen4TextEncoder(nn.Module):
                 captures.clear()
                 chunk_started=perf_counter()
                 with self.prepare_ple(part, prev, cache, device, prepared=pipeline.take(start)) as ple_stats:
+                    forward_io_before=io_snapshot()
                     forward_started=perf_counter()
                     gpu_start=gpu_end=None
                     if device.type=="cuda":
@@ -846,15 +855,16 @@ class Qwen4TextEncoder(nn.Module):
                 packed=collect_chunk(captures,layers)
                 copy_wall=perf_counter()-copy_started
                 gpu_ms=gpu_start.elapsed_time(gpu_end) if gpu_end is not None else 0.
+                forward_io=io_delta(forward_io_before,io_snapshot())
                 for index,i in enumerate(layers):
                     collected[i].append(packed[index])
                 captures.clear()
-                LOG.info("Qwen4 H3 chunk %d: tokens=%d total=%.3fs forward_submit=%.3fs forward_cuda=%.1fms capture_sync=%.3fs PLE_host=%.1fms PLE_wait=%.1fms PLE_upload=%.1fms PLE_hits=%d PLE_reads=%d PLE_io=%s resident_weights=%.2f GiB",
+                LOG.info("Qwen4 H3 chunk %d: tokens=%d total=%.3fs forward_submit=%.3fs forward_cuda=%.1fms capture_sync=%.3fs PLE_host=%.1fms PLE_wait=%.1fms PLE_upload=%.1fms PLE_hits=%d PLE_reads=%d PLE_io=%s forward_process_io=%s resident_weights=%.2f GiB",
                          start//chunk+1,len(part),perf_counter()-chunk_started,forward_submit,gpu_ms,copy_wall,
                          ple_stats["host_ms"],ple_stats["host_wait_ms"],ple_stats["enqueue_ms"],
-                         ple_stats["cache_hits"],ple_stats["backing_reads"],ple_stats["io"],patcher.loaded_size()/(1<<30))
-        LOG.info("Qwen4 H3 prefill diagnostics: delta=%s shared_quant=%s lora=%s",
-                 dict(delta_stats),dict(quant_stats),lora_stats or {})
+                         ple_stats["cache_hits"],ple_stats["backing_reads"],ple_stats["io"],forward_io,patcher.loaded_size()/(1<<30))
+        LOG.info("Qwen4 H3 prefill diagnostics: delta=%s shared_quant=%s lora=%s sparse_PLE=%s",
+                 dict(delta_stats),dict(quant_stats),lora_stats or {},dict(sparse_stats))
         elapsed = perf_counter() - started
         LOG.info("Qwen4 H3 conditioning prefill: %d donor tokens in %.3fs (%.2f tokens/s)",
                  len(ids), elapsed, len(ids)/max(elapsed, 1e-9))
@@ -1354,6 +1364,9 @@ def build_clip(path, arguments, force_full=False):
         runtime = Qwen4TextEncoder(model.eval(), head, refs, config, dtype, stop_ids, identity,
                                    mode=mode, settings=settings).eval()
         runtime._qwen4_stock_profile=stock_profile
+        from .sparse_ple import file_identity
+        runtime._qwen4_checkpoint_path=os.path.realpath(path)
+        runtime._qwen4_checkpoint_stat=file_identity(st)
         runtime.host_embedding_mode = host_mode
         runtime.host_embedding_requested = settings.get("host_embedding_mode", "auto")
         runtime.host_embedding_reserve = reserve

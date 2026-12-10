@@ -101,14 +101,31 @@ class _Table:
                             buffer_type,to_tensor) for start in range(0,table.rows,step)]
         self.ends=[b.last for b in self.blocks]
 
+    @staticmethod
+    def _read_block(block,indices,dtype,read):
+        from .sparse_ple import current_sparse_rows
+        import numpy as np
+        # Resident anonymous buffers always take priority. Only cold native
+        # file slices are eligible for sparse positional reads.
+        if block.views is not None:
+            return read(indices,dtype,*block.views)
+        sparse=current_sparse_rows()
+        if sparse is not None and len(indices):
+            sources=block.sources
+            slices=[None if s is None else file_slice(s) for s in sources]
+            if all(s is None or sl is not None for s,sl in zip(sources,slices)):
+                gathered=[None if s is None else sparse.read(s,*sl,indices)
+                          for s,sl in zip(sources,slices)]
+                # Preserve the existing exact INT8 scale/BF16 conversion.
+                return read(np.arange(len(indices),dtype=np.int64),dtype,*gathered)
+        return read(indices,dtype,*block.sources)
+
     def gather(self,indices,dtype,read):
         import numpy as np
         import torch
         with self.lock:
             if len(self.blocks)==1:
-                block=self.blocks[0]
-                w,s=block.views if block.views is not None else block.sources
-                return read(indices,dtype,w,s)
+                return self._read_block(self.blocks[0],indices,dtype,read)
             if not len(indices):
                 return read(indices,dtype,*self.blocks[0].sources)
             # Decode usually requests only one or two rows from each shard.
@@ -120,8 +137,7 @@ class _Table:
             first=0
             for end in (*cuts,len(indices)):
                 block=self.blocks[int(block_ids[first])]
-                w,s=block.views if block.views is not None else block.sources
-                pieces.append(read(indices[first:end]-block.first,dtype,w,s))
+                pieces.append(self._read_block(block,indices[first:end]-block.first,dtype,read))
                 first=end
             return pieces[0] if len(pieces)==1 else torch.cat(pieces,dim=0)
 
