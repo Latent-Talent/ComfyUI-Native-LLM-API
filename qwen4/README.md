@@ -886,3 +886,20 @@ projection and the previous precision setting is restored. GPU vs CPU
 floating point summation order can differ, so parity is tolerance-based.
 Logs show projection duration, selected tile size and estimated peak
 temporary allocation (not a measured peak).
+
+
+### Sparse PLE for native text generation
+
+The same request-scoped positional-read backend now covers ordinary Qwen4
+generation, MTP (including fallback), and multimodal LLM generation through
+the common native runtime, including the OpenAI-compatible API. The
+existing resident native tables and decoded-row cache still take priority.
+Fully resident native stores skip opening a sparse descriptor. Prefill
+lookahead inherits the request's context; small decode/pair gathers use
+serial positional reads to avoid thread-pool scheduling overhead. The
+descriptor and worker pool close on completion, failure or cancellation.
+No new persistent VRAM or host allocations and no launch flags. The log
+`Qwen4 generation sparse_PLE:` reports logical row payload, requested
+bytes, spans and serial/parallel gather counts. These counters are not
+physical disk-read measurements; compare existing prefill PLE I/O logs
+and decode throughput on the same prompt, allocator and MTP mode.

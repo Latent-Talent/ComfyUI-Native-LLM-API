@@ -191,6 +191,70 @@ class NativeHostTests(unittest.TestCase):
                 with sparse_ple_context(f.name,(*identity[:-1],identity[-1]+1)):
                     pass
 
+    def test_generation_sparse_context_covers_prefill_worker_decode_and_cleanup(self):
+        import os
+        import tempfile
+        from qwen4.runtime import Qwen4TextEncoder
+        from qwen4.sparse_ple import current_sparse_rows,file_identity
+        from qwen4.host_ple import PrefillPipeline
+        if not all(hasattr(os,n) for n in ("pread","posix_fadvise","POSIX_FADV_RANDOM")):
+            self.skipTest("POSIX positional reads unavailable")
+        table,store=self.make_store()
+        original=table.weight.untyped_storage()._comfy_tensor_file_slice.file_ref
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(original.getvalue())
+            f.flush()
+            runtime=types.SimpleNamespace(transformer=types.SimpleNamespace(_qwen4_native_store=store),
+                _qwen4_checkpoint_path=f.name,_qwen4_checkpoint_stat=file_identity(os.stat(f.name)))
+            class Host:
+                entries=[1]
+                context_len=1
+                def prepare_host(self,ids,previous):
+                    self.reader=current_sparse_rows()
+                    result=table.lookup(torch.tensor([ids]),"cpu",torch.bfloat16)
+                    return result,[],{"host_wait_ms":0.}
+            host=Host()
+            self.assertIsNone(current_sparse_rows())
+            with Qwen4TextEncoder.generation_sparse_ple(runtime):
+                reader=current_sparse_rows()
+                self.assertIsNotNone(reader)
+                with PrefillPipeline(host,[1,2,3,4],2,True) as pipeline:
+                    result,_,_=pipeline.take(0)
+                    torch.testing.assert_close(result,(table.weight.float()*table.scale).bfloat16()[[1,2]][None])
+                    pipeline.take(2)
+                self.assertIs(host.reader,reader)
+                result=table.lookup(torch.tensor([[7,8]]),"cpu",torch.bfloat16)
+                torch.testing.assert_close(result,(table.weight.float()*table.scale).bfloat16()[[7,8]][None])
+                self.assertGreater(reader.stats["serial_gathers"],0)
+            self.assertIsNone(current_sparse_rows())
+            with self.assertRaisesRegex(RuntimeError,"cancel"):
+                with Qwen4TextEncoder.generation_sparse_ple(runtime):
+                    raise RuntimeError("cancel")
+            self.assertIsNone(current_sparse_rows())
+            with patch("qwen4.native_host.available_bytes",return_value=1024):
+                store.prepare(0,lambda:None,strict=True)
+            with Qwen4TextEncoder.generation_sparse_ple(runtime):
+                self.assertIsNone(current_sparse_rows())
+
+    def test_generate_dispatch_uses_sparse_context_for_early_returns(self):
+        from contextlib import contextmanager
+        from qwen4.runtime import Qwen4TextEncoder
+        events=[]
+        @contextmanager
+        def scope():
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+        def inner(*args):
+            events.append(args[-1])
+            return [7]
+        runtime=types.SimpleNamespace(generation_sparse_ple=scope,_generate=inner)
+        self.assertEqual(Qwen4TextEncoder.generate(runtime,{},mtp=False),[7])
+        self.assertEqual(Qwen4TextEncoder.generate(runtime,{},mtp="2_graph_ple_stage"),[7])
+        self.assertEqual(events,["enter",False,"exit","enter","2_graph_ple_stage","exit"])
+
     def test_sparse_spans_are_bounded_and_preserve_row_order(self):
         from qwen4.sparse_ple import row_spans
         self.assertEqual(list(row_spans([1,2,5,40],512,max_gap=1024,max_span=4096)),

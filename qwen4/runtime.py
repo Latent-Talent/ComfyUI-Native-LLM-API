@@ -873,10 +873,43 @@ class Qwen4TextEncoder(nn.Module):
     def encode_token_weights(self, tokens):
         raise NotImplementedError("Use Qwen4 H3 Patch CLIP for MiniMax H3 diffusion conditioning")
 
+    @contextmanager
+    def generation_sparse_ple(self):
+        """Request-local sparse file access for native mapped text embeddings.
+
+        The entire generate call owns the descriptor, including vision
+        encoding, speculative draft/target execution, ordinary decode and
+        any MTP fallback. PrefillPipeline propagates the ContextVar to its
+        CPU lookahead worker. No change to sampling or cache state.
+        """
+        from .sparse_ple import sparse_ple_context
+        store=getattr(self.transformer,"_qwen4_native_store",None)
+        path=getattr(self,"_qwen4_checkpoint_path",None) if store is not None else None
+        identity=getattr(self,"_qwen4_checkpoint_stat",None)
+        # Do not open a descriptor for fully resident tables. The enclosing
+        # CLIP generation lease prevents native eviction during this request.
+        if store is not None and store.committed==store.capacity:
+            path=None
+        if path is None:
+            yield
+            return
+        with sparse_ple_context(path,identity,parallel_min_spans=4) as stats:
+            try:
+                yield
+            finally:
+                LOG.info("Qwen4 generation sparse_PLE: %s",dict(stats))
+
     @torch.no_grad()
     def generate(self, tokens, do_sample=True, max_length=256, temperature=1., top_k=50,
                  top_p=.95, min_p=0., repetition_penalty=1., seed=None,
                  presence_penalty=0., mtp=True):
+        with self.generation_sparse_ple():
+            return self._generate(tokens,do_sample,max_length,temperature,top_k,
+                                  top_p,min_p,repetition_penalty,seed,presence_penalty,mtp)
+
+    def _generate(self, tokens, do_sample=True, max_length=256, temperature=1., top_k=50,
+                  top_p=.95, min_p=0., repetition_penalty=1., seed=None,
+                  presence_penalty=0., mtp=True):
         import comfy.model_management as mm
         generation_started = perf_counter()
         token_reporter = get_generation_reporter()

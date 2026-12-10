@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import os
+import threading
 
 LOG=logging.getLogger("native_llm_api.qwen4.sparse_ple")
 _ACTIVE=ContextVar("qwen4_sparse_ple",default=None)
@@ -42,9 +43,11 @@ def row_spans(indices,row_bytes, max_gap=MAX_GAP,max_span=MAX_SPAN):
 
 
 class SparseRows:
-    def __init__(self,fd,pool):
+    def __init__(self,fd,pool,parallel_min_spans=2):
         self.fd,self.pool=fd,pool
+        self.parallel_min_spans=max(2,int(parallel_min_spans))
         self.stats=Counter()
+        self._stats_lock=threading.Lock()
 
     def read(self,source,info,relative,indices):
         import numpy as np
@@ -75,16 +78,21 @@ class SparseRows:
                 offsets=indices[first:last]*row_bytes-start
                 result[first:last]=raw[offsets[:,None]+np.arange(row_bytes)]
             return size
-        if len(spans)>1 and self.pool is not None:
+        parallel=len(spans)>=self.parallel_min_spans and self.pool is not None
+        if parallel:
             # Bound per-call in-flight reads via the fixed worker count;
             # wait for all writes before exposing the tensor.
             n=sum(self.pool.map(work,spans))
         else:
+            # Decode and speculative pairs commonly touch only a few rows.
+            # Avoid submitting a thread-pool task for each tiny gather.
             n=sum(work(span) for span in spans)
-        self.stats["rows"]+=len(indices)
-        self.stats["payload_bytes"]+=len(indices)*row_bytes
-        self.stats["requested_bytes"]+=n
-        self.stats["spans"]+=len(spans)
+        with self._stats_lock:
+            self.stats["rows"]+=len(indices)
+            self.stats["payload_bytes"]+=len(indices)*row_bytes
+            self.stats["requested_bytes"]+=n
+            self.stats["spans"]+=len(spans)
+            self.stats["parallel_gathers" if parallel else "serial_gathers"]+=1
         return torch.from_numpy(result).view(source.dtype).reshape(len(indices),source.shape[1])
 
 
@@ -93,8 +101,8 @@ def current_sparse_rows():
 
 
 @contextmanager
-def sparse_ple_context(path=None,identity=None,workers=8):
-    """No CUDA, no persistent descriptors, no changes to ordinary LLM paths.
+def sparse_ple_context(path=None,identity=None,workers=8,parallel_min_spans=2):
+    """No CUDA or persistent descriptors; safe for prefill and decode.
 
     If the platform lacks pread/random-access advice, leave native mmap
     behavior untouched. Fail closed if the checkpoint has been replaced.
@@ -121,7 +129,7 @@ def sparse_ple_context(path=None,identity=None,workers=8):
             return
         with ThreadPoolExecutor(max_workers=max(1,min(int(workers),8)),
                                 thread_name_prefix="qwen4-ple-read") as pool:
-            reader=SparseRows(fd,pool)
+            reader=SparseRows(fd,pool,parallel_min_spans=parallel_min_spans)
             reader.stats=stats
             token=_ACTIVE.set(reader)
             try:
