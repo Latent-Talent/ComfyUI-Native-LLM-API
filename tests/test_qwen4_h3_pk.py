@@ -165,6 +165,51 @@ class H3Tests(unittest.TestCase):
         self.assertEqual(stats["fallback"],1)
         self.assertFalse(hasattr(bad,"_qwen4_fla_failed"))
 
+    def test_projection_memory_policy(self):
+        from qwen4.h3_pk import projection_plan,MIB
+        args=(541,20480,5120)
+        self.assertEqual(projection_plan(*args,1024*MIB)[0],5120)
+        self.assertEqual(projection_plan(*args,512*MIB)[0],512)
+        self.assertEqual(projection_plan(*args,390*MIB)[0],256)
+        self.assertEqual(projection_plan(*args,256*MIB),(0,0))
+        for free in (390,512,1024):
+            tile,estimate=projection_plan(*args,free*MIB)
+            self.assertGreater(tile,0)
+            self.assertLessEqual(estimate+256*MIB,free*MIB)
+
+    def test_projection_auto_oom_fallback(self):
+        from unittest.mock import patch
+        from qwen4.h3_pk import H3Key,MIB
+        k=H3Key.__new__(H3Key)
+        k.R=torch.randn(8,16)
+        k.scale=torch.tensor([1.2])
+        k.source_mean=torch.randn(8)
+        k.target_mean=torch.randn(16)
+        x=torch.randn(1,4,8)
+        expected=k.project(x,.75)
+        with patch("qwen4.h3_pk.projection_free_bytes",return_value=1024*MIB), \
+             patch.object(k,"_project_cuda",side_effect=torch.OutOfMemoryError("test")):
+            torch.testing.assert_close(k.project(x,.75,device="cuda"),expected,rtol=0,atol=0)
+
+    def test_optional_cuda_projection_fp32_parity(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable")
+        from qwen4.h3_pk import H3Key
+        k=H3Key.__new__(H3Key)
+        generator=torch.Generator().manual_seed(14)
+        k.R=torch.randn(128,97,generator=generator).bfloat16()
+        k.scale=torch.tensor([1.2])
+        k.source_mean=torch.randn(128,generator=generator)
+        k.target_mean=torch.randn(97,generator=generator)
+        x=torch.randn(1,13,128,generator=generator)
+        expected=k.project(x,.8)
+        centered=x-k.source_mean
+        for tile in (97,32,16):
+            actual=k._project_cuda(centered,k.scale*.8,k.target_mean,torch.device("cuda"),tile)
+            self.assertEqual(actual.device.type,"cpu")
+            self.assertEqual(actual.dtype,torch.float32)
+            torch.testing.assert_close(actual,expected,rtol=2e-4,atol=1e-4)
+
     def test_projection_strength(self):
         from qwen4.h3_pk import H3Key, TARGET
         k=H3Key.__new__(H3Key)

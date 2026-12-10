@@ -872,3 +872,17 @@ platforms retain native mmap. No environment or launch options needed.
 The diagnostics report sparse logical payload, requested bytes, spans,
 and process-wide forward I/O separately (lookahead can overlap forward I/O
 for multi-chunk prompts).
+
+
+### Automatic CUDA PK projection
+
+Only H3 conditioning invokes the PK matrix. Normal text generation and
+MTP do not execute it. The adapter uses full or tiled FP32 CUDA GEMM when
+physical free memory permits, preserving a 256 MiB safety margin and a
+64 MiB workspace allowance. It falls back to CPU on insufficient memory
+or allocation OOM. No GPU projection weights are retained between calls;
+the conditioning tensor is returned on CPU. TF32 is disabled during the
+projection and the previous precision setting is restored. GPU vs CPU
+floating point summation order can differ, so parity is tolerance-based.
+Logs show projection duration, selected tile size and estimated peak
+temporary allocation (not a measured peak).

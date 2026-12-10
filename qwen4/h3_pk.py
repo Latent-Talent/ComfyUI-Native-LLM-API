@@ -149,16 +149,105 @@ class H3Key:
                 self.pairs[name] = (a, b)
         LOG.info("Qwen4 H3 key loaded: %s; %d LoRA modules", self.path, len(self.pairs))
 
-    def project(self, x, strength):
-        # CPU float32, matching the published adapter. Bound temporary memory
-        # by tiling output columns rather than keeping a second full FP32 key.
+    def project(self, x, strength, device=None):
+        """Keep the published FP32 equation and return CPU conditioning."""
         x = x.float().cpu() - self.source_mean.float()
+        scale = self.scale.float() * float(strength)
+        mean = self.target_mean.float()
+        if device is not None and torch.device(device).type == "cuda":
+            device = torch.device(device)
+            free = projection_free_bytes(device)
+            tile, estimate = projection_plan(x.numel()//x.shape[-1], x.shape[-1],
+                                             self.R.shape[1], free)
+            if tile:
+                began=perf_counter()
+                try:
+                    result=self._project_cuda(x,scale,mean,device,tile)
+                except torch.OutOfMemoryError:
+                    # The GPU helper owns every temporary tensor; unwinding it
+                    # releases those allocations before falling back to CPU.
+                    LOG.warning("Qwen4 H3 CUDA projection OOM; falling back to CPU")
+                else:
+                    LOG.info("Qwen4 H3 CUDA projection: %d tokens in %.3fs tile=%d planned_peak=%.1f MiB free_before=%.1f MiB",
+                             x.numel()//x.shape[-1],perf_counter()-began,tile,estimate/(1<<20),free/(1<<20))
+                    return result
+            else:
+                LOG.info("Qwen4 H3 CUDA projection skipped: free=%.1f MiB; using CPU",free/(1<<20))
+        began=perf_counter()
         pieces = []
-        for start in range(0, TARGET, 512):
+        for start in range(0, self.R.shape[1], 512):
             r = self.R[:, start:start+512].float()
-            pieces.append((x @ r) * (self.scale.float() * float(strength))
-                          + self.target_mean[start:start+512].float())
-        return torch.cat(pieces, dim=-1)
+            pieces.append((x @ r) * scale + mean[start:start+512])
+        result=torch.cat(pieces, dim=-1)
+        LOG.info("Qwen4 H3 CPU projection: %d tokens in %.3fs",x.numel()//x.shape[-1],perf_counter()-began)
+        return result
+
+    def _project_cuda(self,x,scale,mean,device,tile):
+        # Transfer one contiguous FP32 weight tile at a time. Keep output
+        # on CPU, so neither a second full output nor persistent GPU weights
+        # are required. Disable TF32 locally to retain FP32 accumulation.
+        # The shared model's generation lock surrounds this call.
+        result=torch.empty((*x.shape[:-1],self.R.shape[1]),dtype=torch.float32,device="cpu")
+        with torch.cuda.device(device), fp32_matmul(), torch.autocast(device_type="cuda",enabled=False):
+            gx=x.to(device=device,dtype=torch.float32)
+            gs=scale.to(device)
+            gm=mean.to(device)
+            for start in range(0,self.R.shape[1],tile):
+                end=min(start+tile,self.R.shape[1])
+                r=self.R[:,start:end].to(dtype=torch.float32).contiguous().to(device)
+                out=gx @ r
+                out.mul_(gs).add_(gm[start:end])
+                result[...,start:end].copy_(out)
+                del out,r
+        return result
+
+
+MIB=1<<20
+
+
+def projection_free_bytes(device):
+    # Include only physically free CUDA memory. Do not evict other ComfyUI
+    # models or assume that its caching allocator can surrender reserved bytes.
+    free,_=torch.cuda.mem_get_info(device)
+    return int(free)
+
+
+def projection_plan(tokens,hidden,target,free_bytes):
+    """Conservative FP32 temporary budget, no model eviction.
+
+    Keep at least 256 MiB untouched and allow another 64 MiB for allocator
+    rounding, GEMM workspace and scalar/mean tensors. At low free memory,
+    prefer smaller output-column tiles or the exact CPU implementation.
+    """
+    if min(tokens,hidden,target)<=0:
+        raise ValueError("Invalid H3 projection geometry")
+    budget=max(0,int(free_bytes)-256*MIB)
+    for tile in dict.fromkeys((target,min(target,512),min(target,256))):
+        estimate=4*(tokens*hidden+hidden*tile+tokens*tile+target+1)+64*MIB
+        if estimate<=budget:
+            return tile,estimate
+    return 0,0
+
+
+@contextmanager
+def fp32_matmul():
+    # Torch's newest precision controls cannot be mixed with its legacy
+    # allow_tf32 flag. Preserve the applicable setting even after errors.
+    backend=torch.backends.cuda.matmul
+    if hasattr(backend,"fp32_precision"):
+        previous=backend.fp32_precision
+        backend.fp32_precision="ieee"
+        try:
+            yield
+        finally:
+            backend.fp32_precision=previous
+    else:
+        previous=backend.allow_tf32
+        backend.allow_tf32=False
+        try:
+            yield
+        finally:
+            backend.allow_tf32=previous
 
 
 @lru_cache(maxsize=2)
@@ -321,9 +410,8 @@ class H3Adapter:
         idx = torch.tensor(selection, dtype=torch.long)
         began=perf_counter()
         x = torch.cat([features[i].index_select(1, idx) for i in LAYERS], dim=-1)
-        mapped = self.key.project(x, self.strength)
-        LOG.info("Qwen4 H3 CPU projection: %d target tokens in %.3fs",
-                 len(selection),perf_counter()-began)
+        mapped = self.key.project(x, self.strength, device=device)
+        LOG.info("Qwen4 H3 projection total (including feature packing): %.3fs",perf_counter()-began)
         if self.sink is not None and self.strength > 0 and mapped.shape[1] >= 2:
             if mapped[:, 0].square().mean().sqrt().item() < 50:
                 mapped[:, 0] = self.sink
