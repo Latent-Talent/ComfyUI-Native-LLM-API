@@ -7,6 +7,53 @@ except ImportError:
 
 @unittest.skipIf(torch is None, "PyTorch unavailable")
 class H3Tests(unittest.TestCase):
+    def test_target_tokenizer_namespace_and_regular_packages(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from qwen4.h3_pk import target_tokenizer_dirs
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing"
+            package = root / "text_encoders"
+            tok = package / "qwen25_tokenizer"
+            tok.mkdir(parents=True)
+            namespace = SimpleNamespace(__file__=None, __path__=[str(missing), str(package)])
+            regular = SimpleNamespace(__file__=str(package / "__init__.py"), __path__=[str(package)])
+            self.assertEqual(list(target_tokenizer_dirs(namespace)), [tok.resolve()])
+            self.assertEqual(list(target_tokenizer_dirs(regular)), [tok.resolve()])
+            self.assertEqual(list(target_tokenizer_dirs(SimpleNamespace(__file__=None))), [])
+
+    def test_target_tokenizer_loads_namespace_package_offline(self):
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import Mock, patch
+        from qwen4.h3_pk import target_tokenizer
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "qwen25_tokenizer").mkdir()
+            package = ModuleType("comfy.text_encoders")
+            package.__file__ = None
+            package.__path__ = [str(root)]
+            comfy = ModuleType("comfy")
+            comfy.text_encoders = package
+            loader = Mock()
+            sentinel = object()
+            loader.from_pretrained.return_value = sentinel
+            transformers = SimpleNamespace(AutoTokenizer=loader)
+            target_tokenizer.cache_clear()
+            try:
+                with patch.dict(sys.modules, {"comfy": comfy, "comfy.text_encoders": package,
+                                              "transformers": transformers}):
+                    self.assertIs(target_tokenizer(), sentinel)
+                    loader.from_pretrained.assert_called_once_with(
+                        str(root.resolve() / "qwen25_tokenizer"),
+                        use_fast=True, local_files_only=True)
+            finally:
+                target_tokenizer.cache_clear()
+
     def test_forced_segmentation(self):
         from qwen4.h3_pk import forced_ids
         class Target:

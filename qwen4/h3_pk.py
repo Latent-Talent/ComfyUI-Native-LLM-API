@@ -39,21 +39,48 @@ def forced_ids(text, target, donor):
     return donor_ids, selection
 
 
+def target_tokenizer_dirs(package):
+    """Handle both ordinary and PEP 420 namespace packages."""
+    roots = []
+    filename = getattr(package, "__file__", None)
+    if filename:
+        roots.append(Path(filename).resolve().parent)
+    roots.extend(Path(p).resolve() for p in (getattr(package, "__path__", None) or ()))
+    for root in dict.fromkeys(roots):
+        candidate = root / "qwen25_tokenizer"
+        if candidate.is_dir():
+            yield candidate
+
+
 @lru_cache(maxsize=1)
 def target_tokenizer():
     from transformers import AutoTokenizer
     import comfy.text_encoders
-    root = Path(comfy.text_encoders.__file__).resolve().parent / "qwen25_tokenizer"
-    if root.is_dir():
+    for root in target_tokenizer_dirs(comfy.text_encoders):
         try:
-            return AutoTokenizer.from_pretrained(str(root), use_fast=True, local_files_only=True)
-        except (ValueError, OSError, ImportError):
-            from transformers import Qwen2TokenizerFast
-            return Qwen2TokenizerFast(vocab_file=str(root / "vocab.json"),
-                                      merges_file=str(root / "merges.txt"))
-    return AutoTokenizer.from_pretrained("Qwen/Qwen3-VL-32B-Instruct",
-                                         use_fast=True, local_files_only=True)
-
+            tokenizer = AutoTokenizer.from_pretrained(str(root), use_fast=True, local_files_only=True)
+        except (ValueError, OSError, ImportError, TypeError):
+            if not (root / "vocab.json").is_file() or not (root / "merges.txt").is_file():
+                continue
+            try:
+                from transformers import Qwen2TokenizerFast
+                tokenizer = Qwen2TokenizerFast(vocab_file=str(root / "vocab.json"),
+                                               merges_file=str(root / "merges.txt"))
+            except (ValueError, OSError, ImportError, TypeError) as exc:
+                LOG.warning("Qwen4 H3 local tokenizer at %s unavailable: %s", root, exc)
+                continue
+        LOG.info("Qwen4 H3 target tokenizer: %s", root)
+        return tokenizer
+    try:
+        tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-VL-32B-Instruct",
+                                                  use_fast=True, local_files_only=True)
+    except (ValueError, OSError, ImportError, TypeError) as exc:
+        raise RuntimeError(
+            "Qwen4 H3 needs ComfyUI's local qwen25_tokenizer or a locally cached "
+            "Qwen/Qwen3-VL-32B-Instruct tokenizer (no model weights required)."
+        ) from exc
+    LOG.info("Qwen4 H3 target tokenizer: local Hugging Face cache")
+    return tokenizer
 
 def tokenize(text, donor):
     ids, selection = forced_ids(str(text), target_tokenizer(), donor)
