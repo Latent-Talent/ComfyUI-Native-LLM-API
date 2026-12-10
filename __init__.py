@@ -157,12 +157,14 @@ class NativeLLMAPIOutput:
 from .qwen4.converter_node import Qwen4W3A8Converter
 from .qwen4.loader_node import Qwen4CLIPLoader
 from .qwen4.benchmark_node import Qwen4Benchmark
+from .qwen4.h3_pk_node import Qwen4H3PatchCLIP
 
 
 NODE_CLASS_MAPPINGS = {
     "Qwen4W3A8Converter": Qwen4W3A8Converter,
     "Qwen4CLIPLoader": Qwen4CLIPLoader,
     "Qwen4Benchmark": Qwen4Benchmark,
+    "Qwen4H3PatchCLIP": Qwen4H3PatchCLIP,
     "NativeLLMAPITextGenerate": NativeLLMAPITextGenerate,
     "NativeLLMAPIOutput": NativeLLMAPIOutput,
 }
@@ -170,6 +172,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Qwen4W3A8Converter": "Qwen4 W3A8 Converter",
     "Qwen4CLIPLoader": "Qwen4 CLIP Loader",
     "Qwen4Benchmark": "Qwen4 Benchmark",
+    "Qwen4H3PatchCLIP": "Qwen4 H3 Patch CLIP",
     "NativeLLMAPITextGenerate": "Native LLM API Generate Text",
     "NativeLLMAPIOutput": "Native LLM API Output",
 }

@@ -774,8 +774,66 @@ class Qwen4TextEncoder(nn.Module):
             with self.host_ple.prepare(ids, previous, cache, device, prepared=prepared) as stats:
                 yield stats
 
+    @torch.no_grad()
+    def extract_conditioning_layers(self, tokens, layers, device, patcher, pairs=None, lora_scale=0.):
+        """Text-only, chunked native prefill; no LM head, decoding or MTP."""
+        import comfy.model_management as mm
+        from .h3_pk import capture_layers, lora_hooks
+        from .memory import prefill_row_cache_mode
+        from .grouped_experts import prefill_gemm_mode
+        from .host_ple import PrefillPipeline
+        from .prefill_quant import shared_quant_context
+        from .prefill_delta import prefill_delta_context
+        from .media import MEDIA_KEY
+        if MEDIA_KEY in tokens:
+            raise ValueError("Qwen4 H3 v5 conditioning is text-only")
+        ids = token_ids(tokens)
+        device = torch.device(device)
+        if not ids or len(ids) > self.config.max_position_embeddings:
+            raise ValueError("Invalid Qwen4 conditioning context length")
+        assert_execution_ready(self, device, patcher.is_dynamic())
+        model = self.transformer
+        if any(i < 0 or i > len(model.layers) for i in layers):
+            raise ValueError("Invalid Qwen4 hidden-layer selection")
+        chunk = max(1, self.prefill_chunk_size)
+        collected = {i: [] for i in layers}
+        captures = {}
+        started = perf_counter()
+        with self.cache_context(self.config, len(ids), device, model.layers) as cache, \
+                prefill_row_cache_mode(self.prefill_row_cache), prefill_gemm_mode(self.prefill_gemm), \
+                PrefillPipeline(self.host_ple, ids, chunk,
+                                self.prefill_pipeline and device.type == "cuda") as pipeline, \
+                shared_quant_context(model, self.prefill_shared_quant, device), \
+                prefill_delta_context(model, self.prefill_deltanet, device), \
+                lora_hooks(model, pairs or {}, lora_scale), \
+                capture_layers(model, layers, self.config.hidden_size, self.config.hc_count, captures):
+            for start in range(0, len(ids), chunk):
+                mm.throw_exception_if_processing_interrupted()
+                part = ids[start:start+chunk]
+                prev_len = self.host_ple.context_len if self.host_ple is not None else 0
+                prev = ids[max(0, start-prev_len):start]
+                x = torch.tensor([part], dtype=torch.long, device=device)
+                captures.clear()
+                with self.prepare_ple(part, prev, cache, device, prepared=pipeline.take(start)):
+                    embedding = model.embed_tokens
+                    if isinstance(embedding, CPUEmbedding):
+                        selected = embedding.table.lookup(torch.tensor([part], dtype=torch.long),
+                                                          device, embedding.dtype)
+                        out = model(inputs_embeds=selected, ple_input_ids=x, cache=cache, use_cache=True)
+                    else:
+                        out = model(input_ids=x, cache=cache, use_cache=True)
+                    cache = out.cache
+                if set(captures) != set(layers):
+                    raise RuntimeError("Native Qwen4 prefill did not capture all requested layers")
+                for i in layers:
+                    collected[i].append(captures[i])
+        elapsed = perf_counter() - started
+        LOG.info("Qwen4 H3 conditioning prefill: %d donor tokens in %.3fs (%.2f tokens/s)",
+                 len(ids), elapsed, len(ids)/max(elapsed, 1e-9))
+        return {i: torch.cat(parts, dim=1) for i, parts in collected.items()}
+
     def encode_token_weights(self, tokens):
-        raise NotImplementedError("Qwen4 currently supports Generate Text, not diffusion conditioning")
+        raise NotImplementedError("Use Qwen4 H3 Patch CLIP for MiniMax H3 diffusion conditioning")
 
     @torch.no_grad()
     def generate(self, tokens, do_sample=True, max_length=256, temperature=1., top_k=50,
@@ -1288,9 +1346,60 @@ def build_clip(path, arguments, force_full=False):
             if hasattr(self, "_qwen4_execution_options"):
                 result._qwen4_execution_options = dict(self._qwen4_execution_options)
             attach_host_accounting(result.patcher)
+            if hasattr(self, "_qwen4_h3_adapter"):
+                result._qwen4_h3_adapter = self._qwen4_h3_adapter
             return result
 
+        def with_h3_adapter(self, adapter):
+            result = self.clone()
+            result._qwen4_h3_adapter = adapter
+            return result
+
+        def tokenize(self, text, return_word_ids=False, **kwargs):
+            if getattr(self, "_qwen4_h3_adapter", None) is None:
+                return super().tokenize(text, return_word_ids=return_word_ids, **kwargs)
+            from .h3_pk import tokenize
+            # v5 is a text-only adapter. H3's own VAE handles reference images,
+            # as in the published text-only workflow.
+            return tokenize(text, self.tokenizer.backend)
+
+        def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):
+            adapter = getattr(self, "_qwen4_h3_adapter", None)
+            if adapter is None:
+                return super().encode_from_tokens(tokens, return_pooled=return_pooled,
+                                                  return_dict=return_dict)
+            from .loader_settings import scoped_execution_options
+            runtime = self.cond_stage_model
+            store = getattr(runtime.transformer, "_qwen4_native_store", None)
+            with runtime.generation_lock, (store.use() if store is not None else nullcontext()), scoped_execution_options(
+                    runtime, getattr(self, "_qwen4_execution_options", {}),
+                    dynamic=self.patcher.is_dynamic()):
+                runtime.reset_clip_options()
+                self._qwen4_max_length = 0
+                try:
+                    self.load_model(tokens)
+                    device = self.patcher.load_device
+                    with mm.cuda_device_context(device):
+                        cond, pooled, extra = adapter.conditioning(runtime, tokens, device, self.patcher)
+                    if return_dict:
+                        result = {"cond": cond, "pooled_output": pooled, **extra}
+                        self.add_hooks_to_dict(result)
+                        return result
+                    return (cond, pooled) if return_pooled else cond
+                finally:
+                    self.__dict__.pop("_qwen4_max_length", None)
+                    if self.patcher.is_dynamic() and hasattr(self.patcher, "set_in_use_by_current_prompt"):
+                        self.patcher.set_in_use_by_current_prompt(False)
+                    runtime.reset_clip_options()
+
+        def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
+            if getattr(self, "_qwen4_h3_adapter", None) is not None and self.patcher.forced_hooks is not None and self.use_clip_schedule:
+                raise NotImplementedError("Scheduled CLIP hooks are not supported by Qwen4 H3 conditioning")
+            return super().encode_from_tokens_scheduled(tokens, *args, **kwargs)
+
         def generate(self, tokens, *args, **kwargs):
+            if getattr(self, "_qwen4_h3_adapter", None) is not None:
+                raise ValueError("Use the original unpatched Qwen4 CLIP for text generation")
             runtime = self.cond_stage_model
             # CLIP clones may share the same runtime/options; serialize generation.
             from .loader_settings import override_mtp, scoped_execution_options, stock_auto_mtp, stock_mtp_requested

@@ -814,3 +814,26 @@ native graph capture. Packed/masked inputs and MTP rollback remain on
 the reference implementation. Set `decode_deltanet=reference` for a
 controlled comparison. Look for `Qwen4 decode DeltaNet` in request
 completion; Python dispatch counters do not include graph replays.
+
+
+## MiniMax H3 — published Qwen4 v5 Plato's Key (experimental)
+
+Use native **Load CLIP** or **Qwen4 CLIP Loader** → **Qwen4 H3 Patch CLIP**
+→ existing H3 conditioning nodes. Do not apply the external H3 patch node a
+second time. Keep an unpatched branch of the original CLIP for Generate Text.
+The H3 patch uses a clone and scopes the bundled TE-LoRA to conditioning only.
+
+Download the published text-only v5 key from
+https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/Qwen4/minimax_h3_32b_pk_lora_qwen4_35b_a3b_w4a8.safetensors
+into `models/clip_projections/`. For default token-0 sink injection, install
+ComfyUI-H3-Text-Encoders or copy its `keys/h3_qwen32b_token0_sink.safetensors`
+into that same directory. Start with both strengths 1.0. No second encoder
+or Qwen3-VL-32B weights are needed; a local Qwen target tokenizer is required.
+
+The v5 key was calibrated on W4A8 GPTQ, not the native W3A8 Uncensored
+conversion. Output quality, exact numerical parity and GPU performance
+remain to be measured. Text-only conditioning leaves H3 reference imagery
+to its VAE; no Qwen4 vision projection is applied. The adapter rejects
+missing/bypassed LoRA modules instead of silently producing unadapted
+conditioning. Scheduled CLIP hooks are not supported. CPU projection is
+float32 and tiled to bound scratch use.
