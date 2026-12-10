@@ -82,8 +82,9 @@ def projection_groups(model):
 
 
 class NativeSharedGemm:
-    def __init__(self,backend,ops):
+    def __init__(self,backend,ops,validate_new=True):
         self.backend,self.ops=backend,ops
+        self.validate_new=validate_new
         self.cache=SharedActivation()
         self.stats=Counter()
 
@@ -107,6 +108,14 @@ class NativeSharedGemm:
                 or b._DISABLE_CUTLASS_INT8
                 or k>b._CONVROT_FUSED_MAX_K
                 or not b._convrot_fused_shared_memory_fits(x.reshape(-1,k),k,256)):
+            return original(x)
+        # Short conditioning requests should not execute both the native
+        # and experimental projection on every cold module. Already-verified
+        # modules still reuse activations; otherwise execute the native path.
+        signature=(x.device,x.dtype)
+        checked=getattr(mod,"_qwen4_shared_quant_checked",set())
+        if not self.validate_new and signature not in checked:
+            self.stats["native_unverified"]+=1
             return original(x)
         expected=None
         try:
@@ -152,7 +161,7 @@ class NativeSharedGemm:
 
 
 @contextmanager
-def shared_quant_context(model,enabled,device):
+def shared_quant_context(model,enabled,device,*,validate_new=True):
     if not enabled or device.type!="cuda":
         yield Counter()
         return
@@ -169,7 +178,7 @@ def shared_quant_context(model,enabled,device):
         LOG.info("Qwen4 shared quantization unavailable: %s",exc)
         yield Counter()
         return
-    engine=NativeSharedGemm(b,ops)
+    engine=NativeSharedGemm(b,ops,validate_new=validate_new)
     originals=[]
     seen=set()
     try:

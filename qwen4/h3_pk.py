@@ -8,6 +8,7 @@ import logging
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from time import perf_counter
 
 import torch
 from torch.nn import functional as F
@@ -188,7 +189,9 @@ def capture_layers(model, layers, hidden, streams, result):
                 raise RuntimeError("Unexpected Qwen4 layer output")
             if index != len(model.layers):
                 value = collapse_hidden(value, hidden, streams, embedding=index == 0)
-            result[index] = value.detach().to(device="cpu", dtype=torch.float32)
+            # Keep each small collapsed tap on the execution device until
+            # the chunk completes. Avoid ten blocking device-to-host copies.
+            result[index] = value.detach().contiguous()
 
         if 0 in layers:
             handles.append(model.layers[0].register_forward_pre_hook(
@@ -208,8 +211,33 @@ def capture_layers(model, layers, hidden, streams, result):
             handle.remove()
 
 
+def collect_chunk(captures, layers):
+    """One transfer per prefill chunk, with the original FP32 feature contract."""
+    return torch.stack([captures[i] for i in layers], dim=0).to(device="cpu", dtype=torch.float32)
+
+
+def stage_lora_factors(pairs, device, dtype):
+    """Pack factors on CPU, upload in one operation and return shape views.
+    The allocation lives only for the request, never in shared VRAM caches."""
+    if not pairs:
+        return {}
+    flattened=[]
+    shapes=[]
+    for name, (a,b) in pairs.items():
+        shapes.extend(((name, a.shape, a.numel()), (name, b.shape, b.numel())))
+        flattened.extend((a.detach().reshape(-1).to(device="cpu",dtype=dtype),
+                          b.detach().reshape(-1).to(device="cpu",dtype=dtype)))
+    packed=torch.cat(flattened).to(device=device, non_blocking=True)
+    result={}
+    offset=0
+    for name, shape, size in shapes:
+        result.setdefault(name,[]).append(packed[offset:offset+size].view(shape))
+        offset+=size
+    return result
+
+
 @contextmanager
-def lora_hooks(model, pairs, scale):
+def lora_hooks(model, pairs, scale, *, device=None, dtype=None):
     """Scoped residuals on existing quantized linears; never merge weights."""
     if not scale:
         yield
@@ -227,20 +255,29 @@ def lora_hooks(model, pairs, scale):
             raise ValueError("H3 LoRA module dimensions do not match: " + name)
         matched[mod] = (name, a, b)
     handles, invoked, device_factors = [], set(), {}
+    stats={"modules":len(matched),"staging_ms":0.,"uploads":0,"calls":0}
+    def factors_for(device,dtype):
+        signature=(torch.device(device),dtype)
+        if signature not in device_factors:
+            began=perf_counter()
+            device_factors[signature]=stage_lora_factors(pairs,*signature)
+            stats["uploads"]+=1
+            stats["staging_ms"]+=(perf_counter()-began)*1000
+        return device_factors[signature]
     try:
+        if device is not None and dtype is not None:
+            factors_for(device,dtype)
         for mod, (name, a, b) in matched.items():
             def hook(m, args, output, name=name, a=a, b=b):
                 if not args or not isinstance(args[0], torch.Tensor) or not isinstance(output, torch.Tensor):
                     raise RuntimeError("H3 LoRA did not receive linear tensors: " + name)
                 x = args[0]
-                cache_key = (name, x.device, x.dtype)
-                if cache_key not in device_factors:
-                    device_factors[cache_key] = (a.to(x), b.to(x))
-                da, db = device_factors[cache_key]
+                da, db = factors_for(x.device,x.dtype)[name]
                 invoked.add(name)
+                stats["calls"]+=1
                 return output + (F.linear(F.linear(x, da), db) * scale).to(output.dtype)
             handles.append(mod.register_forward_hook(hook))
-        yield
+        yield stats
         missed = set(pairs) - invoked
         if missed:
             raise RuntimeError("H3 LoRA bypassed by runtime: " + ", ".join(sorted(missed)))
@@ -282,8 +319,11 @@ class H3Adapter:
             tokens, LAYERS, device, patcher, self.key.pairs,
             self.key.lora_scale * self.lora_strength)
         idx = torch.tensor(selection, dtype=torch.long)
+        began=perf_counter()
         x = torch.cat([features[i].index_select(1, idx) for i in LAYERS], dim=-1)
         mapped = self.key.project(x, self.strength)
+        LOG.info("Qwen4 H3 CPU projection: %d target tokens in %.3fs",
+                 len(selection),perf_counter()-began)
         if self.sink is not None and self.strength > 0 and mapped.shape[1] >= 2:
             if mapped[:, 0].square().mean().sqrt().item() < 50:
                 mapped[:, 0] = self.sink

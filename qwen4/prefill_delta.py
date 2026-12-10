@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from types import MethodType
 from collections import Counter
 import logging
+from time import perf_counter
 import torch
 import torch.nn.functional as F
 
@@ -29,7 +30,12 @@ def check_chunk_parity(actual, expected):
             raise AssertionError("FLA relative RMS error exceeds 1.2%")
 
 
-def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats,recurrent_step=False):
+def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats,recurrent_step=False,
+                          conditioning_geometries=None):
+    """Use ordinary full checks by default; H3 short prefill may use a
+    separate bounded validation policy (one full layer per geometry plus
+    causal-prefix output AND recurrent-state checks on other layers)."""
+
     # Validate independently on initial and continued chunks for each layer.
     key=(q.dtype,q.device,q.shape[2:],v.shape[2:],state is None)
     if recurrent_step:
@@ -38,7 +44,11 @@ def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats,recu
     failed=getattr(module,"_qwen4_fla_failed",set())
     kw=dict(g=g,beta=beta,initial_state=state,output_final_state=True,
             use_qk_l2norm_in_kernel=True)
-    if key in failed:
+    short_policy=conditioning_geometries is not None and not recurrent_step
+    geometry=(*key, q.shape[1])
+    sampled=getattr(module,"_qwen4_fla_h3_sampled",set())
+    h3_failed=getattr(module,"_qwen4_fla_h3_failed",set())
+    if key in failed or (short_policy and geometry in h3_failed):
         stats["reference"]+=1
         return reference(q,k,v,**kw)
     # All validation must finish during ordinary warmup, before graph
@@ -51,20 +61,51 @@ def chunk_with_validation(module, fast, reference, q,k,v,g,beta,state,stats,recu
         # The reference does not mutate the initial state. FLA's public
         # contract also returns a new state rather than updating h0.
         actual=fast(q.contiguous(),k.contiguous(),v.contiguous(),**kw)
+        if key in checked and short_policy:
+            conditioning_geometries.add(geometry)
         if key not in checked:
-            expected=reference(q,k,v,**kw)
-            check_chunk_parity(actual,expected)
-            checked.add(key)
-            module._qwen4_fla_checked=checked
-            stats["verified"]+=1
+            use_sample=(short_policy and q.shape[1]>64 and geometry in conditioning_geometries)
+            if not use_sample or geometry not in sampled:
+                began=perf_counter() if short_policy else 0.
+                if use_sample:
+                    # Recurrence is causal. Probe the actual first 64 tokens
+                    # with the real initial state, compare the full launch's
+                    # prefix and validate the probe's final recurrent state.
+                    # Never promote this check to the generation/full flag.
+                    n=64
+                    q0,k0,v0=(t[:,:n].contiguous() for t in (q,k,v))
+                    probe_kw={**kw,"g":g[:,:n].contiguous(),"beta":beta[:,:n].contiguous()}
+                    probe=fast(q0,k0,v0,**probe_kw)
+                    wanted=reference(q0,k0,v0,**probe_kw)
+                    check_chunk_parity(probe,wanted)
+                    torch.testing.assert_close(actual[0][:,:n],wanted[0],rtol=.025,atol=.003)
+                    if actual[1] is None or actual[1].shape!=wanted[1].shape or actual[1].dtype!=wanted[1].dtype:
+                        raise AssertionError("H3 FLA final state geometry mismatch")
+                    sampled.add(geometry)
+                    module._qwen4_fla_h3_sampled=sampled
+                    stats["sampled_verified"]+=1
+                else:
+                    expected=reference(q,k,v,**kw)
+                    check_chunk_parity(actual,expected)
+                    checked.add(key)
+                    module._qwen4_fla_checked=checked
+                    stats["verified"]+=1
+                    if short_policy:
+                        conditioning_geometries.add(geometry)
+                if short_policy:
+                    stats["validation_ms"]+=round((perf_counter()-began)*1000,3)
         stats["fla"]+=1
         return actual
     except Exception as exc:
         from .kernel_errors import fatal_cuda_error
         if fatal_cuda_error(exc) or capturing:
             raise
-        failed.add(key)
-        module._qwen4_fla_failed=failed
+        if short_policy and expected is None:
+            h3_failed.add(geometry)
+            module._qwen4_fla_h3_failed=h3_failed
+        else:
+            failed.add(key)
+            module._qwen4_fla_failed=failed
         stats["fallback"]+=1
         LOG.warning("Qwen4 FLA %s rejected at layer %s: %s",
                     "decode" if recurrent_step else "prefill",module.layer_idx,
@@ -236,7 +277,8 @@ def block_recurrence(module,fast,ref,q,k,v,g,beta,state,stats):
     return baseline
 
 
-def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,recurrent_step=False,recording_pair=False,single_pair=False,recording_block=False):
+def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,recurrent_step=False,recording_pair=False,single_pair=False,recording_block=False,
+                      conditioning_geometries=None):
     # Mirrors pinned Qwen4MoeTextGatedDeltaNet.forward for seq_len>1,
     # ordinary (non-recording) cache, no packed/variable-length inputs.
     b,t,_=hidden_states.shape
@@ -281,7 +323,8 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
     else:
         reference=ref.torch_recurrent_gated_delta_rule if recurrent_step else ref.torch_chunk_gated_delta_rule
         y,state=chunk_with_validation(module,fast,reference,
-                                        q,k,v,g,beta,recurrent,stats,recurrent_step=recurrent_step)
+                                        q,k,v,g,beta,recurrent,stats,recurrent_step=recurrent_step,
+                                        conditioning_geometries=conditioning_geometries)
     if not inplace:
         cache.update_recurrent_state(state,module.layer_idx)
     y=module.norm(y.reshape(-1,module.head_v_dim),z.reshape(-1,module.head_v_dim))
@@ -289,8 +332,10 @@ def _ordinary_prefill(module,hidden_states,cache,attention_mask,kwargs,fast,ref,
 
 
 @contextmanager
-def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=False,single_pair=False,recording_block=False):
+def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=False,single_pair=False,recording_block=False,
+                          *,conditioning=False):
     stats=Counter()
+    conditioning_geometries=set() if conditioning and not recurrent_step else None
     if mode!="fla" or device.type!="cuda":
         yield stats
         return
@@ -344,7 +389,8 @@ def prefill_delta_context(model,mode,device,recurrent_step=False,recording_pair=
                     stats["reference"]+=1
                     return _original(hidden_states,cache=cache,attention_mask=attention_mask,**kwargs)
                 return _ordinary_prefill(self,hidden_states,cache,attention_mask,kwargs,fast,ref,stats,
-                                         recurrent_step=recurrent_step,recording_pair=pair,single_pair=single_pair,recording_block=block)
+                                         recurrent_step=recurrent_step,recording_pair=pair,single_pair=single_pair,recording_block=block,
+                                         conditioning_geometries=conditioning_geometries)
             mod.forward=MethodType(wrapped,mod)
         yield stats
     finally:

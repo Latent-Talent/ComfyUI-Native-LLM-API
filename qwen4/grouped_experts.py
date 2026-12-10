@@ -22,7 +22,7 @@ try:
 except ImportError:
     triton = None
 
-_PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default=False)
+_PREFILL_TUNE = ContextVar("qwen4_prefill_tune", default="baseline")
 _PAIR_GEMM = ContextVar("qwen4_mtp_pair_gemm",default=False)
 _PAIR_FUSED = ContextVar("qwen4_mtp_pair_fused",default=False)
 _PAIR_REUSE = ContextVar("qwen4_mtp_pair_reuse",default=False)
@@ -107,7 +107,9 @@ _DECODE_TILE_CANDIDATES = (_DECODE_BASE_TILE, (4,64,4), (8,32,4),
 
 @contextmanager
 def prefill_gemm_mode(mode):
-    token = _PREFILL_TUNE.set(mode == "tuned")
+    if mode not in ("baseline", "tuned", "cached"):
+        raise ValueError("Unknown prefill GEMM policy")
+    token = _PREFILL_TUNE.set(mode)
     try:
         yield
     finally:
@@ -922,13 +924,14 @@ def _launch(xq, xs, weight, bank, route, ids, output, group, first, topk, plan=N
         # Multi-page banks only write part of output, so whole-output parity
         # and timing are restricted to whole banks. Bucket batch length to
         # amortize tuning across layers and requests.
-        if (tune and _PREFILL_TUNE.get() and bank.num_experts==route.shape[0]
+        if (tune and _PREFILL_TUNE.get() in ("tuned", "cached") and bank.num_experts==route.shape[0]
                 and ids.shape[0]>=64 and not torch.cuda.is_current_stream_capturing()):
             key=(str(xq.device),k,n,bits,rel_fp8,str(channel.dtype),str(output.dtype),
                  route.shape[0],topk,first,(ids.shape[0]-1).bit_length(),tuning_policy())
             tile=_GEMM_TILES.get(key)
             if tile is None:
-                tile=_tune_gemm(launch,output,key)
+                tile=(_tune_gemm(launch,output,key) if _PREFILL_TUNE.get()=="tuned"
+                      else _BASE_TILE)
         launch(tile)
         return
     if rel_fp8 and xq.is_contiguous() and not getattr(bank, "_qwen4_dp4a_failed", False):

@@ -837,3 +837,23 @@ to its VAE; no Qwen4 vision projection is applied. The adapter rejects
 missing/bypassed LoRA modules instead of silently producing unadapted
 conditioning. Scheduled CLIP hooks are not supported. CPU projection is
 float32 and tiled to bound scratch use.
+
+
+### H3 short-prompt latency policy
+
+For up to 512 donor tokens, the H3 adapter uses cached expert GEMM tiles
+(or the verified baseline), native projections for cold/unverified shared
+INT8 modules, and bounded FLA parity checks: one full check per geometry
+then per-layer 64-token causal-prefix and probe-state validation. Sampled
+checks do not certify the full continuation state and never mark the
+ordinary LLM generation validation flags. Failed checks fall back to the
+full reference. Longer H3 prompts and ordinary text generation keep their
+existing full validation policy. This is a latency/validation tradeoff
+pending real-checkpoint numerical and video-quality evaluation.
+
+Ten taps now remain on the execution device until a single stacked CPU
+transfer per chunk; LoRA factors are packed and uploaded together per
+device/dtype, scoped to each request. Logs break out PLE host I/O/wait,
+forward CUDA interval (including submission gaps), capture synchronization,
+kernel validation statistics, LoRA staging and CPU projection. No persistent
+extra GPU weights, no allocator flags.

@@ -778,7 +778,7 @@ class Qwen4TextEncoder(nn.Module):
     def extract_conditioning_layers(self, tokens, layers, device, patcher, pairs=None, lora_scale=0.):
         """Text-only, chunked native prefill; no LM head, decoding or MTP."""
         import comfy.model_management as mm
-        from .h3_pk import capture_layers, lora_hooks
+        from .h3_pk import capture_layers, collect_chunk, lora_hooks
         from .memory import prefill_row_cache_mode
         from .grouped_experts import prefill_gemm_mode
         from .host_ple import PrefillPipeline
@@ -799,13 +799,20 @@ class Qwen4TextEncoder(nn.Module):
         collected = {i: [] for i in layers}
         captures = {}
         started = perf_counter()
+        # H3 is typically a short, latency-sensitive single prefill rather
+        # than a long decode session over which cold tuning is amortized.
+        short=len(ids)<=512
+        gemm_policy="cached" if short and self.prefill_gemm=="tuned" else self.prefill_gemm
+        LOG.info("Qwen4 H3 prefill policy: tokens=%d gemm=%s shared_quant=%s delta_validation=%s resident_weights=%.2f GiB",
+                 len(ids),gemm_policy,"verified_only" if short else "full",
+                 "full_geometry_plus_prefix" if short else "full",patcher.loaded_size()/(1<<30))
         with self.cache_context(self.config, len(ids), device, model.layers) as cache, \
-                prefill_row_cache_mode(self.prefill_row_cache), prefill_gemm_mode(self.prefill_gemm), \
+                prefill_row_cache_mode(self.prefill_row_cache), prefill_gemm_mode(gemm_policy), \
                 PrefillPipeline(self.host_ple, ids, chunk,
                                 self.prefill_pipeline and device.type == "cuda") as pipeline, \
-                shared_quant_context(model, self.prefill_shared_quant, device), \
-                prefill_delta_context(model, self.prefill_deltanet, device), \
-                lora_hooks(model, pairs or {}, lora_scale), \
+                shared_quant_context(model, self.prefill_shared_quant, device,validate_new=not short) as quant_stats, \
+                prefill_delta_context(model, self.prefill_deltanet, device,conditioning=short) as delta_stats, \
+                lora_hooks(model, pairs or {}, lora_scale,device=device,dtype=self.dtype) as lora_stats, \
                 capture_layers(model, layers, self.config.hidden_size, self.config.hc_count, captures):
             for start in range(0, len(ids), chunk):
                 mm.throw_exception_if_processing_interrupted()
@@ -814,7 +821,14 @@ class Qwen4TextEncoder(nn.Module):
                 prev = ids[max(0, start-prev_len):start]
                 x = torch.tensor([part], dtype=torch.long, device=device)
                 captures.clear()
-                with self.prepare_ple(part, prev, cache, device, prepared=pipeline.take(start)):
+                chunk_started=perf_counter()
+                with self.prepare_ple(part, prev, cache, device, prepared=pipeline.take(start)) as ple_stats:
+                    forward_started=perf_counter()
+                    gpu_start=gpu_end=None
+                    if device.type=="cuda":
+                        gpu_start=torch.cuda.Event(enable_timing=True)
+                        gpu_end=torch.cuda.Event(enable_timing=True)
+                        gpu_start.record(torch.cuda.current_stream(device))
                     embedding = model.embed_tokens
                     if isinstance(embedding, CPUEmbedding):
                         selected = embedding.table.lookup(torch.tensor([part], dtype=torch.long),
@@ -823,10 +837,24 @@ class Qwen4TextEncoder(nn.Module):
                     else:
                         out = model(input_ids=x, cache=cache, use_cache=True)
                     cache = out.cache
+                    if gpu_end is not None:
+                        gpu_end.record(torch.cuda.current_stream(device))
+                forward_submit=perf_counter()-forward_started
                 if set(captures) != set(layers):
                     raise RuntimeError("Native Qwen4 prefill did not capture all requested layers")
-                for i in layers:
-                    collected[i].append(captures[i])
+                copy_started=perf_counter()
+                packed=collect_chunk(captures,layers)
+                copy_wall=perf_counter()-copy_started
+                gpu_ms=gpu_start.elapsed_time(gpu_end) if gpu_end is not None else 0.
+                for index,i in enumerate(layers):
+                    collected[i].append(packed[index])
+                captures.clear()
+                LOG.info("Qwen4 H3 chunk %d: tokens=%d total=%.3fs forward_submit=%.3fs forward_cuda=%.1fms capture_sync=%.3fs PLE_host=%.1fms PLE_wait=%.1fms PLE_upload=%.1fms PLE_hits=%d PLE_reads=%d PLE_io=%s resident_weights=%.2f GiB",
+                         start//chunk+1,len(part),perf_counter()-chunk_started,forward_submit,gpu_ms,copy_wall,
+                         ple_stats["host_ms"],ple_stats["host_wait_ms"],ple_stats["enqueue_ms"],
+                         ple_stats["cache_hits"],ple_stats["backing_reads"],ple_stats["io"],patcher.loaded_size()/(1<<30))
+        LOG.info("Qwen4 H3 prefill diagnostics: delta=%s shared_quant=%s lora=%s",
+                 dict(delta_stats),dict(quant_stats),lora_stats or {})
         elapsed = perf_counter() - started
         LOG.info("Qwen4 H3 conditioning prefill: %d donor tokens in %.3fs (%.2f tokens/s)",
                  len(ids), elapsed, len(ids)/max(elapsed, 1e-9))

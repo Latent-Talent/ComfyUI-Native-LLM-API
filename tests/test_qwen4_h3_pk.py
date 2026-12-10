@@ -111,6 +111,60 @@ class H3Tests(unittest.TestCase):
                 pass
         self.assertFalse(m[0]._forward_hooks)
 
+    def test_capture_preserves_dtype_and_packs_once(self):
+        from qwen4.h3_pk import collect_chunk
+        a=torch.tensor([[[1.,2.]]],dtype=torch.bfloat16)
+        b=torch.tensor([[[3.,4.]]],dtype=torch.bfloat16)
+        result=collect_chunk({5:b,0:a},(0,5))
+        self.assertEqual(result.dtype,torch.float32)
+        torch.testing.assert_close(result,torch.tensor([[[[1.,2.]]],[[[3.,4.]]]]))
+
+    def test_lora_staging_matches_individual_factors(self):
+        from qwen4.h3_pk import stage_lora_factors
+        pairs={"a":(torch.randn(2,3),torch.randn(4,2)),
+               "b":(torch.randn(1,4),torch.randn(5,1))}
+        packed=stage_lora_factors(pairs,"cpu",torch.bfloat16)
+        for name,(a,b) in pairs.items():
+            torch.testing.assert_close(packed[name][0],a.bfloat16())
+            torch.testing.assert_close(packed[name][1],b.bfloat16())
+
+    def test_h3_bounded_delta_validation_and_generation_isolation(self):
+        from collections import Counter
+        from types import SimpleNamespace
+        from qwen4.prefill_delta import chunk_with_validation
+        q=torch.randn(1,128,2,4)
+        g=torch.zeros(1,128,2)
+        h=torch.zeros(1,2,4,4)
+        stats=Counter()
+        reference_sizes=[]
+        def reference(q,k,v,**kw):
+            reference_sizes.append(q.shape[1])
+            return v.clone(),kw["initial_state"]+q.shape[1]
+        def fast(q,k,v,**kw):
+            return v.clone(),kw["initial_state"]+q.shape[1]
+        first,second=SimpleNamespace(layer_idx=0),SimpleNamespace(layer_idx=1)
+        geometries=set()
+        for mod in (first,second):
+            actual=chunk_with_validation(mod,fast,reference,q,q,q,g,g,h,stats,
+                                         conditioning_geometries=geometries)
+            torch.testing.assert_close(actual[0],q)
+        self.assertEqual(reference_sizes,[128,64])
+        self.assertEqual(stats["verified"],1)
+        self.assertEqual(stats["sampled_verified"],1)
+        self.assertFalse(hasattr(second,"_qwen4_fla_checked"))
+        # The next ordinary LLM call must still perform its own full check.
+        chunk_with_validation(second,fast,reference,q,q,q,g,g,h,stats)
+        self.assertEqual(reference_sizes,[128,64,128])
+        bad=SimpleNamespace(layer_idx=2)
+        def incorrect(q,k,v,**kw):
+            output,state=fast(q,k,v,**kw)
+            return output+1,state
+        actual=chunk_with_validation(bad,incorrect,reference,q,q,q,g,g,h,stats,
+                                     conditioning_geometries=geometries)
+        torch.testing.assert_close(actual[0],q)
+        self.assertEqual(stats["fallback"],1)
+        self.assertFalse(hasattr(bad,"_qwen4_fla_failed"))
+
     def test_projection_strength(self):
         from qwen4.h3_pk import H3Key, TARGET
         k=H3Key.__new__(H3Key)
