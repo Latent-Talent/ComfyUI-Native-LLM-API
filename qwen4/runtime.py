@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from .expert_tiles import TILED_FORMAT
 from .bundle import CONFIG_META, read_manifest, read_asset, expert_group_state_dict
 from .streaming_compat import get_generation_reporter
 from .memory import CPUEmbeddingTable, ShardedCPUEmbedding
@@ -1337,8 +1338,8 @@ def build_clip(path, arguments, force_full=False):
     page_size = expert_chunk_size(mode, settings.get("expert_page_size"))
     with checkpoint_reader(path,dynamic=mode=="dynamic") as reader:
         manifest = read_manifest(reader)
-        if manifest["format"] != "qwen4-comfy-w3a8-v2":
-            raise ValueError("Qwen4 native loading requires the v2 converted expert-bank layout")
+        if manifest["format"] not in ("qwen4-comfy-w3a8-v2", TILED_FORMAT):
+            raise ValueError("Qwen4 native loading requires v2 or tiled v3 converted expert-bank layout")
         config_json = json.loads(reader.metadata()[CONFIG_META])
         config = refs.config.from_dict(config_json["text_config"])
         config._attn_implementation = "eager"

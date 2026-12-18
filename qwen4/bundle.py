@@ -5,6 +5,7 @@ The manifest and asset files live in the payload, not the header, so a large
 tokenizer cannot exceed safetensors' header-size limit. No asset is executed.
 """
 from pathlib import Path
+from .expert_tiles import TILED_FORMAT, LAYOUT, unpack_bank
 import json
 
 PREFIX = "__qwen4_bundle__."
@@ -66,7 +67,7 @@ def read_bytes(reader, name):
 
 def read_manifest(reader):
     result = json.loads(read_bytes(reader, MANIFEST))
-    if result.get("format") not in {"qwen4-comfy-w3a8-v1", "qwen4-comfy-w3a8-v2"}:
+    if result.get("format") not in {TILED_FORMAT, "qwen4-comfy-w3a8-v1", "qwen4-comfy-w3a8-v2"}:
         raise ValueError("Unsupported Qwen4 manifest format")
     return result
 
@@ -83,5 +84,12 @@ def read_asset(reader, relative, manifest=None):
 def expert_group_state_dict(reader, group):
     """Return one native ComfyUI MoEExperts group; routing IDs use expert_indices."""
     mapping = {"packed": "weight", "metadata": "comfy_quant"}
-    return {mapping.get(suffix, suffix): reader.get_tensor(key)
+    state = {mapping.get(suffix, suffix): reader.get_tensor(key)
             for suffix, key in group["tensors"].items()}
+    if "packed_layout" in group:
+        import torch
+        if group["packed_layout"] != LAYOUT:
+            raise ValueError("Unknown Qwen4 expert tile layout")
+        bits = {"w3a8":3, "w4a8":4}[group["precision"]]
+        state["weight"] = torch.from_numpy(unpack_bank(state["weight"].cpu().numpy(), bits))
+    return state

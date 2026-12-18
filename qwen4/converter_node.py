@@ -37,6 +37,8 @@ class Qwen4W3A8Converter:
             "dry_run": ("BOOLEAN", {"default": False, "tooltip": "Inspect source headers and required assets and estimate output size. Does not unload models, quantize weights, write files, or discard partial conversions. The estimate excludes higher-precision fallbacks and some overhead."}),
             "max_experts_per_batch": ("INT", {"default": 16, "min": 1, "max": 64, "step": 1, "tooltip": "Upper limit for adaptive GPU expert batches. Actual batch size depends on free VRAM and expert dimensions. Automatically retries smaller batches on CUDA OOM. Set 1 for conservative single-expert conversion. Does not change the quantization recipe."}),
             "restart_partial": ("BOOLEAN", {"default": False, "tooltip": "Off automatically resumes an interrupted conversion using identical source, settings and compatible software. Turn on only to discard the existing unfinished conversion for this output filename and start over. Never deletes the original model or a completed checkpoint."}),
+        }, "optional": {
+            "strata_tiles": ("BOOLEAN", {"default": False, "tooltip": "Experimental W3/W4 N16 K256 tile storage. Updated native loader restores canonical bytes on CPU. No direct Strata CUDA support yet."}),
         }}
 
     RETURN_TYPES = ("STRING",)
@@ -51,7 +53,7 @@ class Qwen4W3A8Converter:
         # File-producing operation: never silently reuse a cached result.
         return float("nan")
 
-    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run, mtp_w4a8=False, restart_partial=False, int8_output_head=False, max_experts_per_batch=16):
+    def run(self, source_directory, output_filename, int8_embeddings, max_error_pct, dry_run, mtp_w4a8=False, restart_partial=False, int8_output_head=False, max_experts_per_batch=16, strata_tiles=False):
         import folder_paths
         import comfy.model_management as mm
         from comfy.utils import ProgressBar
@@ -59,10 +61,12 @@ class Qwen4W3A8Converter:
         import torch
 
         source, destination = model_paths(folder_paths.models_dir, source_directory, output_filename)
+        if strata_tiles and (not output_filename.strip() or output_filename == "Qwen4-35B-A3B-Uncensored-W3A8.safetensors"):
+            source, destination = model_paths(folder_paths.models_dir, source_directory, source.name + "-W3A8-Tiles.safetensors")
         records = source_plan(source, int8_embeddings, mtp_w4a8, int8_output_head)
         if dry_run:
             estimate = estimate_plan(records)
-            summary = ", ".join(f"{mode}: {count}" for mode, count in estimate["counts"].items())
+            summary = ("N16 K256 tiles; " if strata_tiles else "Native; ") + ", ".join(f"{mode}: {count}" for mode, count in estimate["counts"].items())
             summary += f"; estimated payload {estimate['estimated_bytes'] / 1e9:.2f} GB (before fallbacks)"
             placement = format_placement(estimate["placement"])
             print(f"[Qwen4 converter] Dry run: {summary}; destination={destination}", flush=True)
@@ -92,7 +96,7 @@ class Qwen4W3A8Converter:
                     progress=progress.update_absolute,
                     interrupt=mm.throw_exception_if_processing_interrupted,
                     require_native=True, restart_partial=restart_partial,
-                    max_experts=max_experts_per_batch)
+                    max_experts=max_experts_per_batch, tiled=strata_tiles)
         finally:
             gc.collect()
             mm.soft_empty_cache(force=True)

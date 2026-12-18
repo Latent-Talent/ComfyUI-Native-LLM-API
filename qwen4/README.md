@@ -943,3 +943,21 @@ The native CLIP dispatches tokenization and encoding and preserves the adapter
 on native clones, independently of the shared runtime. Raw tokenization is
 available through `pk_raw_tokenize`. An unpatched CLIP still deliberately
 rejects diffusion conditioning; it cannot infer which target/key to use.
+
+## Expert calibration and optional tiled storage
+
+The converter compares the first-64-row codebook with a candidate from
+eight windows spanning both halves of each sampled expert. The lower mean
+relative L2 error on a spread probe wins (ties keep the previous table).
+The full per-expert fallback checks still apply. These are weight probes,
+not model accuracy tests. Use original HF shards. The updated recipe has
+a new resume fingerprint. Use a new output name for an older partial job.
+
+The optional strata_tiles input (CLI --strata-tiles) writes experimental
+v3 storage. The default remains native v2. In v3, W3/W4 packed codes use
+[E,N/16,K/256,16,96 or 128] with 64 low + 32 high bytes per W3 tile row.
+Side tensors, expert IDs, INT8 and unquantized groups retain their original
+layout. Each tiled matrix is reversed and byte checked during conversion.
+The current native loader reverses tiles on CPU, which can increase CPU RAM
+and load time. No direct CUDA tile consumer or Strata GGUF compatibility is
+implied. Keep the original checkpoint for comparisons.

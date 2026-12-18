@@ -21,6 +21,7 @@ import tempfile
 import time
 
 from .checkpoint import probe
+from .expert_tiles import LAYOUT, TILED_FORMAT, checked_tile, row_windows, tile_shape
 from .bundle import PREFIX, asset_files, write_bundle, read_manifest, read_asset
 from .resume import destination_lock, stage_path, save_journal, load_journal, fingerprint, sync_directory
 from .memory import HEAD, component, placement_report, format_placement, exact_component_sizes
@@ -452,8 +453,19 @@ def quantize_bank(reader, name, meta, mode, device, max_error, interrupt=None,
             if interrupt:
                 interrupt()
             sample = torch.cat([source[i:i + 1, :min(n, 64), :][0] for i in samples]).to(device)
-            parts, _ = _grouped_quantize(sample, bits)
-            tables[bits] = parts["weight_codebook"]
+            baseline = _grouped_quantize(sample, bits)[0]["weight_codebook"]
+            def spread(validation):
+                return torch.cat([source[i:i+1, lo:lo+size, :][0]
+                                  for i in samples for lo,size in row_windows(n, validation)]).to(device)
+            balanced = _grouped_quantize(spread(False), bits)[0]["weight_codebook"]
+            probe_rows = spread(True)
+            def score(table):
+                recovered = _grouped_quantize(probe_rows, bits, table)[1]
+                errors = _relative_errors(probe_rows, recovered, len(samples)*2)
+                return sum(errors)/len(errors)
+            old, new = score(baseline), score(balanced)
+            tables[bits] = balanced if new < old else baseline
+            print(f"  W{bits} probe error: first rows {old:.4f}%, spread {new:.4f}%", flush=True)
         return tables[bits]
 
     def run_batch(start, stop):
@@ -554,7 +566,7 @@ def quantize_bank(reader, name, meta, mode, device, max_error, interrupt=None,
     return groups
 
 
-def write_bank(writer, name, meta, groups):
+def write_bank(writer, name, meta, groups, tiled=False):
     import torch
     result = []
     for label, group in groups.items():
@@ -562,7 +574,11 @@ def write_bank(writer, name, meta, groups):
         indices = group["indices"]
         cfg = dict(group["config"], num_experts=len(indices)) if group["config"] else None
         tensors = {}
+        bits = {"w3a8": 3, "w4a8": 4}.get(label) if tiled else None
         for suffix, values in group["parts"].items():
+            if bits and suffix == "packed":
+                for index, value in enumerate(values):
+                    values[index] = checked_tile(value, bits)
             key = prefix + (".weight" if suffix == "packed" else "." + suffix)
             if suffix == "weight_codebook":
                 writer.tensor(key, values)
@@ -577,6 +593,8 @@ def write_bank(writer, name, meta, groups):
                        "config": cfg, "tensors": tensors,
                        "relative_error_pct": group["errors"],
                        "attempted_error_pct": group["attempts"]})
+        if bits:
+            result[-1]["packed_layout"] = LAYOUT
         group["parts"].clear()
     return {"original_shape": meta["shape"], "original_dtype": meta["dtype"],
             "expert_axis": 0, "groups": result}
@@ -596,6 +614,12 @@ def validate_bank(record, header):
         bits = {"w3a8": 3, "w4a8": 4, "int8": 8, "original": None}[label]
         weight = header[tensors["packed"]]
         expected = [count, n, k if bits is None else k * bits // 8]
+        if "packed_layout" in group:
+            if group["packed_layout"] != LAYOUT or bits not in (3, 4):
+                raise ValueError("Unknown tiled layout or precision")
+            expected = tile_shape(count, n, k, bits)
+            if weight["dtype"] not in ("U8", "I8"):
+                raise ValueError("Expected byte-packed experts")
         if weight["shape"] != expected:
             raise ValueError(f"Invalid native bank weight shape: {weight['shape']} != {expected}")
         if bits is None:
@@ -605,6 +629,10 @@ def validate_bank(record, header):
         if group["config"]["num_experts"] != count:
             raise ValueError("Expert count metadata mismatch")
         if bits in (3, 4):
+            if any(group["config"].get(key) != val for key,val in grouped_config(bits).items()):
+                raise ValueError("Expert format or ConvRot configuration mismatch")
+            if "packed_layout" in group and header[tensors["weight_s_rel"]]["dtype"] != "F8_E4M3":
+                raise ValueError("Expected E4M3 relative scales")
             shapes = {"weight_s_rel": [count, n, k // 16],
                       "weight_s_channel": [count, n],
                       "weight_codebook": [2 ** bits]}
@@ -702,7 +730,7 @@ def batch_preflight(device):
     print("Batched expert backend compatibility preflight passed", flush=True)
 
 
-def native_preflight(device):
+def native_preflight(device, tiled=False):
     """Exercise the installed native MoE loader on small serialized test banks.
 
     This intentionally tests the installed version rather than relying on a
@@ -741,7 +769,7 @@ def native_preflight(device):
             path = Path(folder) / "bank.safetensors"
             writer = StreamWriter(path, 1)
             try:
-                entry = write_bank(writer, "smoke", meta, {label: group})
+                entry = write_bank(writer, "smoke", meta, {label: group}, tiled=tiled)
                 validate_bank(entry, writer.header)
                 writer.finish()
             finally:
@@ -766,13 +794,13 @@ def native_preflight(device):
         print(f"Native MoEExperts preflight passed: {label}", flush=True)
 
 
-def convert(src, dst, records, device, max_error, progress=None, interrupt=None, require_native=False, restart_partial=False, max_experts=16):
+def convert(src, dst, records, device, max_error, progress=None, interrupt=None, require_native=False, restart_partial=False, max_experts=16, tiled=False):
     with destination_lock(dst):
         return _convert_locked(src, dst, records, device, max_error, progress, interrupt,
-                               require_native, restart_partial, max_experts)
+                               require_native, restart_partial, max_experts, tiled)
 
 
-def _convert_locked(src, dst, records, device, max_error, progress, interrupt, require_native, restart_partial, max_experts):
+def _convert_locked(src, dst, records, device, max_error, progress, interrupt, require_native, restart_partial, max_experts, tiled=False):
     import torch
     from safetensors import safe_open
     started = time.perf_counter()
@@ -803,7 +831,7 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
             max_experts = 1
     if require_native:
         try:
-            native_preflight(device)
+            native_preflight(device, tiled=tiled)
         except Exception as exc:
             raise RuntimeError(f"Native ComfyUI MoE preflight failed; no output was written: {exc}") from exc
     plan = estimate_plan(records)
@@ -813,7 +841,8 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
         kitchen_version = importlib.metadata.version("comfy-kitchen")
     except importlib.metadata.PackageNotFoundError:
         kitchen_version = str(getattr(comfy_kitchen, "__version__", "unknown"))
-    settings = {"format": FORMAT, "max_error": max_error, "device": device, "max_experts": max_experts,
+    output_format = TILED_FORMAT if tiled else FORMAT
+    settings = {"format": output_format, "codebook_selection": "spread_probe_v1", "max_error": max_error, "device": device, "max_experts": max_experts,
                 "torch": str(torch.__version__), "kitchen": kitchen_version,
                 "cuda": torch.version.cuda,
                 "gpu": torch.cuda.get_device_name(device) if device.startswith("cuda") else None}
@@ -839,7 +868,8 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
     writer = None
     try:
         writer = StreamWriter(temporary_file, len(records), state)
-        manifest = state["manifest"] if state else {"format": FORMAT, "source": src.name, "device": device,
+        writer.header["__metadata__"]["qwen4_quantization"] = output_format
+        manifest = state["manifest"] if state else {"format": output_format, "source": src.name, "device": device,
                     "quantized": {}, "expert_banks": {}, "fallback_bf16": {}, "copied_count": 0,
                     "estimated_payload_bytes": plan["estimated_bytes"], "conversion_settings": settings}
         completed = state["completed"] if state else 0
@@ -871,7 +901,7 @@ def _convert_locked(src, dst, records, device, max_error, progress, interrupt, r
                     continue
                 if mode.startswith("expert-"):
                     groups = quantize_bank(reader, name, meta, mode, device, max_error, interrupt, max_experts)
-                    entry = write_bank(writer, name, meta, groups)
+                    entry = write_bank(writer, name, meta, groups, tiled=tiled)
                     validate_bank(entry, writer.header)
                     manifest["expert_banks"][name] = entry
                     summary = ", ".join(f"{g['precision']}={len(g['expert_indices'])}" for g in entry["groups"])
@@ -967,6 +997,7 @@ def main(argv=None):
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path, nargs="?")
     parser.add_argument("--dry-run", action="store_true", help="inspect headers only, write nothing")
+    parser.add_argument("--strata-tiles", action="store_true", help="Experimental N16 K256 expert export")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--int8-embeddings", action="store_true",
                         help="opt-in rowwise INT8 PLE/token embeddings; requires future runtime support")
@@ -979,7 +1010,7 @@ def main(argv=None):
                         help="maximum W3A8 reconstruction error; W4A8 and INT8 have tighter caps")
     args = parser.parse_args(argv)
     src = args.source.expanduser().resolve()
-    dst = (args.destination or src.with_name(src.name + "-W3A8.safetensors")).expanduser().resolve()
+    dst = (args.destination or src.with_name(src.name + ("-W3A8-Tiles.safetensors" if args.strata_tiles else "-W3A8.safetensors"))).expanduser().resolve()
     if dst.suffix.lower() != ".safetensors" or src in dst.parents:
         parser.error("Destination must be a .safetensors file outside the source directory")
     if not math.isfinite(args.max_error) or args.max_error <= 0:
@@ -997,7 +1028,7 @@ def main(argv=None):
     print("Estimated placement: " + format_placement(estimate["placement"]))
     print(f"Destination: {dst}")
     if not args.dry_run:
-        convert(src, dst, records, args.device, args.max_error, require_native=args.require_native, restart_partial=args.restart_partial, max_experts=args.max_experts)
+        convert(src, dst, records, args.device, args.max_error, require_native=args.require_native, restart_partial=args.restart_partial, max_experts=args.max_experts, tiled=args.strata_tiles)
     return 0
 
 
