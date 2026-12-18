@@ -370,7 +370,8 @@ if triton is not None:
     def _grouped_dp4a(X4, XS, W, SR, SC, LUT, ROUTE, IDS, OUT,
                       K: tl.constexpr, N: tl.constexpr, ROW_BYTES: tl.constexpr,
                       BITS: tl.constexpr, GROUP: tl.constexpr, TOPK: tl.constexpr,
-                      FIRST: tl.constexpr, BN: tl.constexpr, BK4: tl.constexpr):
+                      FIRST: tl.constexpr, BN: tl.constexpr, BK4: tl.constexpr,
+                      TILED: tl.constexpr = False):
         a = tl.program_id(0)
         rows = tl.program_id(1) * BN + tl.arange(0, BN)
         e = tl.load(IDS + a).to(tl.int32)
@@ -384,12 +385,20 @@ if triton is not None:
             for step in range(tl.cdiv(K // 4, BK4)):
                 c = step * BK4 + kr
                 mask = (rows[:, None] < N) & (c[None, :] < K // 4)
-                base = r[:, None] * ROW_BYTES
                 scale = tl.load(SR + r[:, None] * (K // 16) + c[None, :] // 4,
                                 mask, 0).to(tl.int32) * (1 << BITS)
+                # N16/K256: one row of a tile holds 64 low + 32 high
+                # bytes (W3) or 128 interleaved nibble bytes (W4).
+                if TILED:
+                    tile = (r[:, None] // 16) * (K // 256) + c[None, :] // 64
+                    base = (tile * 16 + r[:, None] % 16) * (BITS * 32)
+                    col = c[None, :] % 64
+                else:
+                    base = r[:, None] * ROW_BYTES
+                    col = c[None, :]
                 if BITS == 3:
-                    lo = tl.load(W + base + c[None, :], mask, 0).to(tl.int32)
-                    hi = tl.load(W + base + K // 4 + c[None, :] // 2,
+                    lo = tl.load(W + base + col, mask, 0).to(tl.int32)
+                    hi = tl.load(W + base + (64 if TILED else K // 4) + col // 2,
                                  mask, 0).to(tl.int32)
                     hi = (hi >> ((c[None, :] % 2) * 4)) & 15
                     c0 = (lo & 3) | ((hi & 1) << 2)
@@ -397,8 +406,8 @@ if triton is not None:
                     c2 = ((lo >> 4) & 3) | (hi & 4)
                     c3 = ((lo >> 6) & 3) | ((hi & 8) >> 1)
                 else:
-                    lo = tl.load(W + base + c[None, :] * 2, mask, 0).to(tl.int32)
-                    hi = tl.load(W + base + c[None, :] * 2 + 1, mask, 0).to(tl.int32)
+                    lo = tl.load(W + base + col * 2, mask, 0).to(tl.int32)
+                    hi = tl.load(W + base + col * 2 + 1, mask, 0).to(tl.int32)
                     c0 = lo & 15
                     c1 = (lo >> 4) & 15
                     c2 = hi & 15
